@@ -15,6 +15,20 @@ import mojatinysec
 
 
 class MojaTinySecTests(unittest.TestCase):
+    def test_reputation_drop_logging_keeps_drop_unconditional(self):
+        raw = {"mode": "enforce", "scope": {"interfaces": ["eth0"], "tcp": [443]},
+               "reputation": {"spamhaus_drop_file": "/tmp/drop.json"}}
+        config = mojatinysec.Config(raw=raw)
+        self.assertFalse(any(" log prefix " in rule for rule in mojatinysec.ingress_rules(config, False)))
+        raw["reputation"]["log_drops"] = True
+        config = mojatinysec.Config(raw=raw)
+        rules = list(mojatinysec.ingress_rules(config, False))
+        for family in (4, 6):
+            log, drop = [rule for rule in rules if f"@drop{family} " in rule]
+            match = log.split(" limit ", 1)[0]
+            self.assertEqual(log, f'{match} limit rate 2/minute burst 2 packets log prefix "mojatinysec spamhaus_drop "')
+            self.assertEqual(drop, f"{match} counter drop")
+
     def test_publish_lock_checks_original_port_on_forwarded_nat(self):
         config = mojatinysec.Config(raw={
             "mode": "enforce",

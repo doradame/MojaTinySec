@@ -252,11 +252,15 @@ class Config:
         self.geo_format = choice(geo.get("format", "geolite2"), "geolite2", "dbip")
         if self.geo_path and not self.countries:
             raise ValueError("geo requires at least one country")
-        rep = settings(config.get("reputation", {}), "file min_score reportedip_file spamhaus_drop_file crowdsec_file")
+        rep = settings(config.get("reputation", {}),
+                       "file min_score reportedip_file spamhaus_drop_file crowdsec_file log_drops")
         self.reputation = absolute(rep["file"]) if "file" in rep else None
         self.reportedip = absolute(rep["reportedip_file"]) if "reportedip_file" in rep else None
         self.spamhaus_drop = absolute(rep["spamhaus_drop_file"]) if "spamhaus_drop_file" in rep else None
         self.crowdsec = absolute(rep["crowdsec_file"]) if "crowdsec_file" in rep else None
+        self.log_reputation_drops = rep.get("log_drops", False)
+        if not isinstance(self.log_reputation_drops, bool):
+            raise ValueError("reputation.log_drops must be a boolean")
         feed_paths = [path for path in self.reputation_paths if path]
         if len(set(feed_paths)) != len(feed_paths) or self.geo_path in feed_paths:
             raise ValueError("reputation feeds require separate files")
@@ -506,13 +510,17 @@ def ingress_rules(config, trial):
                 yield f"{match} != @geo{family} counter drop"
             if config.geo_mode == "deny":
                 yield f"{match} @geo{family} counter drop"
-            yield f"{match} @rep{family} counter drop"
-            if config.reportedip:
-                yield f"{match} @reported{family} counter drop"
-            if config.spamhaus_drop:
-                yield f"{match} @drop{family} counter drop"
-            if config.crowdsec:
-                yield f"{match} @crowdsec{family} counter drop"
+            feeds = (("rep", "reputation", config.reputation),
+                     ("reported", "reportedip", config.reportedip),
+                     ("drop", "spamhaus_drop", config.spamhaus_drop),
+                     ("crowdsec", "crowdsec", config.crowdsec))
+            for name, label, path in feeds:
+                if name != "rep" and not path:
+                    continue
+                feed_match = f"{match} @{name}{family}"
+                if path and config.log_reputation_drops:
+                    yield f'{feed_match} limit rate 2/minute burst 2 packets log prefix "mojatinysec {label} "'
+                yield f"{feed_match} counter drop"
             for name in ("ban", "trialban") if trial else ("ban",):
                 yield f"{match} @{name}{family} counter drop"
                 if family == 6:
@@ -2303,7 +2311,7 @@ def setup_reputation(raw):
     selected = ask("Choose feeds by name, keep, or none", reputation_selection, "keep")
     if selected == {"keep"}:
         return
-    result = {"min_score": current["min_score"]} if "min_score" in current else {}
+    result = {field: current[field] for field in ("min_score", "log_drops") if field in current}
     if "reportedip" in selected:
         result["reportedip_file"] = current.get("reportedip_file", str(REPORTEDIP_FILE))
     if "spamhaus-drop" in selected:
@@ -2315,7 +2323,7 @@ def setup_reputation(raw):
     if "custom" in selected:
         previous = current.get("file", str(FEED_DIR / "reputation.csv"))
         result["file"] = ask("Absolute path to the local reputation CSV", lambda value: str(absolute(value)), previous)
-    if result.keys() - {"min_score"}:
+    if result.keys() - {"min_score", "log_drops"}:
         raw["reputation"] = result
     else:
         raw.pop("reputation", None)

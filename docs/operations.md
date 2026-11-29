@@ -73,6 +73,18 @@ sudo mojatinysec explain 192.0.2.20
 
 `would_ban` and `would_block` describe simulated or proxied decisions. `ban` records a log-triggered ban applied to a kernel set. Configured static filtering happens in the kernel and contributes to nftables counters. The service does not emit a userspace log for every dropped packet.
 
+To sample dropped packets from reputation feeds in enforcement mode, set
+`reputation.log_drops` to `true` and apply the policy through a trial. Read the
+source IP (`SRC=`) and feed name from the kernel journal:
+
+```sh
+sudo journalctl -k -g 'mojatinysec (reputation|reportedip|spamhaus_drop|crowdsec) '
+```
+
+Each feed, protocol, and address family has a limit of two log entries per minute
+with an initial burst of two. Packet drops and counters continue at full rate.
+These kernel records are local and include source IPs. The option defaults to off.
+
 On a live nftables error, `ban_batch_failed` or `ban_set_full` indicates a retry. For each set, `ban_set_full` is logged at most once per minute, with an `attempts` count that includes the suppressed failures. Retries continue while logging is rate limited. The daemon keeps following its current log files while each address family has a separate retry budget. The queues are bounded. `ban_queue_full` counts decisions that could not be queued and `pending_ban_expired` counts decisions that reached their expiry before installation.
 
 The service checks the table and its managed chains about every two seconds in enforcement mode. It reloads the policy and unexpired bans saved under `/run/mojatinysec` if the table disappears, a managed chain is flushed, or its expected rule IDs differ. Traffic can pass during the recovery interval. The saved bans survive service restarts within the same boot and are cleared by reboot or `mojatinysec clear`.
