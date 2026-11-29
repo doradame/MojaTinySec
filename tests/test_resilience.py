@@ -1,0 +1,151 @@
+from collections import Counter
+import gzip
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+import mojatinysec as sec
+
+
+class ResilienceTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.path = self.root / "access.jsonl"
+        self.path.touch()
+        self.raw = {
+            "mode": "enforce",
+            "scope": {"interfaces": ["eth0"], "tcp": [443]},
+            "sources": [{"name": "edge", "path": str(self.path), "format": "json"}],
+            "rules": [{"name": "probe", "paths": ["/test"], "ban_seconds": 60}],
+        }
+        patcher = patch.object(sec, "RUN_DIR", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def runtime(self, **settings):
+        instance = sec.Runtime(sec.Config(raw=self.raw | settings), Mock())
+        self.addCleanup(instance.followers[0].close)
+        return instance
+
+    def write(self, *addresses):
+        with self.path.open("a") as log:
+            for ip in addresses:
+                log.write(json.dumps({"ts": time.time(), "ip": ip, "peer_ip": ip,
+                                      "path": "/test", "status": 404}) + "\n")
+
+    def test_rotating_ipv6s_reach_subnet_threshold(self):
+        runtime = self.runtime(rules=[{"name": "probe", "paths": ["/test"], "hits": 3}])
+        with patch.object(sec, "nft") as nft:
+            runtime.process()
+            self.write("2001:db8::1", "2001:db8:0:1::1", "2001:db8::2")
+            runtime.process()
+            nft.assert_not_called()
+            self.write("2001:db8::3")
+            runtime.process()
+        self.assertIn("ban6net { 2001:db8:: timeout", nft.call_args.kwargs["script"])
+        self.assertIn("ip6 saddr & ffff:ffff:ffff:ffff:: @ban6net",
+                      runtime.data.ruleset(runtime.config))
+        self.assertEqual(runtime.audit.emit.call_args.kwargs["ban_target"], "2001:db8::/64")
+
+    def test_full_ip6_set_does_not_stop_following_or_block_ipv4(self):
+        runtime = self.runtime()
+        full = subprocess.CalledProcessError(1, "nft", stderr="No space left on device")
+        with patch.object(sec, "nft", side_effect=[full, Mock(), Mock()]) as nft:
+            runtime.process()
+            self.write("2001:db8::9", "192.0.2.19")
+            runtime.process()
+            self.assertEqual(len(runtime.pending), 1)
+            self.assertIn("192.0.2.19", nft.call_args.kwargs["script"])
+            self.write("192.0.2.20")
+            runtime.retry_bans.clear()
+            nft.side_effect = None
+            runtime.process()
+            self.assertFalse(runtime.pending)
+        events = [call.args[0] for call in runtime.audit.emit.call_args_list]
+        self.assertEqual(events.count("ban"), 3)
+        self.assertIn("ban_set_full", events)
+
+    def test_nft_timeout_retries_with_existing_follower_position(self):
+        runtime = self.runtime()
+        timeout = subprocess.TimeoutExpired("nft", 30, stderr=b"timed out")
+        with patch.object(sec, "nft", side_effect=[timeout, Mock()]):
+            runtime.process()
+            self.write("192.0.2.9")
+            runtime.process()
+            runtime.retry_bans.clear()
+            runtime.process()
+        events = [call.args[0] for call in runtime.audit.emit.call_args_list]
+        self.assertEqual(events, ["ban_batch_failed", "ban"])
+        self.assertFalse(runtime.pending)
+
+    def test_table_recovery_restores_only_unexpired_bans(self):
+        runtime = self.runtime()
+        runtime.store = sec.BanStore()
+        self.addCleanup(runtime.store.db.close)
+        now = time.time()
+        runtime.store.save([(False, sec.address("2001:db8::"), now + 30),
+                            (False, sec.address("192.0.2.5"), now - 1),
+                            (True, sec.address("192.0.2.7"), now + 30)])
+        with patch.object(sec, "firewall_exists", return_value=False), patch.object(sec, "nft") as nft:
+            runtime.check_firewall()
+        script = nft.call_args.kwargs["script"]
+        self.assertIn("ban6net { 2001:db8:: timeout", script)
+        self.assertNotIn("192.0.2.5", script)
+        self.assertNotIn("192.0.2.7", script)
+        self.assertEqual(runtime.audit.emit.call_args.kwargs["bans"], 1)
+
+    def test_unban_invalidates_ipv6_cooldown_and_snapshot(self):
+        runtime = self.runtime()
+        runtime.store = sec.BanStore()
+        self.addCleanup(runtime.store.db.close)
+        with patch.object(sec, "nft") as nft, patch.object(
+                sec, "kernel_element", side_effect=["present", None]):
+            runtime.process()
+            self.write("2001:db8::5")
+            runtime.process()
+            self.assertEqual(len(runtime.store.active(False)), 1)
+            result = runtime.command({"action": "unban", "ip": "2001:db8::6", "trial": False})
+            self.assertEqual(result["ban_target"], "2001:db8::/64")
+            self.assertFalse(runtime.store.active(False))
+            self.assertIn("delete element inet mojatinysec ban6net", nft.call_args.kwargs["script"])
+            self.write("2001:db8::7")
+            runtime.process()
+            self.assertIn("add element inet mojatinysec ban6net", nft.call_args.kwargs["script"])
+
+    def test_direct_docker_gateway_warns_and_never_queues_bans(self):
+        runtime = self.runtime()
+        runtime.local_peers = {sec.address("172.17.0.1")}
+        with patch.object(sec, "nft") as nft:
+            runtime.process()
+            self.write("172.17.0.1")
+            runtime.process()
+            nft.assert_not_called()
+        self.assertEqual(runtime.counts, Counter({("edge", "direct_local_peer"): 1}))
+        audit = Mock()
+        with patch.object(sec, "local_addresses", return_value=runtime.local_peers), patch.object(
+                sec.socket, "if_nameindex", return_value=[(2, "eth0")]), patch.object(sec, "nft"):
+            self.assertEqual(sec.doctor(runtime.config, runtime.data, audit), 0)
+        audit.emit.assert_any_call("direct_local_peer", 4, source="edge", count=1)
+
+    def test_country_fallback_and_dbip_gzip(self):
+        geolite = self.root / "geolite.zip"
+        with ZipFile(geolite, "w") as archive:
+            archive.writestr("X-Locations-en.csv", "geoname_id,country_iso_code\n1,IT\n2,DE\n")
+            archive.writestr("X-Blocks-IPv4.csv",
+                             "network,geoname_id,registered_country_geoname_id\n192.0.2.0/24,,1\n")
+            archive.writestr("X-Blocks-IPv6.csv",
+                             "network,geoname_id,registered_country_geoname_id\n2001:db8::/32,2,1\n")
+        self.assertEqual(list(map(str, sec.geo_blocks(geolite, {"IT"}))), ["192.0.2.0/24"])
+        dbip = self.root / "dbip.csv.gz"
+        with gzip.open(dbip, "wt") as file:
+            file.write("192.0.2.0,192.0.2.255,IT\n2001:db8::,2001:db8::ffff,IT\n")
+        config = sec.Config(raw={"geo": {"mode": "allow", "countries": ["IT"],
+                                        "database": str(dbip), "format": "dbip"}})
+        self.assertEqual(sec.Data(config).geo, {4: ("192.0.2.0/24",), 6: ("2001:db8::/112",)})

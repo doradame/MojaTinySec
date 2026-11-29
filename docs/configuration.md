@@ -54,7 +54,7 @@ Each source supplies a unique `name`, an absolute file `path`, and a `format` of
 | `window_seconds` | Rolling window when a rule requires multiple hits. Default 60, range 1–3600. |
 | `ban_seconds` | Lifetime of a temporary ban. Default 900, range 1–604800. |
 
-A rule needs at least one path, prefix, status, or event selector. Different selector types are combined with AND. Rules are evaluated in configuration order. The first rule to trigger wins for that event. Counts are maintained per rule, source, and IP. Matching sees the path after dropping the query string and decoding percent escapes once.
+A rule needs at least one path, prefix, status, or event selector. Different selector types are combined with AND. Rules are evaluated in configuration order. The first rule to trigger wins for that event. Counts are maintained per rule, source, and IPv4 address or IPv6 `/64`. An IPv6 trigger bans the entire prefix. This prevents address rotation inside a single subnet from resetting the count, and it can affect other clients that share the subnet. Trusted CIDR exemptions still apply first. Matching sees the path after dropping the query string and decoding percent escapes once.
 
 ## Policy precedence
 
@@ -66,7 +66,14 @@ The `allow` list is an exemption from MojaTinySec checks. To restrict a listener
 
 `geo.mode` accepts `off`, `deny`, or `allow`. The `countries` list contains uppercase two-letter country codes, such as `["IT", "CH"]`. With `deny`, the listed countries are blocked. With `allow`, only the listed countries pass the country check, and unknown or unmapped IPs are blocked unless explicitly exempted.
 
-Set `database` to the absolute path of a [GeoLite2 Country CSV ZIP](https://dev.maxmind.com/geoip/docs/databases/city-and-country/). MojaTinySec reads its IPv4, IPv6, and English locations CSV files. Keep the upstream archive format and publish replacements by atomic rename at the configured path. Geographic data can lag address reassignment and reports the location associated with an IP. A country match alone cannot establish the caller's identity, nationality, or infrastructure provider.
+Set `database` to an absolute path. The optional `format` field selects the reader.
+
+| Format | Input |
+| --- | --- |
+| `geolite2` (default) | [GeoLite2 Country CSV ZIP](https://dev.maxmind.com/geoip/docs/databases/city-and-country/) with IPv4, IPv6, and English locations CSV files. If the location ID is empty, use the registered country ID when available. |
+| `dbip` | [DB-IP Country Lite](https://db-ip.com/db/lite.php) in CSV or gzip-compressed CSV form. IP geolocation data by DB-IP, licensed under CC BY 4.0. |
+
+Publish replacements by atomic rename at the configured path. Geographic data can lag address reassignment and reports the location associated with an IP. A country match alone cannot establish the caller's identity, nationality, or infrastructure provider.
 
 ### Reputation
 

@@ -22,8 +22,8 @@ Publish Lock uses a separate `forward` base chain at priority -10. It checks the
 ## Ownership and state
 
 - **Installed configuration** lives in `/etc/mojatinysec/config.json`. The optional GeoIP database and reputation CSV are operator-owned inputs.
-- **Runtime state** lives under `/run/mojatinysec`. The installed service uses a restricted Unix socket for trial control and keeps a recovery record for an unconfirmed change.
-- **Kernel state** includes interval sets for trusted and country CIDRs, expiring reputation and ban sets, and packet counters. Ban expiry is enforced by the kernel. Existing bans can survive restarting the service while the table remains in place. A reboot or full removal of the table can remove runtime bans.
+- **Runtime state** lives under `/run/mojatinysec`. The service uses a restricted Unix socket for trial and unban commands, a recovery record for an unconfirmed change, and a SQLite snapshot of installed bans.
+- **Kernel state** includes interval sets for trusted and country CIDRs, expiring reputation and ban sets, and packet counters. Runtime IPv6 bans mask the source to its `/64` before checking the set. The kernel enforces expiry. The daemon restores still-valid saved bans when it detects a missing table.
 - **Audit history** is written as JSON to the service journal, with optional asynchronous GELF UDP forwarding. Request inspection and policy evaluation use local inputs.
 
 ## Trust boundaries

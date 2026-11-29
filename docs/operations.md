@@ -18,7 +18,7 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec trial CANDIDATE` | Preflight and temporarily apply an enforcement policy through the running systemd service. |
 | `mojatinysec confirm` | Save an active trial candidate as the installed policy. |
 | `mojatinysec rollback` | End an active trial and restore the previous policy immediately. |
-| `mojatinysec unban IP` | Remove a temporary ban. Use `--trial` to target a ban created during the trial. |
+| `mojatinysec unban IP` | Remove a temporary IPv4 ban or the IPv6 `/64` ban containing the address. Clears the saved ban and its decision cooldown. Use `--trial` for the trial set. |
 | `mojatinysec clear` | Remove MojaTinySec's table after stopping the service. |
 
 ## Guided setup
@@ -71,6 +71,10 @@ sudo mojatinysec explain 192.0.2.20
 ```
 
 `would_ban` and `would_block` describe simulated or proxied decisions. `ban` records a log-triggered ban applied to a kernel set. Configured static filtering happens in the kernel and contributes to nftables counters. The service does not emit a userspace log for every dropped packet.
+
+On a live nftables error, `ban_batch_failed` or `ban_set_full` indicates a retry. The daemon keeps following its current log files while each address family has a separate retry budget. The queues are bounded. `ban_queue_full` counts decisions that could not be queued and `pending_ban_expired` counts decisions that reached their expiry before installation.
+
+The service checks for its nftables table about every two seconds in enforcement mode. If the table disappears, it reloads the policy and the unexpired bans saved under `/run/mojatinysec`. Traffic can pass during the recovery interval. The saved bans survive service restarts within the same boot and are cleared by reboot or `mojatinysec clear`.
 
 `explain` checks nftables set membership and looks for matching MojaTinySec records in the past seven days of available journal history. Kernel and journal permissions are independent. A missing trigger can mean that the matching audit event is outside retention or that the kernel ban outlived the available journal.
 

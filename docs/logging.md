@@ -28,6 +28,8 @@ For Apache and Nginx, use rotation that renames the old file and asks the proxy 
 
 Never map an unvalidated forwarding header directly to the client IP field. See the proxy's guidance on trusted peers. [Caddy](https://caddyserver.com/docs/caddyfile/options#trusted_proxies) · [Nginx](https://nginx.org/en/docs/http/ngx_http_realip_module.html) · [Apache](https://httpd.apache.org/docs/2.4/mod/mod_remoteip.html)
 
+`doctor` samples recent direct log entries. It warns about private client addresses and about clients that appear to have a host-local address. Host-local clients are skipped for log-based bans because a Docker bridge gateway can appear as the client when Docker proxies IPv6 connections into an IPv4-only network. Check the ingress topology and the trusted proxy log before enabling direct bans. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
 ## JSON Lines contract
 
 Write one object per line, followed by a newline. Keep query strings, cookies, credentials, headers, and request bodies out of this log. Use the URL path only, and omit application identifiers in paths when the policy can use a named event.

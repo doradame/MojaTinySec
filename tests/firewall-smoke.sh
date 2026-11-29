@@ -57,6 +57,7 @@ ip -n client addr add 192.0.2.5/24 dev peer
 ip -n client addr add 192.0.2.6/24 dev peer
 ip -n client -6 addr add 2001:db8::2/64 dev peer nodad
 ip -n client -6 addr add 2001:db8::5/64 dev peer nodad
+ip -n client -6 addr add 2001:db8::7/64 dev peer nodad
 ip -n client link set peer up
 
 # Use a different backend namespace and port so packets traverse FORWARD,
@@ -120,7 +121,7 @@ cat > "$scratch/config.json" <<CONFIG
   "allow": ["192.0.2.4/32"],
   "geo": {"mode": "deny", "countries": ["FR"], "database": "$scratch/geo.zip"},
   "reputation": {"file": "$scratch/reputation.csv"},
-  "rules": [{"name": "probe", "paths": ["/probe"], "ban_seconds": 8}]
+  "rules": [{"name": "probe", "paths": ["/probe"], "ban_seconds": 12}]
 }
 CONFIG
 
@@ -166,7 +167,8 @@ wait_event '"event": "started"'
 sleep 0.4
 request --interface 192.0.2.2 http://192.0.2.1:18080/probe
 request --interface 192.0.2.2 http://192.0.2.1:18081/probe
-request 'http://[2001:db8::1]:18082/probe'
+request --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
+request --interface 2001:db8::7 'http://[2001:db8::1]:18082/probe'
 must_block --interface 192.0.2.3 http://192.0.2.1:18081/probe
 request --interface 192.0.2.4 http://192.0.2.1:18081/probe
 must_block --interface 192.0.2.5 http://192.0.2.1:18081/probe
@@ -181,11 +183,16 @@ wait_event '"event": "ban"'
 wait_event '"ip": "2001:db8::2"'
 must_block --interface 192.0.2.2 http://192.0.2.1:18080/probe
 must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
-must_block 'http://[2001:db8::1]:18082/probe'
+must_block --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
+must_block --interface 2001:db8::7 'http://[2001:db8::1]:18082/probe'
+nft delete table inet mojatinysec
+wait_event '"event": "firewall_restored"'
+must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
+must_block --interface 2001:db8::7 'http://[2001:db8::1]:18082/probe'
 python3 mojatinysec.py unban 192.0.2.2
 request --interface 192.0.2.2 http://192.0.2.1:18081/probe
-sleep 8
-request 'http://[2001:db8::1]:18082/probe'
+sleep 12
+request --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
 
 kill "$daemon"
 wait "$daemon"

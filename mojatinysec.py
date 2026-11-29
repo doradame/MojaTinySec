@@ -7,6 +7,7 @@ import csv
 from dataclasses import dataclass
 import fcntl
 from functools import lru_cache
+import gzip
 import io
 import ipaddress
 import json
@@ -17,6 +18,7 @@ from queue import Full, Queue
 import re
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -34,6 +36,11 @@ MAX_CONTROL = 1048576
 MAX_TRACKED = 50000
 POLL = 0.25
 REFRESH = 30
+FIREWALL_CHECK = 2
+BAN_BATCH = 128
+MAX_PENDING_BANS = 4096
+IPV6_BAN_MASK = "ffff:ffff:ffff:ffff::"
+PRIVATE_RANGES = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
 COUNTRY = re.compile(r"[A-Z]{2}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
@@ -90,6 +97,18 @@ def network(value):
         mapped = block.network_address.ipv4_mapped
         return ipaddress.ip_network(f"{mapped}/{block.prefixlen - 96}")
     return block
+
+
+def ban_target(ip):
+    return ipaddress.IPv6Address(int(ip) & ~((1 << 64) - 1)) if ip.version == 6 else ip
+
+
+def ban_label(ip):
+    return f"{ip}/64" if ip.version == 6 else str(ip)
+
+
+def ban_set(ip, trial):
+    return ("trialban" if trial else "ban") + ("6net" if ip.version == 6 else "4")
 
 
 def absolute(value):
@@ -177,10 +196,11 @@ class Config:
                                    integer(rule.get("ban_seconds", 900), 1, 604800)))
         if len({rule.name for rule in self.rules}) != len(self.rules):
             raise ValueError("rule names must be unique")
-        geo = settings(config.get("geo", {}), "mode countries database")
+        geo = settings(config.get("geo", {}), "mode countries database format")
         self.geo_mode = choice(geo.get("mode", "off"), "off", "allow", "deny")
         self.countries = set(strings(geo.get("countries", []), COUNTRY))
         self.geo_path = absolute(geo["database"]) if self.geo_mode != "off" else None
+        self.geo_format = choice(geo.get("format", "geolite2"), "geolite2", "dbip")
         if self.geo_path and not self.countries:
             raise ValueError("geo requires at least one country")
         rep = settings(config.get("reputation", {}), "file min_score")
@@ -216,13 +236,31 @@ def geo_blocks(path, countries):
         }
         for family in (4, 6):
             for row in rows(f"-Blocks-IPv{family}.csv"):
-                country = locations.get(row["geoname_id"])
+                country = locations.get(row["geoname_id"] or row.get("registered_country_geoname_id"))
                 if country in countries:
                     block = network(row["network"])
                     if block.version != family:
                         raise ValueError(f"wrong address family in {path}")
                     blocks.append(block)
                     found.add(country)
+    if missing := countries - found:
+        raise ValueError("no GeoIP ranges for " + ", ".join(sorted(missing)))
+    return blocks
+
+
+def dbip_blocks(path, countries):
+    blocks = []
+    found = set()
+    opener = gzip.open if path.suffix == ".gz" else open
+    try:
+        with opener(path, "rt", encoding="utf-8-sig", newline="") as file:
+            for start, end, country in csv.reader(file):
+                if country in countries:
+                    found.add(country)
+                    blocks.extend(ipaddress.summarize_address_range(
+                        ipaddress.ip_address(start), ipaddress.ip_address(end)))
+    except EOFError as error:
+        raise ValueError(f"incomplete DB-IP file: {path}") from error
     if missing := countries - found:
         raise ValueError("no GeoIP ranges for " + ", ".join(sorted(missing)))
     return blocks
@@ -251,7 +289,8 @@ def reputation_entries(path, min_score):
 
 class Data:
     def __init__(self, config):
-        self.geo = by_family(geo_blocks(config.geo_path, config.countries) if config.geo_path else [])
+        read_geo = dbip_blocks if config.geo_format == "dbip" else geo_blocks
+        self.geo = by_family(read_geo(config.geo_path, config.countries) if config.geo_path else [])
         self.allow = by_family(config.allow)
         self.reputation = reputation_entries(config.reputation, config.min_score)
         self.geo_ranges = {}
@@ -291,6 +330,11 @@ class Data:
                 script.append(f"add set {TABLE} {name}{family} {{ type {kind}; {flags} }}")
                 if name in ("allow", "geo", "rep") or (name == "trialban" and reset_trial):
                     script.append(f"flush set {TABLE} {name}{family}")
+            if family == 6:
+                for name in ("ban6net", "trialban6net"):
+                    script.append(f"add set {TABLE} {name} {{ type ipv6_addr; flags timeout; size 100000; }}")
+                if reset_trial:
+                    script.append(f"flush set {TABLE} trialban6net")
             now = time.time()
             reputations = (f"{ip} timeout {max(1, int(expiry - now))}s"
                            for ip, expiry in self.reputation.items()
@@ -325,6 +369,8 @@ class Data:
                     script.append(f"add rule {TABLE} ingress {match} @geo{family} counter drop")
                 for name in ("rep", "ban", "trialban") if trial else ("rep", "ban"):
                     script.append(f"add rule {TABLE} ingress {match} @{name}{family} counter drop")
+                    if family == 6 and name != "rep":
+                        script.append(f"add rule {TABLE} ingress {match} & {IPV6_BAN_MASK} @{name}6net counter drop")
         return "\n".join(script) + "\n"
 
 
@@ -355,14 +401,14 @@ def element(verb, name, entries):
     return f"{verb} element {TABLE} {name} {{ {joined} }}"
 
 
-def nft(*args, script=None, check=True):
+def nft(*args, script=None, check=True, timeout=30):
     return subprocess.run(["nft", *args], input=script, text=True, capture_output=True,
-                          check=check, timeout=30, env={**os.environ, "LC_ALL": "C"})
+                          check=check, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
 
 
 def firewall_exists():
     # Distinguish an absent table from an unavailable or unauthorized firewall.
-    tables = json.loads(nft("-j", "list", "tables").stdout)["nftables"]
+    tables = json.loads(nft("-j", "list", "tables", timeout=5).stdout)["nftables"]
     return any(entry.get("table", {}).get("family") == "inet"
                and entry["table"].get("name") == "mojatinysec" for entry in tables)
 
@@ -510,7 +556,7 @@ class Policy:
                 continue
             if rule.hits == 1:
                 return rule
-            key = (rule.name, source.name, ip)
+            key = (rule.name, source.name, ban_target(ip))
             # Keep windows in event time even when reading a backlog.
             if key not in self.history and len(self.history) >= MAX_TRACKED:
                 self.history.popitem(last=False)
@@ -623,7 +669,8 @@ def parse_event(source, line, counts):
 
 def emit_decision(audit, action, source, event, rule, **fields):
     audit.emit(action, source=source.name, ip=str(event.client), site=event.host,
-               rule=rule.name, status=event.status, ban_seconds=rule.duration, **fields)
+               rule=rule.name, status=event.status, ban_seconds=rule.duration,
+               ban_target=ban_label(ban_target(event.client)), **fields)
 
 
 def signature(config):
@@ -635,8 +682,87 @@ def signature(config):
     return tuple(versions)
 
 
-def apply_policy(config, data, **options):
-    nft("-f", "-", script=data.ruleset(config, **options))
+def ban_statements(rows, now):
+    groups = {}
+    for trial, ip, expiry in rows:
+        if expiry > now:
+            groups.setdefault(ban_set(ip, trial), []).append(f"{ip} timeout {math.ceil(expiry - now)}s")
+    for name, values in groups.items():
+        for start in range(0, len(values), BAN_BATCH):
+            yield element("add", name, values[start:start + BAN_BATCH])
+
+
+class BanStore:
+    def __init__(self):
+        path = RUN_DIR / "bans.sqlite3"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        self.db = sqlite3.connect(path)
+        try:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS bans (
+                trial INTEGER NOT NULL, target TEXT NOT NULL, expiry REAL NOT NULL,
+                PRIMARY KEY (trial, target)
+            )""")
+            self.db.execute("CREATE INDEX IF NOT EXISTS bans_expiry ON bans(expiry)")
+        except sqlite3.Error:
+            self.db.close()
+            raise
+
+    def save(self, rows):
+        with self.db:
+            self.db.executemany("""INSERT INTO bans VALUES (?, ?, ?)
+                ON CONFLICT(trial, target) DO UPDATE SET expiry = excluded.expiry WHERE bans.expiry <= ?""",
+                                ((trial, str(ip), expiry, time.time()) for trial, ip, expiry in rows))
+
+    def active(self, include_trial):
+        self.expire()
+        return [(trial, address(ip), expiry) for trial, ip, expiry in self.db.execute(
+            "SELECT trial, target, expiry FROM bans WHERE trial <= ?", (int(include_trial),))]
+
+    def expire(self):
+        with self.db:
+            self.db.execute("DELETE FROM bans WHERE expiry <= ?", (time.time(),))
+
+    def remove(self, ip, trial):
+        with self.db:
+            self.db.execute("DELETE FROM bans WHERE trial = ? AND target = ?", (trial, str(ip)))
+
+    def clear(self, trial_only=False):
+        with self.db:
+            self.db.execute("DELETE FROM bans WHERE trial >= ?", (int(trial_only),))
+
+
+def update_saved_bans(operation):
+    if (RUN_DIR / "bans.sqlite3").is_file():
+        store = BanStore()
+        try:
+            return operation(store)
+        finally:
+            store.db.close()
+
+
+def apply_policy(config, data, restored=(), **options):
+    script = data.ruleset(config, **options)
+    nft("-f", "-", script=script + "".join(line + "\n" for line in ban_statements(restored, time.time())))
+
+
+def direct_problem(event, local_peers):
+    if event.client != event.peer:
+        return "client_peer_mismatch"
+    if event.client in local_peers:
+        return "direct_local_peer"
+    if any(event.client in block for block in PRIVATE_RANGES):
+        return "direct_private_peer"
+    return None
+
+
+def local_addresses():
+    try:
+        interfaces = json.loads(local_command("ip", "-j", "address", "show"))
+        return {address(info["local"]) for iface in interfaces for info in iface.get("addr_info", [])
+                if "local" in info}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return set()
 
 
 def atomic_json(path, value, mode=0o600):
@@ -671,9 +797,9 @@ def active_report(config, expiry=None):
             "countries": sorted(config.countries), "trial_expires_at": expiry}
 
 
-def restore_firewall(config, data):
+def restore_firewall(config, data, restored=()):
     if config.mode == "enforce":
-        apply_policy(config, data, reset_trial=True)
+        apply_policy(config, data, restored=restored, reset_trial=True)
     elif firewall_exists():
         nft("delete", "table", *TABLE.split())
 
@@ -690,6 +816,7 @@ def recover_trial(audit):
         except (OSError, ValueError, KeyError):
             installed = None
         if state.get("confirming") and installed == state["candidate"]:
+            recover_saved_bans(audit, lambda store: store.clear(trial_only=True))
             atomic_json(RUN_DIR / "active.json", state["confirmed"])
             marker.unlink()
             return
@@ -701,12 +828,23 @@ def recover_trial(audit):
                            for ip, expiry in state["reputation"][family] if expiry > now]
                 for start in range(0, len(entries), 512):
                     commands.append(element("add", f"rep{family}", entries[start:start + 512]) + "\n")
+            rows = recover_saved_bans(audit, lambda store: store.active(False)) or []
+            commands.extend(line + "\n" for line in ban_statements(rows, now))
             nft("-f", "-", script="".join(commands))
         elif firewall_exists():
             nft("delete", "table", *TABLE.split())
+        recover_saved_bans(audit, lambda store: store.clear(trial_only=True))
         atomic_json(RUN_DIR / "active.json", state["active"])
         marker.unlink()
         audit.emit("trial_rolled_back", 4, reason="service_stopped")
+
+
+def recover_saved_bans(audit, operation):
+    try:
+        return update_saved_bans(operation)
+    except (OSError, sqlite3.Error) as error:
+        audit.emit("ban_snapshot_unavailable", 3, detail=str(error))
+        return None
 
 
 def notify_systemd(message):
@@ -747,7 +885,7 @@ class Control:
                     result = runtime.command(json.loads(request.readline(MAX_CONTROL + 1)))
                 result = {"ok": True, **result}
             except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile,
-                    csv.Error, subprocess.SubprocessError) as error:
+                    csv.Error, sqlite3.Error, subprocess.SubprocessError) as error:
                 result = {"ok": False, "detail": error_text(error)}
             try:
                 connection.sendall(json.dumps(result).encode() + b"\n")
@@ -787,6 +925,12 @@ class Runtime:
         self.policy = Policy(config)
         self.counts = Counter()
         self.recent = OrderedDict()
+        self.pending = OrderedDict()
+        self.pending_count = Counter()
+        self.retry_bans = {}
+        self.batch_sizes = {}
+        self.store = None
+        self.local_peers = set()
         self.versions = signature(config)
         self.data = Data(config)
         self.running = True
@@ -808,11 +952,24 @@ class Runtime:
         self.data = data
         self.versions = versions
         self.recent.clear()
+        self.pending.clear()
+        self.pending_count.clear()
+        self.retry_bans.clear()
+        self.batch_sizes.clear()
 
     def command(self, request):
         action = request["action"]
         if action == "trial":
             return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600))
+        if action == "unban":
+            ip = address(request["ip"])
+            trial = request["trial"]
+            target = remove_ban(ip, trial, self.store)
+            self.recent.pop(("direct", target), None)
+            if (trial, target) in self.pending:
+                self.pop_pending((trial, target))
+            self.audit.emit("unban", ip=str(ip), ban_target=ban_label(target), trial=trial)
+            return {"event": "unban", "ban_target": ban_label(target)}
         if action not in ("confirm", "rollback"):
             raise ValueError("unknown control action")
         if not self.trial:
@@ -838,6 +995,7 @@ class Runtime:
         data = Data(candidate)
         if doctor(candidate, data, self.audit):
             raise ValueError("candidate failed preflight")
+        self.clear_trial_snapshot()
         state = {"active": active_report(baseline), "candidate": candidate.raw, "confirmed": active_report(candidate),
                  "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False)
                  if self.enforce else None,
@@ -847,7 +1005,7 @@ class Runtime:
         trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds)
         self.trial = trial
         try:
-            apply_policy(candidate, data, trial=True, reset_trial=True)
+            apply_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True)
             self.switch(candidate, data, versions)
             atomic_json(RUN_DIR / "active.json", active_report(candidate, trial.expires_at))
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -863,16 +1021,19 @@ class Runtime:
             if Config(CONFIG_PATH).raw != trial.config.raw:
                 raise ValueError("installed configuration changed during the trial")
             # Trial bans are isolated. Confirmation retains the policy and existing production bans.
-            apply_policy(self.config, self.data, reset_trial=True)
+            apply_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True)
             state = json.loads(marker.read_text())
             atomic_json(marker, {**state, "confirming": True})
             atomic_json(CONFIG_PATH, self.config.raw, mode=0o640)
         else:
-            restore_firewall(trial.config, trial.data)
+            restore_firewall(trial.config, trial.data, self.saved_bans(False))
             self.switch(trial.config, trial.data, None)
+        self.clear_trial_snapshot()
         marker.unlink()
         self.trial = None
         self.recent.clear()
+        self.pending.clear()
+        self.pending_count.clear()
         atomic_json(RUN_DIR / "active.json", active_report(self.config))
         action = "trial_confirmed" if confirm else "trial_rolled_back"
         self.audit.emit(action, reason=reason)
@@ -891,12 +1052,18 @@ class Runtime:
 
     def refresh(self):
         config = self.config
+        self.local_peers = local_addresses()
+        if self.store:
+            try:
+                self.store.expire()
+            except sqlite3.Error as error:
+                self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
         try:
             versions = signature(config)
             if versions != self.versions:
                 candidate = Data(config)
                 if self.enforce:
-                    apply_policy(config, candidate, trial=bool(self.trial))
+                    apply_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial))
                 self.data = candidate
                 self.versions = versions
                 self.audit.emit("data_reloaded",
@@ -904,13 +1071,32 @@ class Runtime:
                                 reputation_ips=len(candidate.reputation))
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
             self.audit.emit("data_reload_failed", 3, detail=error_text(error))
-        if self.enforce and not firewall_exists():
-            apply_policy(config, self.data, trial=bool(self.trial))
-            self.recent.clear()
-            self.audit.emit("firewall_restored", 4)
+    def saved_bans(self, include_trial):
+        try:
+            return self.store.active(include_trial) if self.store else []
+        except sqlite3.Error as error:
+            self.audit.emit("ban_snapshot_unavailable", 3, detail=str(error))
+            return []
+
+    def clear_trial_snapshot(self):
+        if self.store:
+            try:
+                self.store.clear(trial_only=True)
+            except sqlite3.Error as error:
+                self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
+                self.store.db.close()
+                self.store = None
+
+    def check_firewall(self):
+        try:
+            if self.enforce and not firewall_exists():
+                rows = self.saved_bans(bool(self.trial))
+                apply_policy(self.config, self.data, restored=rows, trial=bool(self.trial))
+                self.audit.emit("firewall_restored", 4, bans=len(rows))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.audit.emit("firewall_check_failed", 3, detail=error_text(error))
 
     def process(self):
-        pending = {}
         now = time.time()
         monotonic = time.monotonic()
         for follower in self.followers:
@@ -919,11 +1105,16 @@ class Runtime:
                 event = parse_event(source, line, self.counts)
                 if event is None or not now - 300 <= event.stamp <= now + 30:
                     continue
-                if source.ingress == "direct" and event.client != event.peer:
-                    self.counts[(source.name, "client_peer_mismatch")] += 1
+                if source.ingress == "direct" and (problem := direct_problem(event, self.local_peers)):
+                    self.counts[(source.name, problem)] += 1
+                    if problem != "direct_private_peer":
+                        continue
+                target = ban_target(event.client)
+                key = (source.ingress, target)
+                trial = bool(self.trial)
+                if (trial, target) in self.pending and source.ingress == "direct":
                     continue
-                key = (source.ingress, event.client)
-                if key in pending or self.recent.get(key, 0) > monotonic:
+                if self.recent.get(key, 0) > monotonic:
                     continue
                 if not self.enforce or source.ingress == "proxied":
                     if not self.policy.allowed(event.client):
@@ -934,26 +1125,61 @@ class Runtime:
                             self.remember(key, monotonic + 60)
                             continue
                 if rule := self.policy.match(source, event):
-                    pending[key] = (source, event, rule)
-        script = []
-        for (ingress, ip), (source, event, rule) in pending.items():
-            if self.enforce and ingress == "direct":
-                prefix = "trialban" if self.trial else "ban"
-                script.append(element("add", f"{prefix}{ip.version}", [f"{ip} timeout {rule.duration}s"]))
-        if script:
+                    if self.enforce and source.ingress == "direct":
+                        if self.pending_count[target.version] < MAX_PENDING_BANS:
+                            self.pending[(trial, target)] = (source, event, rule, now + rule.duration)
+                            self.pending_count[target.version] += 1
+                        else:
+                            self.counts[(source.name, "ban_queue_full")] += 1
+                    else:
+                        emit_decision(self.audit, "would_ban", source, event, rule,
+                                      ingress=source.ingress, expires_at=now + rule.duration, trial=trial)
+                        self.remember(key, monotonic + rule.duration)
+        self.apply_pending()
+
+    def apply_pending(self):
+        if not self.pending:
+            return
+        now = time.time()
+        monotonic = time.monotonic()
+        batches = {}
+        for key, (source, _, _, expiry) in list(self.pending.items()):
+            if expiry <= now:
+                self.pop_pending(key)
+                self.counts[(source.name, "pending_ban_expired")] += 1
+                continue
+            trial, target = key
+            group = (trial, target.version)
+            if self.retry_bans.get(group, 0) <= monotonic:
+                batch = batches.setdefault(group, [])
+                if len(batch) < self.batch_sizes.get(group, BAN_BATCH):
+                    batch.append((trial, target, expiry))
+        for group, rows in batches.items():
             try:
-                nft("-f", "-", script="\n".join(script) + "\n")
-            except subprocess.SubprocessError as error:
-                self.audit.emit("ban_batch_failed", 3, count=len(script), detail=error_text(error))
-                for (ingress, _), (source, event, rule) in pending.items():
-                    if ingress == "direct":
-                        emit_decision(self.audit, "ban_failed", source, event, rule)
-                raise
-        for key, (source, event, rule) in pending.items():
-            applied = self.enforce and source.ingress == "direct"
-            emit_decision(self.audit, "ban" if applied else "would_ban", source, event, rule,
-                          ingress=source.ingress, expires_at=now + rule.duration, trial=bool(self.trial))
-            self.remember(key, monotonic + rule.duration)
+                nft("-f", "-", script="\n".join(ban_statements(rows, now)) + "\n", timeout=5)
+            except (OSError, subprocess.SubprocessError) as error:
+                self.retry_bans[group] = monotonic + FIREWALL_CHECK
+                self.batch_sizes[group] = max(1, len(rows) // 2)
+                detail = error_text(error)
+                capacity = any(value in detail.lower() for value in ("no space left", "numerical result out of range"))
+                self.audit.emit("ban_set_full" if capacity else "ban_batch_failed", 3,
+                                family=group[1], trial=group[0], count=len(rows), detail=detail)
+                continue
+            self.batch_sizes.pop(group, None)
+            if self.store:
+                try:
+                    self.store.save(rows)
+                except sqlite3.Error as error:
+                    self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
+            for trial, target, expiry in rows:
+                source, event, rule, _ = self.pop_pending((trial, target))
+                emit_decision(self.audit, "ban", source, event, rule, ingress=source.ingress,
+                              expires_at=expiry, trial=trial)
+                self.remember(("direct", target), monotonic + max(0, expiry - now))
+
+    def pop_pending(self, key):
+        self.pending_count[key[1].version] -= 1
+        return self.pending.pop(key)
 
     def remember(self, key, deadline):
         self.recent[key] = deadline
@@ -965,11 +1191,19 @@ class Runtime:
         signal.signal(signal.SIGINT, self.stop)
         signal.signal(signal.SIGTERM, self.stop)
         try:
+            self.local_peers = local_addresses()
+            if self.enforce or os.environ.get("NOTIFY_SOCKET"):
+                try:
+                    self.store = BanStore()
+                except (OSError, sqlite3.Error) as error:
+                    self.audit.emit("ban_snapshot_unavailable", 3, detail=str(error))
+                self.clear_trial_snapshot()
             if self.enforce:
-                apply_policy(self.config, self.data)
-            if os.environ.get("NOTIFY_SOCKET"):
+                apply_policy(self.config, self.data, restored=self.saved_bans(False))
+            if self.enforce or os.environ.get("NOTIFY_SOCKET"):
                 self.control = Control()
                 atomic_json(RUN_DIR / "active.json", active_report(self.config))
+            if os.environ.get("NOTIFY_SOCKET"):
                 notify_systemd(b"READY=1")
             self.audit.emit("started", mode=self.config.mode, sources=len(self.followers),
                             geo_mode=self.config.geo_mode,
@@ -977,6 +1211,7 @@ class Runtime:
                             geo_ranges=sum(map(len, self.data.geo.values())),
                             reputation_ips=len(self.data.reputation))
             refresh_at = time.monotonic() + REFRESH
+            firewall_at = time.monotonic() + FIREWALL_CHECK
             watchdog_at = 0
             watchdog_seconds = int(os.environ.get("WATCHDOG_USEC", "0")) / 3_000_000
             while self.running:
@@ -987,6 +1222,9 @@ class Runtime:
                 self.expire_trial(start)
                 if self.control:
                     self.control.poll(self)
+                if start >= firewall_at:
+                    self.check_firewall()
+                    firewall_at = start + FIREWALL_CHECK
                 if start >= refresh_at:
                     self.refresh()
                     for (source, event), count in self.counts.items():
@@ -1001,6 +1239,8 @@ class Runtime:
         finally:
             if self.control:
                 self.control.close()
+            if self.store:
+                self.store.db.close()
             for follower in self.followers:
                 follower.close()
             self.audit.emit("stopped")
@@ -1026,21 +1266,23 @@ def replay(config, source, audit):
 
 
 class Simulation:
-    def __init__(self, config, stamp):
+    def __init__(self, config, stamp, local_peers):
         self.config = config
         self.policy = Policy(config)
         self.data = Data(config)
         self.stamp = stamp
+        self.local_peers = local_peers
         self.cooldown = {}
         self.decisions = {}
         self.activity = Counter()
         self.sites = set()
 
     def add(self, source, event):
-        key = (source.ingress, str(event.client))
-        if source.ingress == "direct" and event.client != event.peer:
-            self.activity["client_peer_mismatch"] += 1
-            return
+        key = (source.ingress, ban_label(ban_target(event.client)))
+        if source.ingress == "direct" and (problem := direct_problem(event, self.local_peers)):
+            self.activity[problem] += 1
+            if problem != "direct_private_peer":
+                return
         if source.ingress == "direct" and event.host:
             self.sites.add(event.host)
         if self.policy.allowed(event.client) or self.cooldown.get(key, 0) > event.stamp:
@@ -1066,7 +1308,8 @@ class Simulation:
 
 def preview(current, candidate, minutes, limit):
     now = time.time()
-    simulations = Simulation(current, now), Simulation(candidate, now)
+    peers = local_addresses()
+    simulations = Simulation(current, now, peers), Simulation(candidate, now, peers)
     sources = {}
     for simulation in simulations:
         for source in simulation.config.sources:
@@ -1125,9 +1368,10 @@ def preview(current, candidate, minutes, limit):
 
 
 def recent_audit(ip):
+    targets = {str(ip), ban_label(ban_target(ip))}
     result = subprocess.run(
         ["journalctl", "-u", "mojatinysec.service", "--since", "7 days ago", "--no-pager",
-         "-o", "cat", "--grep", re.escape(json.dumps(str(ip))), "-n", "30"],
+         "-o", "cat", "--grep", "|".join(re.escape(json.dumps(target)) for target in sorted(targets)), "-n", "30"],
         capture_output=True, text=True, timeout=10
     )
     if result.returncode and (result.stderr or result.returncode != 1):
@@ -1138,19 +1382,48 @@ def recent_audit(ip):
             record = json.loads(line)
         except ValueError:
             continue
-        if isinstance(record, dict) and record.get("ip") == str(ip):
+        if isinstance(record, dict) and (record.get("ip") in targets or record.get("ban_target") in targets):
             records.append(record)
     return records
 
 
-def kernel_member(name, ip):
-    result = nft("get", "element", *TABLE.split(), f"{name}{ip.version}",
+def kernel_element(set_name, ip):
+    result = nft("get", "element", *TABLE.split(), set_name,
                  "{", str(ip), "}", check=False)
     if result.returncode == 0:
         return result.stdout.strip()
     if "No such file or directory" in result.stderr:
         return None
     raise ValueError(result.stderr.strip())
+
+
+def kernel_member(name, ip):
+    if name in ("ban", "trialban") and ip.version == 6:
+        target = ban_target(ip)
+        entry = kernel_element(ban_set(target, name == "trialban"), target)
+        if entry:
+            return entry
+    return kernel_element(f"{name}{ip.version}", ip)
+
+
+def remove_ban(ip, trial, store):
+    target = ban_target(ip)
+    names = [(ban_set(target, trial), target)]
+    if ip.version == 6:
+        names.append(("trialban6" if trial else "ban6", ip))
+    for name, key in names:
+        if not kernel_element(name, key):
+            continue
+        try:
+            nft("-f", "-", script=element("delete", name, [str(key)]) + "\n")
+        except subprocess.CalledProcessError:
+            if kernel_element(name, key):
+                raise
+    if store:
+        store.remove(target, trial)
+    else:
+        update_saved_bans(lambda saved: saved.remove(target, trial))
+    return target
 
 
 def explain(config, ip):
@@ -1194,6 +1467,8 @@ def explain(config, ip):
                 if expiry := re.search(r"\bexpires\s+(\S+)", entry):
                     report["kernel_expires_in"] = expiry.group(1)
             if name in ("ban", "trialban"):
+                legacy = ip.version == 6 and re.search(rf"\bset {name}6\b", entry)
+                report["ban_target"] = str(ip) if legacy else ban_label(ban_target(ip))
                 for record in reversed(report.get("audit", [])):
                     if (record.get("event") == "ban" and bool(record.get("trial")) == (name == "trialban")
                             and record.get("expires_at", 0) > time.time()):
@@ -1208,12 +1483,16 @@ def explain(config, ip):
 
 
 def error_text(error):
-    return (getattr(error, "stderr", None) or str(error)).strip()[:600]
+    detail = getattr(error, "stderr", None) or str(error)
+    if isinstance(detail, bytes):
+        detail = detail.decode(errors="replace")
+    return detail.strip()[:600]
 
 
 def doctor(config, data, audit):
     errors = 0
     interfaces = {name for _, name in socket.if_nameindex()}
+    peers = local_addresses()
     for name in sorted(set(config.interfaces) - interfaces):
         audit.emit("interface_missing", 3, interface=name)
         errors += 1
@@ -1221,6 +1500,17 @@ def doctor(config, data, audit):
         follower = Follower(source)
         try:
             follower.open()
+            if source.ingress == "direct":
+                file = follower.file
+                file.seek(max(0, file.tell() - 131072))
+                observed = Counter()
+                parse_errors = Counter()
+                for line in limited_lines(io.BytesIO(file.read(131072))):
+                    event = parse_event(source, line, parse_errors)
+                    if event and (problem := direct_problem(event, peers)):
+                        observed[problem] += 1
+                for problem, count in observed.items():
+                    audit.emit(problem, 4, source=source.name, count=count)
         except (OSError, ValueError) as error:
             audit.emit("source_unavailable", 3, source=source.name, detail=error_text(error))
             errors += 1
@@ -1625,12 +1915,16 @@ def main():
                 if firewall_exists():
                     nft("delete", "table", *TABLE.split())
                     audit.emit("firewall_cleared")
+                update_saved_bans(lambda store: store.clear())
             return 0
         if args.command == "unban":
             ip = address(args.ip)
-            prefix = "trialban" if args.trial else "ban"
-            nft("-f", "-", script=element("delete", f"{prefix}{ip.version}", [str(ip)]) + "\n")
-            audit.emit("unban", ip=str(ip), trial=args.trial)
+            try:
+                control_request(action="unban", ip=str(ip), trial=args.trial)
+            except (ConnectionRefusedError, FileNotFoundError):
+                with service_lock():
+                    target = remove_ban(ip, args.trial, None)
+                    audit.emit("unban", ip=str(ip), ban_target=ban_label(target), trial=args.trial)
             return 0
         if args.command == "recover-trial":
             recover_trial(audit)
@@ -1678,7 +1972,7 @@ def main():
                            reputation_ips=len(data.reputation))
     except (EOFError, KeyboardInterrupt):
         return 130
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, sqlite3.Error, subprocess.SubprocessError) as error:
         audit.emit("error", 3, detail=error_text(error))
         return 1
     finally:
