@@ -1,0 +1,47 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+https://{$FLEET_FQDN}:8443 {
+	tls /tls/fullchain.pem /tls/privkey.pem
+	header Strict-Transport-Security "max-age=31536000"
+
+	@probe {
+		method POST
+		path /v1/join /v1/sync
+	}
+	handle @probe {
+		request_body {
+			max_size 32KB
+		}
+		reverse_proxy 127.0.0.1:8878 {
+			header_up -X-MojaTinySec-Admin
+			header_up -Cookie
+		}
+	}
+
+	handle {
+		route {
+			request_header -X-MojaTinySec-Admin
+			request_header -Remote-User
+			request_header -Authorization
+			forward_auth authelia:9091 {
+				uri /api/authz/fleet
+				copy_headers Remote-User>X-MojaTinySec-Admin
+			}
+			reverse_proxy 127.0.0.1:8878 {
+				header_up -Cookie
+			}
+		}
+	}
+}
+
+https://{$FLEET_AUTH_FQDN}:8443 {
+	tls /tls/fullchain.pem /tls/privkey.pem
+	header Strict-Transport-Security "max-age=31536000"
+	@private_authz path /api/authz /api/authz/* /api/verify
+	respond @private_authz 404
+	reverse_proxy authelia:9091
+}

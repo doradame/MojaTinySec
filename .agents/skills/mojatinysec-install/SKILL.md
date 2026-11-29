@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, reputation feeds, ingress trials, a Fleet Guard coordinator with HTTPS, or Fleet Guard probe enrollment.
+description: Install, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, reputation feeds, ingress trials, Fleet Guard HTTPS and probe enrollment, or an admin dashboard with Authelia and Resend.
 ---
 
 # Install MojaTinySec
@@ -32,5 +32,6 @@ Use the MojaTinySec checkout containing `install.sh`, `mojatinysec.py`, and `exa
 ## Fleet Guard
 
 - Follow the [Fleet Guard guide](../../../docs/fleet.md) for the coordinator and probes. Determine the intended FQDN, bind IP, port and certificate renewal path on the actual coordinator host. Choose direct TLS with Compose or the loopback listener behind an existing HTTPS reverse proxy.
+- When the operator wants Authelia and Resend, use the [SSO deployment guide](../../../docs/fleet-sso.md). Set both dashboard and portal hostnames, verify the certificate covers both, and have the operator enter the Resend key in the private file locally. Check an anonymous dashboard request, two-factor enrollment through the portal, and a probe sync.
 - Verify the FQDN, certificate chain and port from a probe before enrollment. Generate one named invite on the coordinator and have the operator paste it into the probe's local `fleet join` prompt. Pass the validated origin with `--coordinator`. For authorized automation, transfer the invite directly as a private file and remove it after use. Keep invites, probe tokens, dashboard passwords, certificates and the coordinator database outside the public checkout.
 - Keep new probes in `observe`. Select the existing local rule names that should count as fleet signals, verify both the probe heartbeat and reported mode in the dashboard, and use the regular trial for enforcement. Where Wazuh is present, review its Active Response scope and follow the [coexistence instructions](../../../docs/fleet.md#coexist-with-wazuh).

@@ -1,0 +1,54 @@
+server:
+  address: "tcp://0.0.0.0:9091"
+  endpoints:
+    authz:
+      fleet:
+        implementation: "ForwardAuth"
+        authn_strategies:
+          - name: "CookieSession"
+
+log:
+  level: "info"
+
+authentication_backend:
+  password_reset:
+    disable: true
+  file:
+    path: "/private/users.yml"
+
+access_control:
+  default_policy: "deny"
+  rules:
+    - domain: {{ env "FLEET_FQDN" | quote }}
+      subject: ["group:fleet-admins"]
+      policy: "two_factor"
+
+session:
+  name: "fleet_admin_session"
+  inactivity: "15 minutes"
+  expiration: "1 hour"
+  remember_me: "-1s"
+  cookies:
+    - domain: {{ env "FLEET_COOKIE_DOMAIN" | quote }}
+      authelia_url: {{ env "FLEET_LOGIN_URL" | quote }}
+      default_redirection_url: {{ env "FLEET_PUBLIC_URL" | quote }}
+
+regulation:
+  max_retries: 5
+  find_time: "2 minutes"
+  ban_time: "10 minutes"
+
+storage:
+  local:
+    path: "/data/authelia.sqlite3"
+
+notifier:
+  disable_startup_check: true
+  smtp:
+    address: "submissions://smtp.resend.com:465"
+    username: "resend"
+    sender: {{ env "FLEET_MAIL_FROM" | quote }}
+    subject: "[Fleet Guard] {title}"
+    tls:
+      minimum_version: "TLS1.2"
+      server_name: "smtp.resend.com"

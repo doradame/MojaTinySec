@@ -15,6 +15,8 @@ The MojaTinySec source and documentation are distributed under the [MIT License]
 
 Optional integrations consume the access logs of [Apache HTTP Server](https://github.com/apache/httpd/blob/trunk/LICENSE), [Caddy](https://github.com/caddyserver/caddy/blob/master/LICENSE), or [Nginx](https://github.com/nginx/nginx/blob/master/LICENSE). Optional GELF forwarding sends UDP records to a separate receiver, such as Graylog. For Graylog server, see its [SSPL version 1 license](https://github.com/Graylog2/graylog2-server/blob/master/LICENSE).
 
+The optional Fleet Guard SSO stack runs upstream Caddy and Authelia images. Both projects use the Apache License 2.0. Authelia sends verification emails through the Resend SMTP service. [Caddy license](https://github.com/caddyserver/caddy/blob/v2.11.9/LICENSE) · [Authelia license](https://github.com/authelia/authelia/blob/v4.39.28/LICENSE) · [Resend SMTP](https://resend.com/docs/send-with-smtp)
+
 ## IP geolocation and reputation data
 
 - **MaxMind GeoLite2 Country.** IP geolocation data created by [MaxMind](https://www.maxmind.com/). Your use of the data is subject to the [GeoLite End User License Agreement](https://www.maxmind.com/en/geolite/eula), which incorporates CC BY-SA 4.0 and includes additional terms.

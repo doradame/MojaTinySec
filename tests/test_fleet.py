@@ -1,11 +1,14 @@
 import argparse
+import base64
 import contextlib
+from http.client import HTTPConnection
 import io
 import json
 from pathlib import Path
 from queue import Empty
 import secrets
 import tempfile
+from threading import Thread
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -134,6 +137,33 @@ class FleetTests(unittest.TestCase):
         page = fleet.dashboard(data, self.now)
         self.assertIn("&lt;script&gt;", page)
         self.assertNotIn("<script>", page)
+
+    def test_authelia_dashboard_requires_one_verified_identity(self):
+        with self.assertRaisesRegex(ValueError, "private loopback"):
+            fleet.Coordinator(0, self.state, tls=object(), dashboard_auth="authelia")
+        with fleet.Coordinator(0, self.state, dashboard_auth="authelia") as server:
+            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            try:
+                with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
+                    basic = base64.b64encode(f"admin:{self.admin}".encode()).decode()
+
+                    def dashboard_status(*headers):
+                        client.putrequest("GET", "/")
+                        for name, value in headers:
+                            client.putheader(name, value)
+                        client.endheaders()
+                        response = client.getresponse()
+                        response.read()
+                        return response.status
+
+                    identity = (fleet.ADMIN_PROXY_HEADER, "admin@example.net")
+                    self.assertEqual(dashboard_status(("Authorization", f"Basic {basic}")), 403)
+                    self.assertEqual(dashboard_status(identity, identity), 403)
+                    self.assertEqual(dashboard_status(identity), 200)
+            finally:
+                server.shutdown()
+                worker.join()
 
 
 if __name__ == "__main__":

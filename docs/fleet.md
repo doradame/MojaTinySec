@@ -4,7 +4,9 @@ Fleet Guard correlates selected log-triggered rules across MojaTinySec probes. T
 
 The coordinator dashboard shows probe health, last sync, observation or enforcement mode, applied quarantine counts, active quarantines with witnesses and expiry, and recent rule matches. The dashboard is read-only. Enrollment, revocation, and release use the coordinator CLI.
 
-## Coordinator with Docker Compose
+For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).
+
+## Standalone coordinator with Docker Compose
 
 Use a DNS name covered by a trusted certificate. Point its A or AAAA record at the selected interface, according to the intended access path. Each probe needs access to the HTTPS port and a synchronized clock.
 

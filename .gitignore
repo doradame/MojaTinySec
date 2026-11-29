@@ -21,6 +21,9 @@ __pycache__/
 /.fleet-join.lock
 /fleet-state/
 /fleet-tls/
+authelia-private/
+authelia-state/
+/fleet-sso.env
 /fleet.sqlite3*
 /dbip-country-lite*.csv
 /dbip-country-lite*.csv.gz

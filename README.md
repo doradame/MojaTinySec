@@ -100,6 +100,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Operations](docs/operations.md) | Commands, trial workflow, Graylog, rollback, and troubleshooting |
 | [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
 | [Fleet Guard](docs/fleet.md) | Private fleet quarantines, probe enrollment, HTTPS dashboard, and Wazuh coexistence |
+| [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor admin sign-in and email verification for authenticator enrollment |
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |

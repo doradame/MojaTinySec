@@ -39,6 +39,8 @@ SIGNAL_LIFETIME = 3600
 INVITE_LIFETIME = 600
 SYNC_INTERVAL = 5
 ONLINE_AGE = 30
+ADMIN_PROXY_HEADER = "X-MojaTinySec-Admin"
+ADMIN_IDENTITY = re.compile(r"[A-Za-z0-9_.@+:-]{1,128}")
 
 
 def hash_token(value):
@@ -361,14 +363,19 @@ class Coordinator(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, port, path, bind="127.0.0.1", tls=None):
+    def __init__(self, port, path, bind="127.0.0.1", tls=None, dashboard_auth="basic"):
         interface = ipaddress.ip_address(bind)
         if not interface.is_loopback and tls is None:
             raise ValueError("native TLS is required when binding Fleet Guard outside loopback")
+        if dashboard_auth not in ("basic", "authelia"):
+            raise ValueError("unknown Fleet Guard dashboard authentication mode")
+        if dashboard_auth == "authelia" and (not interface.is_loopback or tls is not None):
+            raise ValueError("Authelia dashboard authentication requires a private loopback listener behind Caddy")
         if interface.version == 6:
             self.address_family = socket.AF_INET6
         self.path = path
         self.tls = tls
+        self.dashboard_auth = dashboard_auth
         self.slots = BoundedSemaphore(16)
         super().__init__((bind, port), Handler)
 
@@ -437,6 +444,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/":
             self.respond(404, {"error": "not found"})
             return
+        if self.server.dashboard_auth == "authelia":
+            identities = self.headers.get_all(ADMIN_PROXY_HEADER) or []
+            if (not ipaddress.ip_address(self.client_address[0]).is_loopback
+                    or len(identities) != 1 or not ADMIN_IDENTITY.fullmatch(identities[0])):
+                self.respond(403, {"error": "dashboard requires the authenticated gateway"})
+                return
+        elif not self.basic_dashboard_auth():
+            return
+        now = int(time.time())
+        try:
+            content = dashboard(dashboard_data(self.server.path, now), now)
+        except sqlite3.Error:
+            self.respond(503, {"error": "coordinator unavailable"})
+            return
+        self.respond(200, content, "text/html; charset=utf-8")
+
+    def basic_dashboard_auth(self):
         try:
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Basic ") or len(auth) > 256:
@@ -452,17 +476,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.respond(401, "Fleet Guard authentication required", "text/plain; charset=utf-8",
                          (("WWW-Authenticate", 'Basic realm="MojaTinySec Fleet Guard"'),))
-            return
+            return False
         except sqlite3.Error:
             self.respond(503, {"error": "coordinator unavailable"})
-            return
-        now = int(time.time())
-        try:
-            content = dashboard(dashboard_data(self.server.path, now), now)
-        except sqlite3.Error:
-            self.respond(503, {"error": "coordinator unavailable"})
-            return
-        self.respond(200, content, "text/html; charset=utf-8")
+            return False
+        return True
 
     def do_POST(self):
         if self.path not in ("/v1/join", "/v1/sync"):
@@ -501,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(503, {"error": "coordinator unavailable"})
 
 
-def serve(path, bind, port, cert, key, on_ready=None):
+def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic"):
     if bool(cert) != bool(key):
         raise ValueError("provide both --tls-cert and --tls-key")
     tls = None
@@ -511,8 +529,8 @@ def serve(path, bind, port, cert, key, on_ready=None):
         tls.load_cert_chain(cert, key)
     with database(path) as db:
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
-    with Coordinator(port, path, bind, tls) as server:
-        audit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls))
+    with Coordinator(port, path, bind, tls, dashboard_auth) as server:
+        audit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls), dashboard_auth=dashboard_auth)
         if on_ready:
             on_ready()
         server.serve_forever()

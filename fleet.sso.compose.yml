@@ -1,0 +1,93 @@
+services:
+  gateway:
+    image: caddy:2.11.9-alpine
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    environment:
+      FLEET_FQDN: "${FLEET_FQDN:?Set FLEET_FQDN}"
+      FLEET_AUTH_FQDN: "${FLEET_AUTH_FQDN:?Set FLEET_AUTH_FQDN}"
+    command: [caddy, run, --config, /etc/caddy/Caddyfile, --adapter, caddyfile]
+    ports:
+      - target: 8443
+        published: "${FLEET_HTTPS_PORT:-8443}"
+        host_ip: "${FLEET_BIND_IP:-127.0.0.1}"
+        protocol: tcp
+    volumes:
+      - ./examples/fleet-sso/Caddyfile:/etc/caddy/Caddyfile:ro
+      - type: bind
+        source: "${FLEET_CERT_DIR:?Set FLEET_CERT_DIR}"
+        target: /tls
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /data:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=16m
+      - /config:rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=16m
+    depends_on: [authelia]
+
+  coordinator:
+    build:
+      context: .
+      dockerfile: examples/fleet.Dockerfile
+    user: "10001:10001"
+    network_mode: service:gateway
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    environment:
+      FLEET_PUBLIC_URL: "https://${FLEET_FQDN:?Set FLEET_FQDN}:${FLEET_HTTPS_PORT:-8443}"
+      FLEET_DASHBOARD_AUTH: authelia
+      FLEET_REPORTEDIP: "${FLEET_REPORTEDIP:-0}"
+    command: [serve, --bind, 127.0.0.1, --port, "8878"]
+    volumes:
+      - type: bind
+        source: "${FLEET_STATE_DIR:?Set FLEET_STATE_DIR}"
+        target: /var/lib/mojatinysec-fleet
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+    depends_on:
+      gateway:
+        condition: service_started
+        restart: true
+
+  authelia:
+    image: authelia/authelia:4.39.28
+    user: "10003:10003"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      X_AUTHELIA_CONFIG: /config/configuration.yml
+      X_AUTHELIA_CONFIG_FILTERS: template
+      AUTHELIA_SESSION_SECRET_FILE: /private/session-secret
+      AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /private/storage-key
+      AUTHELIA_NOTIFIER_SMTP_PASSWORD_FILE: /private/resend-key
+      FLEET_FQDN: "${FLEET_FQDN:?Set FLEET_FQDN}"
+      FLEET_PUBLIC_URL: "https://${FLEET_FQDN:?Set FLEET_FQDN}:${FLEET_HTTPS_PORT:-8443}"
+      FLEET_LOGIN_URL: "https://${FLEET_AUTH_FQDN:?Set FLEET_AUTH_FQDN}:${FLEET_HTTPS_PORT:-8443}"
+      FLEET_COOKIE_DOMAIN: "${FLEET_COOKIE_DOMAIN:?Set FLEET_COOKIE_DOMAIN}"
+      FLEET_MAIL_FROM: "${FLEET_MAIL_FROM:?Set FLEET_MAIL_FROM}"
+    volumes:
+      - ./examples/fleet-sso/authelia.yml:/config/configuration.yml:ro
+      - type: bind
+        source: "${FLEET_AUTH_SECRET_DIR:?Set FLEET_AUTH_SECRET_DIR}"
+        target: /private
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${FLEET_AUTH_STATE_DIR:?Set FLEET_AUTH_STATE_DIR}"
+        target: /data
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,uid=10003,gid=10003,mode=0700,size=16m

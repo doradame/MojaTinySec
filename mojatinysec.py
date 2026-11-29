@@ -2667,14 +2667,18 @@ def fleet_command(args, audit):
     if args.fleet_action == "init":
         state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         password = fleet.initialize(state, args.url, args.quorum, args.window, args.duration)
-        print("Dashboard username: admin")
-        print(f"Dashboard password: {password}")
+        if args.dashboard_auth == "authelia":
+            print("Fleet Guard initialized. Sign in to the dashboard through Authelia.")
+        else:
+            print("Dashboard username: admin")
+            print(f"Dashboard password: {password}")
     elif args.fleet_action == "serve":
         def ready():
             Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
 
         on_ready = ready if args.reportedip or os.environ.get("FLEET_REPORTEDIP") == "1" else None
-        fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready)
+        fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
+                    dashboard_auth=args.dashboard_auth)
     elif args.fleet_action == "invite":
         invite = fleet.create_invite(state, args.name)
         audit.emit("fleet_invite_created", probe=args.name, lifetime=fleet.INVITE_LIFETIME)
@@ -2708,6 +2712,10 @@ def fleet_arguments(commands):
     serve.add_argument("--tls-cert", type=absolute, help="certificate chain in PEM format")
     serve.add_argument("--tls-key", type=absolute, help="certificate private key in PEM format")
     serve.add_argument("--reportedip", action="store_true", help="refresh the public ReportedIP snapshot daily")
+    for command in (initialize, serve):
+        command.add_argument("--dashboard-auth", choices=("basic", "authelia"),
+                             default=os.environ.get("FLEET_DASHBOARD_AUTH", "basic"),
+                             help="built-in Basic authentication or the private Authelia gateway")
     actions.add_parser("invite", help="generate a one-use invitation").add_argument("name")
     actions.add_parser("revoke", help="revoke a probe").add_argument("name")
     actions.add_parser("release", help="release a quarantined IP across the fleet").add_argument("ip")

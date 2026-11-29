@@ -18,5 +18,6 @@ If a running session does not show the skill yet, start a new session from the c
 - “Install MojaTinySec on this Ubuntu VPS and start it in observation mode. My Nginx container publishes HTTPS on host port 8443.”
 - “Prepare and preview an enforcement candidate for my staging listener. Leave the installed policy running.”
 - “Set up ReportedIP and Spamhaus DROP in observation mode. Check the scheduled updates for both.”
+- “Set up a Fleet Guard coordinator on this VPS with Authelia and Resend for the admin dashboard. Use my chosen bind IP, HTTPS port, and hostnames. Tell me where to enter the Resend key locally.”
 
 The agent needs shell access to the target to discover its interfaces, listeners, containers, and logs. With only a local checkout, it can draft a candidate and explain what to verify on the VPS. Package installation and systemd changes use the host's normal administrative permissions. Installing the skill itself does not install or start the service.
