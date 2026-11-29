@@ -1,0 +1,11 @@
+[Unit]
+Description=Update the AbuseIPDB reputation feed for MojaTinySec
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/mojatinysec/abuseipdb.key
+
+[Service]
+Type=oneshot
+UMask=0077
+LoadCredential=abuseipdb.key:/etc/mojatinysec/abuseipdb.key
+ExecStart=/usr/local/sbin/mojatinysec-update-abuseipdb

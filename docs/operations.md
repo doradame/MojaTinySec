@@ -11,7 +11,7 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec check` | Validate configuration and load configured data files. |
 | `mojatinysec doctor` | Check local interfaces and log access. In `enforce`, also validate the nftables transaction without applying it. |
 | `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
-| `mojatinysec status` | Show MojaTinySec's live nftables table, its sets, and counters. |
+| `mojatinysec status` | Show live packet and byte counters by rule. Use `--json` for scripts or `--full` for the nftables table and set contents. |
 | `mojatinysec explain IP` | Show configured scope, recorded active scope, kernel decision, and matching audit history when accessible. |
 | `mojatinysec replay SOURCE < log` | Simulate log-triggered rules for one named source on chronologically ordered input. |
 | `mojatinysec preview CANDIDATE` | Compare the configured policy and the candidate using recent log samples. |

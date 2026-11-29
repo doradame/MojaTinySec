@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+directory=/etc/mojatinysec
+config="$directory/config.json"
+current="$directory/dbip-country-lite.csv.gz"
+release=$(date -u +%Y-%m)
+archive="dbip-country-lite-$release.csv.gz"
+
+if [ "$(readlink "$current" || true)" = "$archive" ] && [ -s "$current" ]; then
+    exit 0
+fi
+
+work=$(mktemp -d "$directory/.dbip-update.XXXXXX")
+trap 'rm -f "$work/$archive" "$work/config.json" "$work/current"; rmdir "$work"' EXIT
+curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+    "https://download.db-ip.com/free/$archive" -o "$work/$archive"
+gzip -t "$work/$archive"
+
+python3 - "$config" "$work/config.json" "$work/$archive" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source, candidate, archive = map(Path, sys.argv[1:])
+config = json.loads(source.read_text())
+geo = config["geo"]
+if geo.get("format") != "dbip" or geo.get("mode") not in ("allow", "deny"):
+    raise SystemExit("DB-IP updates require an enabled DB-IP country policy")
+geo["database"] = str(archive)
+candidate.write_text(json.dumps(config))
+PY
+/usr/local/sbin/mojatinysec -c "$work/config.json" check
+
+chmod 0640 "$work/$archive"
+mv -fT "$work/$archive" "$directory/$archive"
+ln -s "$archive" "$work/current"
+mv -fT "$work/current" "$current"
+printf 'Published DB-IP Country Lite %s\n' "$release"

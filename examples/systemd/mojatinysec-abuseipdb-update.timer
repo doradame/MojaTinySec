@@ -1,0 +1,10 @@
+[Unit]
+Description=Download the AbuseIPDB basic blacklist daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

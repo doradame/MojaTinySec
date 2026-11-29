@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a new monthly DB-IP Country Lite database
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

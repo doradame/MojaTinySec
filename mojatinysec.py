@@ -440,6 +440,61 @@ def firewall_exists():
                and entry["table"].get("name") == "mojatinysec" for entry in tables)
 
 
+def firewall_status():
+    chains = ("ingress", "publish_lock")
+    rules = []
+    for chain in chains:
+        result = nft("-j", "list", "chain", *TABLE.split(), chain, check=False)
+        if result.returncode:
+            if "No such file or directory" in result.stderr and not firewall_exists():
+                return None
+            result.check_returncode()
+        rules.extend(item["rule"] for item in json.loads(result.stdout)["nftables"] if "rule" in item)
+    counters = []
+    labels = {"geo": "GeoIP", "rep": "Reputation", "ban": "Temporary ban",
+              "trialban": "Trial ban", "allow": "Trusted exemption"}
+    for rule in rules:
+        chain = rule["chain"]
+        expressions = rule["expr"]
+        counter = next((entry["counter"] for entry in expressions if "counter" in entry), None)
+        if counter is None:
+            continue
+        matches = [entry["match"] for entry in expressions if "match" in entry]
+        reference = next((match["right"] for match in matches
+                          if isinstance(match["right"], str) and match["right"].startswith("@")), "")
+        reference_match = re.fullmatch(r"@([a-z]+)([46])(?:net)?", reference)
+        reason = "Publish Lock" if chain == "publish_lock" else "Other"
+        family = None
+        if reference_match:
+            name, family = reference_match.groups()
+            reason = labels.get(name, reason)
+        protocol = next((match["left"]["payload"]["protocol"] for match in matches
+                         if match["left"].get("payload", {}).get("field") == "dport"), None)
+        if protocol is None and chain == "publish_lock":
+            protocol = next((match["right"] for match in matches
+                             if match["left"].get("meta", {}).get("key") == "l4proto"), None)
+        counters.append({"reason": reason, "family": family, "protocol": protocol,
+                         "action": "drop" if any("drop" in entry for entry in expressions) else "return",
+                         "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
+    return counters
+
+
+def print_firewall_status(counters):
+    if counters is None:
+        print("MojaTinySec firewall table is absent")
+        return
+    print("MojaTinySec firewall table is active")
+    if not counters:
+        print("No active packet counters")
+        return
+    print(f"{'Reason':<19} {'Traffic':<10} {'Action':<7} {'Packets':>12} {'Bytes':>14}  Set")
+    for entry in counters:
+        family = f"IPv{entry['family']}" if entry["family"] else ""
+        traffic = " ".join(filter(None, (family, entry["protocol"])))
+        print(f"{entry['reason']:<19} {traffic:<10} {entry['action']:<7} "
+              f"{entry['packets']:>12} {entry['bytes']:>14}  {entry['set']}")
+
+
 class Audit:
     def __init__(self, graylog):
         self.graylog = graylog
@@ -1943,7 +1998,10 @@ def main():
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     commands.add_parser("ruleset", help="print the generated nftables transaction")
     commands.add_parser("run", help="start the service")
-    commands.add_parser("status", help="show active kernel rules and bans")
+    status_cmd = commands.add_parser("status", help="show live firewall counters")
+    status_formats = status_cmd.add_mutually_exclusive_group()
+    status_formats.add_argument("--full", action="store_true", help="dump the full nftables table")
+    status_formats.add_argument("--json", action="store_true", help="emit counters as JSON")
     commands.add_parser("clear", help="remove only MojaTinySec's table after stopping the service")
     unban = commands.add_parser("unban", help="remove a temporary ban")
     unban.add_argument("ip")
@@ -1979,10 +2037,17 @@ def main():
             return setup(Path(args.config), args.output, args.inventory, args.docker_socket,
                          args.proposal, args.publish_lock)
         if args.command == "status":
-            if firewall_exists():
-                print(nft("list", "table", *TABLE.split()).stdout, end="")
+            if args.full:
+                if firewall_exists():
+                    print(nft("list", "table", *TABLE.split()).stdout, end="")
+                else:
+                    print_firewall_status(None)
             else:
-                print("MojaTinySec firewall table is absent")
+                counters = firewall_status()
+                if args.json:
+                    print(json.dumps({"active": counters is not None, "counters": counters or []}))
+                else:
+                    print_firewall_status(counters)
             return 0
         if args.command == "clear":
             with service_lock():
@@ -2027,6 +2092,15 @@ def main():
             report = preview(config, Config(args.candidate), integer(args.minutes, 1, 1440),
                              integer(args.limit, 0, 1000))
             print(json.dumps(report, indent=2))
+        elif args.command == "doctor":
+            data = None
+            if config.mode == "enforce":
+                print("Doctor: loading policy data. Large GeoIP databases may take a while.",
+                      file=sys.stderr, flush=True)
+                data = Data(config)
+                print("Doctor: checking log access, interfaces, and nftables.",
+                      file=sys.stderr, flush=True)
+            return doctor(config, data, audit)
         elif args.command == "run":
             audit = Audit(config.graylog)
             if config.mode == "enforce" or os.environ.get("NOTIFY_SOCKET"):
@@ -2038,8 +2112,6 @@ def main():
             data = Data(config)
             if args.command == "ruleset":
                 print(data.ruleset(config), end="")
-            elif args.command == "doctor":
-                return doctor(config, data, audit)
             else:
                 audit.emit("config_ok", mode=config.mode, sources=len(config.sources),
                            rules=len(config.rules), geo_ranges=sum(map(len, data.geo.values())),

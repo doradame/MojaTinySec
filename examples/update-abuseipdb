@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Download the AbuseIPDB basic blacklist and publish a MojaTinySec CSV."""
+
+import csv
+import datetime
+import ipaddress
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+
+ENDPOINT = "https://api.abuseipdb.com/api/v2/blacklist"
+OUTPUT = Path("/etc/mojatinysec/abuseipdb-reputation.csv")
+MAX_RESPONSE_SIZE = 8 * 1024 * 1024
+MAX_ENTRIES = 10_000
+FEED_LIFETIME = 48 * 60 * 60
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def download(key):
+    request = urllib.request.Request(
+        ENDPOINT, headers={"Key": key, "Accept": "application/json"}
+    )
+    opener = urllib.request.build_opener(NoRedirect())
+    with opener.open(request, timeout=30) as response:
+        content = response.read(MAX_RESPONSE_SIZE + 1)
+    if len(content) > MAX_RESPONSE_SIZE:
+        raise ValueError("AbuseIPDB response is too large")
+    return json.loads(content)
+
+
+def feed_rows(payload, now):
+    generated = datetime.datetime.fromisoformat(
+        payload["meta"]["generatedAt"].replace("Z", "+00:00")
+    )
+    if generated.tzinfo is None:
+        raise ValueError("AbuseIPDB timestamp has no timezone")
+    generated_at = int(generated.timestamp())
+    expires_at = generated_at + FEED_LIFETIME
+    if generated_at > now + 300 or expires_at <= now:
+        raise ValueError("AbuseIPDB response timestamp is out of range")
+
+    entries = payload["data"]
+    if not isinstance(entries, list) or not 0 < len(entries) <= MAX_ENTRIES:
+        raise ValueError("unexpected AbuseIPDB blacklist size")
+
+    rows = {}
+    for entry in entries:
+        ip = ipaddress.ip_address(entry["ipAddress"])
+        score = entry["abuseConfidenceScore"]
+        if getattr(ip, "scope_id", None) or type(score) is not int or not 0 <= score <= 100:
+            raise ValueError("invalid AbuseIPDB blacklist entry")
+        rows[ip] = max(score, rows.get(ip, 0))
+    return [(str(ip), score, expires_at) for ip, score in rows.items()]
+
+
+def publish(rows):
+    with tempfile.TemporaryDirectory(prefix=".abuseipdb-", dir=OUTPUT.parent) as work:
+        candidate = Path(work) / OUTPUT.name
+        with candidate.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(("ip", "score", "expires_at"))
+            writer.writerows(rows)
+        candidate.chmod(0o640)
+        candidate.replace(OUTPUT)
+
+
+def main():
+    credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    key = (credentials / "abuseipdb.key").read_text(encoding="utf-8").strip()
+    if not key or any(char.isspace() for char in key):
+        raise ValueError("invalid AbuseIPDB API key")
+    rows = feed_rows(download(key), int(time.time()))
+    publish(rows)
+    print(f"Published {len(rows)} AbuseIPDB reputation entries")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except urllib.error.HTTPError as error:
+        raise SystemExit(f"AbuseIPDB request failed (HTTP {error.code})") from None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise SystemExit("AbuseIPDB update failed while reading credentials, downloading, or validating data") from None

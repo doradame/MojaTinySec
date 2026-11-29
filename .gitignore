@@ -11,3 +11,6 @@ __pycache__/
 *.zip
 *.log
 /reputation.csv
+/abuseipdb-reputation.csv
+/dbip-country-lite*.csv
+/dbip-country-lite*.csv.gz

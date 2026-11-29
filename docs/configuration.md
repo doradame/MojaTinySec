@@ -79,11 +79,29 @@ Publish replacements by atomic rename at the configured path. Geographic data ca
 
 See [third-party data terms and attribution](../THIRD_PARTY.md#ip-geolocation-and-reputation-data) before using or sharing a provider's data.
 
+For DB-IP on a systemd host, the optional [update script](../examples/update-dbip-country)
+and [systemd units](../examples/systemd/) check daily for the current month's Country
+Lite CSV. Install the script as `/usr/local/sbin/mojatinysec-update-dbip` and the units
+under `/etc/systemd/system/`. Run `systemctl daemon-reload`, then start
+`mojatinysec-dbip-update.service` once to seed the database. Set `geo.database` to
+`/etc/mojatinysec/dbip-country-lite.csv.gz`, restart MojaTinySec to load the new path,
+and enable `mojatinysec-dbip-update.timer` with `systemctl enable --now`.
+The script validates each download before publishing it at that stable path.
+
 ### Reputation
 
 Set `reputation.file` to an absolute path and optionally set `min_score` from 0 to 100. The default threshold is 95. The CSV header is `ip,score,expires_at`. Use one IP address per row, an integer score from 0 to 100, and an expiry as Unix epoch seconds. Expired rows and rows below the threshold are ignored. Accepted entries may expire up to 30 days ahead. For duplicate IPs that pass the threshold, the latest expiry wins.
 
 MojaTinySec consumes the file you supply. Run your provider's downloader or conversion job separately and publish a completed CSV by atomic rename. The service checks configured data files about every 30 seconds and keeps its last loaded data when a refresh fails. On startup, a configured data file must load successfully.
+
+The optional [AbuseIPDB updater](../examples/update-abuseipdb) uses the basic blacklist
+endpoint. Install it as `/usr/local/sbin/mojatinysec-update-abuseipdb` and install the
+matching [systemd units](../examples/systemd/) under `/etc/systemd/system/`. Store your
+API key in `/etc/mojatinysec/abuseipdb.key` with root-only access. Run
+`systemctl daemon-reload` and start `mojatinysec-abuseipdb-update.service` once before
+setting `reputation.file` to `/etc/mojatinysec/abuseipdb-reputation.csv`. Enable
+`mojatinysec-abuseipdb-update.timer` for daily updates. Entries expire 48 hours after
+the provider generated the list. [AbuseIPDB API](https://docs.abuseipdb.com/)
 
 ### Example optional settings
 
