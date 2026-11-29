@@ -16,7 +16,7 @@ mojatinysec -c ./examples/config.json check
 | `sources` | `[]` | Define access logs to follow. |
 | `allow` | `[]` | Exempt trusted IPv4 and IPv6 CIDRs from MojaTinySec blocks. |
 | `geo` | Off | Allow or deny selected countries using a local database. |
-| `reputation` | Omitted | Load scored, expiring IP entries from a local CSV. |
+| `reputation` | Omitted | Use ReportedIP, Spamhaus DROP, and an optional local IP CSV. |
 | `rules` | `[]` | Match access-log events and issue temporary bans. |
 | `graylog` | Omitted | Forward audit events to a GELF UDP input. |
 
@@ -97,18 +97,61 @@ Lite CSV and skip the download if that release is already installed.
 
 ### Reputation
 
-Set `reputation.file` to an absolute path and optionally set `min_score` from 0 to 100. The default threshold is 95. The CSV header is `ip,score,expires_at`. Use one IP address per row, an integer score from 0 to 100, and an expiry as Unix epoch seconds. Expired rows and rows below the threshold are ignored. Accepted entries may expire up to 30 days ahead. For duplicate IPs that pass the threshold, the latest expiry wins.
+`mojatinysec setup` accepts multiple feed names. Use `keep` to retain the current choices or `none` to remove reputation from the configuration. Each feed is optional. The fields below take absolute paths.
+
+| Setup choice | Configuration field | Credentials |
+| --- | --- | --- |
+| `reportedip` | `reputation.reportedip_file` | None. Uses the public GitHub snapshot. |
+| `spamhaus-drop` | `reputation.spamhaus_drop_file` | None. Uses the public IPv4 and IPv6 DROP snapshots. |
+| `abuseipdb` | `reputation.file` | API key in `/etc/mojatinysec/abuseipdb.key`. |
+| `custom` | `reputation.file` | Depends on your upstream. MojaTinySec reads the local CSV. |
+
+#### ReportedIP and Spamhaus DROP
+
+To use both public feeds, select `reportedip spamhaus-drop` in setup or add these fields to your JSON.
+
+```json
+{
+  "reputation": {
+    "reportedip_file": "/etc/mojatinysec/reportedip-reputation.csv",
+    "spamhaus_drop_file": "/etc/mojatinysec/spamhaus-drop.json"
+  }
+}
+```
+
+Seed the choices before starting the service or running policy checks. For a separate proposal, put `-c /etc/mojatinysec/proposed.json` before `update-reputation`. The installer supplies the timers. Enable the timers you want once the corresponding fields are in the installed configuration.
+
+```sh
+sudo mojatinysec update-reputation reportedip
+sudo mojatinysec update-reputation spamhaus-drop
+sudo mojatinysec doctor
+sudo systemctl enable --now mojatinysec-reputation-update@reportedip.timer
+sudo systemctl enable --now mojatinysec-reputation-update@spamhaus-drop.timer
+```
+
+Both timers run daily. ReportedIP selects web attack categories with a score of at least 90 and a report within the last seven days. An entry also expires at most three days after the upstream snapshot date. The updater verifies the CSV against the upstream manifest and retains attribution in the generated file.
+
+DROP matches the exact address coverage of the published IPv4 and IPv6 prefixes. Blocking uses explicit addresses and prefixes, independent of their cloud provider or autonomous system. Each address family's snapshot expires 48 hours after its upstream timestamp. Add specific trusted client IPs or CIDRs to `allow` when they need an exemption.
+
+Both feeds apply within the configured ingress scope. Review `would_block` events in `observe` before enforcement. A failed update leaves the previous validated file in place. The daemon checks for replacements about every 30 seconds. For a fleet, distribute the ReportedIP CSV with its attribution and original expiries. When turning off a feed, remove its field and disable its timer after adopting the new configuration.
+
+#### Local CSV and AbuseIPDB
+
+Set `reputation.file` to an absolute path and optionally set `min_score` from 0 to 100. The default threshold is 95. The CSV header is `ip,score,expires_at`. Use one IP address per row, an integer score from 0 to 100, and an expiry as Unix epoch seconds. Leading `#` lines may carry attribution. Expired rows and rows below the threshold are ignored. Accepted entries may expire up to 30 days ahead. For duplicate IPs that pass the threshold, the latest expiry wins.
 
 MojaTinySec consumes the file you supply. Run your provider's downloader or conversion job separately and publish a completed CSV by atomic rename. The service checks configured data files about every 30 seconds and keeps its last loaded data when a refresh fails. On startup, a configured data file must load successfully.
 
-The optional [AbuseIPDB updater](../examples/update-abuseipdb) uses the basic blacklist
-endpoint. Install it as `/usr/local/sbin/mojatinysec-update-abuseipdb` and install the
-matching [systemd units](../examples/systemd/) under `/etc/systemd/system/`. Store your
-API key in `/etc/mojatinysec/abuseipdb.key` with root-only access. Run
-`systemctl daemon-reload` and start `mojatinysec-abuseipdb-update.service` once before
-setting `reputation.file` to `/etc/mojatinysec/abuseipdb-reputation.csv`. Enable
-`mojatinysec-abuseipdb-update.timer` for daily updates. Entries expire 48 hours after
-the provider generated the list. [AbuseIPDB API](https://docs.abuseipdb.com/)
+The installer supplies the optional [AbuseIPDB updater](../examples/update-abuseipdb) and its systemd units. Set `reputation.file` to `/etc/mojatinysec/abuseipdb-reputation.csv`. Create the key file with restrictive permissions and paste the key in the local editor.
+
+```sh
+sudo sh -c 'umask 077; touch /etc/mojatinysec/abuseipdb.key'
+sudo chmod 0600 /etc/mojatinysec/abuseipdb.key
+sudoedit /etc/mojatinysec/abuseipdb.key
+sudo systemctl start mojatinysec-abuseipdb-update.service
+sudo systemctl enable --now mojatinysec-abuseipdb-update.timer
+```
+
+The service reads the key through systemd credentials. To seed a separate proposal, run `sudo mojatinysec-update-abuseipdb -c /etc/mojatinysec/proposed.json` after setting the file path in the proposal. Entries expire 48 hours after the provider generated the list. [AbuseIPDB API](https://docs.abuseipdb.com/)
 
 The daily timer makes one blacklist API request per enabled host on a normal
 day. A manual seed or retry adds a request. Ten hosts running the timer would

@@ -4,14 +4,17 @@
 import argparse
 from bisect import bisect_right, insort
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import fcntl
 from functools import lru_cache
 import gzip
 import hashlib
 import io
 import ipaddress
+from itertools import dropwhile
 import json
 import math
 import os
@@ -19,6 +22,7 @@ from pathlib import Path
 import posixpath
 from queue import Full, Queue
 import re
+import shlex
 import signal
 import socket
 import sqlite3
@@ -29,11 +33,22 @@ from tempfile import NamedTemporaryFile
 from threading import Lock, Thread
 import time
 from urllib.parse import unquote
+from urllib.request import urlopen
 import zipfile
 
 TABLE = "inet mojatinysec"
 CHAINS = {"ingress": ("prerouting", -110), "publish_lock": ("forward", -10)}
 CONFIG_PATH = Path("/etc/mojatinysec/config.json")
+FEED_DIR = CONFIG_PATH.parent
+REPORTEDIP_FILE = FEED_DIR / "reportedip-reputation.csv"
+SPAMHAUS_DROP_FILE = FEED_DIR / "spamhaus-drop.json"
+ABUSEIPDB_FILE = FEED_DIR / "abuseipdb-reputation.csv"
+REPORTEDIP_URL = "https://raw.githubusercontent.com/reportedip/reportedip-blacklist/main/"
+SPAMHAUS_DROP_URL = "https://www.spamhaus.org/drop/drop_v{}.json"
+REPORTEDIP_MIN_SCORE = 90
+REPORTEDIP_WEB_CATEGORIES = {15, 16, 19, 21}
+SPAMHAUS_DROP_LIFETIME = 48 * 3600
+MAX_FEED_BYTES = 8 * 1024 * 1024
 RUN_DIR = Path("/run/mojatinysec")
 MAX_LINE = 65536
 MAX_CONTROL = 1048576
@@ -229,13 +244,22 @@ class Config:
         self.geo_format = choice(geo.get("format", "geolite2"), "geolite2", "dbip")
         if self.geo_path and not self.countries:
             raise ValueError("geo requires at least one country")
-        rep = settings(config.get("reputation", {}), "file min_score")
-        self.reputation = absolute(rep["file"]) if rep else None
+        rep = settings(config.get("reputation", {}), "file min_score reportedip_file spamhaus_drop_file")
+        self.reputation = absolute(rep["file"]) if "file" in rep else None
+        self.reportedip = absolute(rep["reportedip_file"]) if "reportedip_file" in rep else None
+        self.spamhaus_drop = absolute(rep["spamhaus_drop_file"]) if "spamhaus_drop_file" in rep else None
+        feed_paths = [path for path in self.reputation_paths if path]
+        if len(set(feed_paths)) != len(feed_paths) or self.geo_path in feed_paths:
+            raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = settings(config.get("graylog", {}), "host port")
         if self.graylog:
             strings([self.graylog["host"]])
             integer(self.graylog.get("port", 12201), 1, 65535)
+
+    @property
+    def reputation_paths(self):
+        return (self.reputation, self.reportedip, self.spamhaus_drop)
 
 
 def by_family(blocks):
@@ -300,10 +324,12 @@ def reputation_entries(path, min_score):
     if path:
         now = time.time()
         with path.open(newline="", encoding="utf-8-sig") as file:
-            rows = csv.DictReader(file)
+            rows = csv.DictReader(dropwhile(lambda line: line.startswith("#"), file))
             if set(rows.fieldnames or []) != {"ip", "score", "expires_at"}:
                 raise ValueError("reputation CSV requires ip,score,expires_at")
             for row in rows:
+                if not all(row.values()) or None in row:
+                    raise ValueError(f"invalid reputation CSV row in {path}")
                 ip = address(row["ip"])
                 score = integer(int(row["score"]), 0, 100)
                 expires = int(row["expires_at"])
@@ -316,30 +342,84 @@ def reputation_entries(path, min_score):
     return active
 
 
+def drop_networks(records, family, now):
+    if not 1 <= len(items(records)) <= 20001 or not all(isinstance(row, dict) for row in records):
+        raise ValueError(f"unexpected Spamhaus DROP IPv{family} snapshot")
+    metadata = records[-1]
+    if (metadata.get("type") != "metadata" or metadata.get("records") != len(records) - 1
+            or not metadata.get("copyright") or not metadata.get("terms")):
+        raise ValueError(f"missing or incomplete Spamhaus DROP IPv{family} metadata")
+    stamp = integer(metadata.get("timestamp"), 1, int(now) + 300)
+    blocks = []
+    for row in records[:-1]:
+        value = row.get("cidr")
+        if not isinstance(value, str) or "/" not in value or "%" in value:
+            raise ValueError(f"invalid Spamhaus DROP IPv{family} prefix")
+        block = ipaddress.ip_network(value)
+        minimum = 8 if family == 4 else 16
+        if block.version != family or block.prefixlen < minimum or not block.is_global or block.is_multicast:
+            raise ValueError(f"unexpected Spamhaus DROP IPv{family} prefix: {block}")
+        blocks.append(block)
+    expiry = stamp + SPAMHAUS_DROP_LIFETIME
+    return tuple(ipaddress.collapse_addresses(blocks)) if expiry > now else (), expiry
+
+
+def timed_elements(entries, now):
+    for target, expiry in entries:
+        if expiry > now:
+            yield f"{target} timeout {max(1, int(expiry - now))}s"
+
+
+def element_batches(name, entries):
+    batch = []
+    for entry in entries:
+        batch.append(entry)
+        if len(batch) == 512:
+            yield element("add", name, batch)
+            batch.clear()
+    if batch:
+        yield element("add", name, batch)
+
+
 class Data:
     def __init__(self, config):
         read_geo = dbip_blocks if config.geo_format == "dbip" else geo_blocks
         self.geo = by_family(read_geo(config.geo_path, config.countries) if config.geo_path else [])
         self.allow = by_family(config.allow)
         self.reputation = reputation_entries(config.reputation, config.min_score)
-        self.geo_ranges = {}
-        for family, entries in self.geo.items():
-            networks = tuple(map(network, entries))
-            self.geo_ranges[family] = (
-                tuple(int(block.network_address) for block in networks),
-                tuple(int(block.broadcast_address) for block in networks),
-            )
+        self.reportedip = reputation_entries(config.reportedip, REPORTEDIP_MIN_SCORE)
+        self.drop = {}
+        if config.spamhaus_drop:
+            snapshot = settings(json.loads(config.spamhaus_drop.read_text(encoding="utf-8")), "ipv4 ipv6")
+            now = time.time()
+            self.drop = {family: drop_networks(snapshot[f"ipv{family}"], family, now) for family in (4, 6)}
+        self.geo_ranges = {family: range_index(map(network, entries)) for family, entries in self.geo.items()}
+        self.drop_ranges = {family: range_index(blocks) for family, (blocks, _) in self.drop.items()}
+
+    def feed_counts(self):
+        return {"reputation_ips": len(self.reputation), "reportedip_ips": len(self.reportedip),
+                "spamhaus_drop_prefixes": sum(len(blocks) for blocks, _ in self.drop.values())}
+
+    def feed_entries(self, config, family):
+        yield f"rep{family}", ((str(ip), expiry) for ip, expiry in self.reputation.items() if ip.version == family)
+        if config.reportedip:
+            yield f"reported{family}", ((str(ip), expiry) for ip, expiry in self.reportedip.items()
+                                         if ip.version == family)
+        if config.spamhaus_drop:
+            blocks, expiry = self.drop[family]
+            yield f"drop{family}", ((str(block), expiry) for block in blocks)
 
     def reason(self, config, ip, now):
         if config.geo_mode != "off":
-            starts, ends = self.geo_ranges[ip.version]
-            number = int(ip)
-            index = bisect_right(starts, number) - 1
-            listed = index >= 0 and number <= ends[index]
+            listed = in_ranges(ip, self.geo_ranges[ip.version])
             if listed == (config.geo_mode == "deny"):
                 return "geo_" + config.geo_mode
         if self.reputation.get(ip, 0) > now:
             return "reputation"
+        if self.reportedip.get(ip, 0) > now:
+            return "reportedip"
+        if ip.version in self.drop and self.drop[ip.version][1] > now and in_ranges(ip, self.drop_ranges[ip.version]):
+            return "spamhaus_drop"
         return None
 
     def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=()):
@@ -350,38 +430,44 @@ class Data:
                 script.append(f"delete chain {TABLE} {name}")
             script.append(f"add chain {TABLE} {name} {{ type filter hook {hook} priority {priority}; policy accept; }}")
             script.append(f"flush chain {TABLE} {name}")
-        for family, nft_family in ((4, "ip"), (6, "ip6")):
+        now = time.time()
+        for family in (4, 6):
             kind = "ipv4_addr" if family == 4 else "ipv6_addr"
             for name, flags in (("allow", "flags interval;"), ("geo", "flags interval;"),
-                                ("rep", "flags timeout; size 200000;"),
                                 ("ban", "flags timeout; size 100000;"),
                                 ("trialban", "flags timeout; size 100000;")):
                 script.append(f"add set {TABLE} {name}{family} {{ type {kind}; {flags} }}")
-                if name in ("allow", "geo", "rep") or (name == "trialban" and reset_trial):
+                if name in ("allow", "geo") or (name == "trialban" and reset_trial):
                     script.append(f"flush set {TABLE} {name}{family}")
             if family == 6:
                 for name in ("ban6net", "trialban6net"):
                     script.append(f"add set {TABLE} {name} {{ type ipv6_addr; flags timeout; size 100000; }}")
                 if reset_trial:
                     script.append(f"flush set {TABLE} trialban6net")
-            now = time.time()
-            reputations = (f"{ip} timeout {max(1, int(expiry - now))}s"
-                           for ip, expiry in self.reputation.items()
-                           if include_reputation and ip.version == family and expiry > now)
-            for name, entries in (("allow", self.allow[family]), ("geo", self.geo[family]),
-                                  ("rep", reputations)):
-                batch = []
-                for entry in entries:
-                    batch.append(entry)
-                    if len(batch) == 512:
-                        script.append(element("add", f"{name}{family}", batch))
-                        batch.clear()
-                if batch:
-                    script.append(element("add", f"{name}{family}", batch))
+            for name, entries in self.feed_entries(config, family):
+                flags = "interval,timeout" if name == f"drop{family}" else "timeout"
+                script.append(f"add set {TABLE} {name} {{ type {kind}; flags {flags}; size 200000; }}")
+                script.append(f"flush set {TABLE} {name}")
+                if include_reputation:
+                    script.extend(element_batches(name, timed_elements(entries, now)))
+            script.extend(element_batches(f"allow{family}", self.allow[family]))
+            script.extend(element_batches(f"geo{family}", self.geo[family]))
 
         for rules in policy_rules(config, trial).values():
             script.extend(f'{rule} comment "{rule_id(rule)}"' for rule in rules)
         return "\n".join(script) + "\n"
+
+
+def range_index(blocks):
+    bounds = [(int(block.network_address), int(block.broadcast_address)) for block in blocks]
+    return tuple(start for start, _ in bounds), tuple(end for _, end in bounds)
+
+
+def in_ranges(ip, bounds):
+    starts, ends = bounds
+    number = int(ip)
+    index = bisect_right(starts, number) - 1
+    return index >= 0 and number <= ends[index]
 
 
 def ingress_rules(config, trial):
@@ -405,9 +491,14 @@ def ingress_rules(config, trial):
                 yield f"{match} != @geo{family} counter drop"
             if config.geo_mode == "deny":
                 yield f"{match} @geo{family} counter drop"
-            for name in ("rep", "ban", "trialban") if trial else ("rep", "ban"):
+            yield f"{match} @rep{family} counter drop"
+            if config.reportedip:
+                yield f"{match} @reported{family} counter drop"
+            if config.spamhaus_drop:
+                yield f"{match} @drop{family} counter drop"
+            for name in ("ban", "trialban") if trial else ("ban",):
                 yield f"{match} @{name}{family} counter drop"
-                if family == 6 and name != "rep":
+                if family == 6:
                     yield f"{match} & {IPV6_BAN_MASK} @{name}6net counter drop"
 
 
@@ -512,7 +603,8 @@ def firewall_status():
     issues, _ = firewall_drift(snapshot, expected)
     state = "degraded" if issues else "active" if expected is not None else "unverified"
     counters = []
-    labels = {"geo": "GeoIP", "rep": "Reputation", "ban": "Temporary ban",
+    labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP",
+              "ban": "Temporary ban",
               "trialban": "Trial ban", "allow": "Trusted exemption"}
     for item in snapshot:
         if "rule" not in item:
@@ -848,7 +940,7 @@ def emit_decision(audit, action, source, event, rule, **fields):
 
 def signature(config):
     versions = []
-    for path in (config.geo_path, config.reputation):
+    for path in (config.geo_path, *config.reputation_paths):
         if path:
             info = path.stat()
             versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
@@ -942,13 +1034,13 @@ def local_addresses():
         return set()
 
 
-def atomic_json(path, value, mode=0o600):
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+@contextmanager
+def atomic_writer(path, mode):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
         try:
             os.fchmod(file.fileno(), mode)
-            json.dump(value, file, indent=2)
-            file.write("\n")
+            yield file
             file.flush()
             os.fsync(file.fileno())
             os.replace(temporary, path)
@@ -959,6 +1051,97 @@ def atomic_json(path, value, mode=0o600):
                 os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def atomic_json(path, value, mode=0o600):
+    with atomic_writer(path, mode) as file:
+        json.dump(value, file, indent=2)
+        file.write("\n")
+
+
+def fetch_feed(url):
+    with urlopen(url, timeout=20) as response:
+        content = response.read(MAX_FEED_BYTES + 1)
+    if len(content) > MAX_FEED_BYTES:
+        raise ValueError(f"reputation download exceeds {MAX_FEED_BYTES} bytes")
+    return content
+
+
+def utc_seconds(value):
+    if not isinstance(value, str):
+        raise ValueError("missing reputation timestamp")
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return int((stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)).timestamp())
+
+
+def reportedip_rows(content, metadata, now):
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("checksums"), dict):
+        raise ValueError("invalid ReportedIP metadata")
+    if hashlib.sha256(content).hexdigest() != metadata["checksums"].get("blacklist-all.csv"):
+        raise ValueError("ReportedIP CSV checksum mismatch; the mirror may be publishing a new snapshot")
+    stamp = utc_seconds(metadata["generatedAt"])
+    expiry = stamp + 3 * 86400
+    if stamp > now + 300 or expiry <= now:
+        raise ValueError("ReportedIP snapshot date is out of range")
+    rows = csv.DictReader(dropwhile(lambda line: line.startswith("#"),
+                                    io.StringIO(content.decode("utf-8-sig"), newline="")))
+    if rows.fieldnames != ["ip", "confidence", "categories", "last_reported"]:
+        raise ValueError("unexpected ReportedIP CSV columns")
+    count = integer(metadata.get("totalIPs"), 0, 200000)
+    seen = set()
+    accepted = []
+    for row in rows:
+        if not all(row.values()) or None in row:
+            raise ValueError("invalid ReportedIP CSV row")
+        ip = address(row["ip"])
+        if ip in seen or len(seen) >= count:
+            raise ValueError("unexpected ReportedIP CSV entry count")
+        seen.add(ip)
+        score = integer(int(row["confidence"]), 0, 100)
+        categories = {int(value) for value in row["categories"].split(";")}
+        last_reported = utc_seconds(row["last_reported"])
+        if last_reported > now + 300:
+            raise ValueError("future ReportedIP report timestamp")
+        expires_at = min(last_reported + 7 * 86400, expiry)
+        if (ip.is_global and not ip.is_multicast and score >= REPORTEDIP_MIN_SCORE
+                and categories & REPORTEDIP_WEB_CATEGORIES and expires_at > now):
+            accepted.append((str(ip), score, expires_at))
+    if len(seen) != count:
+        raise ValueError("incomplete ReportedIP CSV snapshot")
+    return accepted
+
+
+def update_reputation(config, provider, audit, if_configured=False):
+    output = config.reportedip if provider == "reportedip" else config.spamhaus_drop
+    if not output:
+        if if_configured:
+            return
+        raise ValueError(f"configure the {provider} reputation file before updating it")
+    if provider == "reportedip":
+        metadata = json.loads(fetch_feed(REPORTEDIP_URL + "metadata.json"))
+        content = fetch_feed(REPORTEDIP_URL + "blacklist-all.csv")
+        rows = reportedip_rows(content, metadata, time.time())
+        with atomic_writer(output, 0o640) as file:
+            file.write("# ReportedIP / Patrick Schlesinger, CC BY 4.0: https://creativecommons.org/licenses/by/4.0/\n"
+                       "# Source: https://github.com/reportedip/reportedip-blacklist\n"
+                       "# Modified: selected recent web attack IPs and added local expiries.\n")
+            writer = csv.writer(file)
+            writer.writerow(("ip", "score", "expires_at"))
+            writer.writerows(rows)
+        audit.emit("reputation_updated", provider=provider, path=str(output), ips=len(rows),
+                   source_date=metadata["generatedAt"])
+    else:
+        snapshot = {f"ipv{family}": [json.loads(line) for line in fetch_feed(SPAMHAUS_DROP_URL.format(family)).splitlines()
+                                     if line.strip()] for family in (4, 6)}
+        now = time.time()
+        prefixes = {}
+        for family in (4, 6):
+            blocks, expiry = drop_networks(snapshot[f"ipv{family}"], family, now)
+            if expiry <= now:
+                raise ValueError(f"expired Spamhaus DROP IPv{family} snapshot")
+            prefixes[f"ipv{family}_prefixes"] = len(blocks)
+        atomic_json(output, snapshot, mode=0o640)
+        audit.emit("reputation_updated", provider=provider, path=str(output), **prefixes)
 
 
 def scope_report(config):
@@ -972,6 +1155,7 @@ def scope_report(config):
 def active_report(config, expiry=None):
     return {"mode": config.mode, "scope": scope_report(config), "geo_mode": config.geo_mode,
             "countries": sorted(config.countries), "trial_expires_at": expiry,
+            "reportedip": bool(config.reportedip), "spamhaus_drop": bool(config.spamhaus_drop),
             "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None}
 
 
@@ -1001,11 +1185,11 @@ def recover_trial(audit):
         if state["ruleset"]:
             now = time.time()
             commands = [state["ruleset"]]
-            for family in ("4", "6"):
-                entries = [f"{ip} timeout {max(1, int(expiry - now))}s"
-                           for ip, expiry in state["reputation"][family] if expiry > now]
-                for start in range(0, len(entries), 512):
-                    commands.append(element("add", f"rep{family}", entries[start:start + 512]) + "\n")
+            feeds = state.get("feed_elements")
+            if feeds is None:
+                feeds = {f"rep{family}": entries for family, entries in state["reputation"].items()}
+            for name, entries in feeds.items():
+                commands.extend(line + "\n" for line in element_batches(name, timed_elements(entries, now)))
             rows = recover_saved_bans(audit, lambda store: store.active(False)) or []
             commands.extend(line + "\n" for line in ban_statements(rows, now))
             nft("-f", "-", script="".join(commands))
@@ -1181,8 +1365,8 @@ class Runtime:
         state = {"active": active_report(baseline), "candidate": candidate.raw, "confirmed": active_report(candidate),
                  "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False)
                  if self.enforce else None,
-                 "reputation": {str(family): [(str(ip), expiry) for ip, expiry in self.data.reputation.items()
-                                              if ip.version == family] for family in (4, 6)}}
+                 "feed_elements": {name: list(entries) for family in (4, 6)
+                                   for name, entries in self.data.feed_entries(baseline, family)}}
         atomic_json(marker, state)
         trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds)
         self.trial = trial
@@ -1250,7 +1434,7 @@ class Runtime:
                 self.versions = versions
                 self.audit.emit("data_reloaded",
                                 geo_ranges=sum(map(len, candidate.geo.values())),
-                                reputation_ips=len(candidate.reputation))
+                                **candidate.feed_counts())
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
             self.audit.emit("data_reload_failed", 3, detail=error_text(error))
     def saved_bans(self, include_trial):
@@ -1407,7 +1591,7 @@ class Runtime:
                             geo_mode=self.config.geo_mode,
                             publish_lock=self.config.publish_lock,
                             geo_ranges=sum(map(len, self.data.geo.values())),
-                            reputation_ips=len(self.data.reputation))
+                            **self.data.feed_counts())
             refresh_at = time.monotonic() + REFRESH
             firewall_at = time.monotonic() + FIREWALL_CHECK
             watchdog_at = 0
@@ -1653,8 +1837,10 @@ def explain(config, ip):
         if destinations and not any(address(value).version == ip.version for value in destinations):
             report["decision"] = "address_family_out_of_scope"
             return report
-        for name in ("allow", "geo", "rep", "ban", "trialban"):
+        for name in ("allow", "geo", "rep", "reported", "drop", "ban", "trialban"):
             if name == "trialban" and active["trial_expires_at"] is None:
+                continue
+            if (name == "reported" and not active.get("reportedip")) or (name == "drop" and not active.get("spamhaus_drop")):
                 continue
             mode = active["geo_mode"]
             if name == "geo" and mode == "off":
@@ -1664,6 +1850,7 @@ def explain(config, ip):
             if not matches:
                 continue
             report["decision"] = {"allow": "exempt", "geo": "geo_" + mode, "rep": "reputation",
+                                  "reported": "reportedip", "drop": "spamhaus_drop",
                                   "ban": "banned", "trialban": "trial_banned"}[name]
             if entry:
                 report["kernel_entry"] = entry
@@ -1956,6 +2143,62 @@ def setup_sources(raw):
             print("Log file is not present yet. Configure the proxy and run doctor before enforcement.")
 
 
+def reputation_selection(value):
+    selected = set(value.replace(",", " ").split())
+    if selected in ({"keep"}, {"none"}):
+        return selected
+    if selected - {"reportedip", "spamhaus-drop", "abuseipdb", "custom"} or {"abuseipdb", "custom"} <= selected:
+        raise ValueError("Select one or more listed feeds. Choose either AbuseIPDB or a custom CSV for the local file.")
+    return selected
+
+
+def setup_reputation(raw):
+    print("\nReputation feeds")
+    print("  reportedip     Recent web attackers, no key")
+    print("  spamhaus-drop  Listed IPv4 and IPv6 networks, no key")
+    print("  abuseipdb      Blacklist API with a locally stored key")
+    print("  custom         Local IP CSV")
+    current = raw.get("reputation", {})
+    for field in ("reportedip_file", "spamhaus_drop_file", "file"):
+        if field in current:
+            print(f"  Configured {field}: {current[field]}")
+    selected = ask("Choose feeds by name, keep, or none", reputation_selection, "keep")
+    if selected == {"keep"}:
+        return
+    result = {"min_score": current["min_score"]} if "min_score" in current else {}
+    if "reportedip" in selected:
+        result["reportedip_file"] = current.get("reportedip_file", str(REPORTEDIP_FILE))
+    if "spamhaus-drop" in selected:
+        result["spamhaus_drop_file"] = current.get("spamhaus_drop_file", str(SPAMHAUS_DROP_FILE))
+    if "abuseipdb" in selected:
+        result["file"] = str(ABUSEIPDB_FILE)
+    if "custom" in selected:
+        previous = current.get("file", str(FEED_DIR / "reputation.csv"))
+        result["file"] = ask("Absolute path to the local reputation CSV", lambda value: str(absolute(value)), previous)
+    if result.keys() - {"min_score"}:
+        raw["reputation"] = result
+    else:
+        raw.pop("reputation", None)
+
+
+def print_feed_setup(config, output):
+    timers = []
+    config_arg = shlex.quote(str(output.resolve()))
+    for provider, path in (("reportedip", config.reportedip), ("spamhaus-drop", config.spamhaus_drop)):
+        if not path:
+            continue
+        timers.append(f"mojatinysec-reputation-update@{provider}.timer")
+        if not path.is_file():
+            print(f"Seed {provider}: sudo mojatinysec -c {config_arg} update-reputation {provider}")
+    if config.reputation == ABUSEIPDB_FILE:
+        timers.append("mojatinysec-abuseipdb-update.timer")
+        if not ABUSEIPDB_FILE.is_file():
+            print("For AbuseIPDB, store the key locally in /etc/mojatinysec/abuseipdb.key with mode 0600.")
+            print(f"Seed AbuseIPDB: sudo mojatinysec-update-abuseipdb -c {config_arg}")
+    if timers:
+        print("For daily updates after adoption, run sudo systemctl enable --now " + " ".join(timers))
+
+
 def setup(config_path, output, inventory_only, docker_socket, proposal=False, publish_lock=False):
     groups, interfaces, defaults, containers, errors = discover(docker_socket)
     suggested = suggested_ports(groups)
@@ -2037,6 +2280,7 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False, pu
     raw.update(mode="enforce" if proposal else "observe", scope=scope, sources=setup_sources(raw))
     if publish_lock:
         raw["publish_lock"] = {**raw.get("publish_lock", {}), "enabled": True}
+    setup_reputation(raw)
     config = Config(raw=raw)
     print("\nResulting scope")
     print(json.dumps(scope_report(config), indent=2))
@@ -2045,6 +2289,7 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False, pu
         print("Publish Lock covers forwarded Docker bridge DNAT. Check userspace proxy and routed paths separately.")
     if original_output == raw:
         print(f"Configuration is unchanged at {output}.")
+        print_feed_setup(config, output)
         return 0
     if not ask(f"Save {config.mode} configuration to {output}? (y/n)", yes_no, "n"):
         print("Configuration unchanged.")
@@ -2053,6 +2298,7 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False, pu
         raise ValueError(f"{output} changed during setup. Run setup again to review the current file.")
     atomic_json(output, raw, mode=0o640)
     print(f"Saved {output}. The running service and firewall were not changed.")
+    print_feed_setup(config, output)
     if config.mode == "enforce":
         print(f"Review with mojatinysec preview {output}, then use trial when ready.")
     else:
@@ -2070,6 +2316,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="validate configuration and local data")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
+    update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
+    update_cmd.add_argument("provider", choices=("reportedip", "spamhaus-drop"))
+    update_cmd.add_argument("--if-configured", action="store_true", help="skip a feed absent from the configuration")
     commands.add_parser("ruleset", help="print the generated nftables transaction")
     commands.add_parser("run", help="start the service")
     status_cmd = commands.add_parser("status", help="show live firewall counters")
@@ -2153,7 +2402,12 @@ def main():
                 control_request(action=args.command)
             return 0
         config = Config(args.config)
-        if args.command == "publications":
+        if args.command == "update-reputation":
+            if any(path and path.resolve() == Path(args.config).resolve() for path in config.reputation_paths):
+                raise ValueError("a reputation file cannot be the configuration file")
+            audit = Audit(config.graylog)
+            update_reputation(config, args.provider, audit, args.if_configured)
+        elif args.command == "publications":
             print(json.dumps(publication_inventory(config, args.docker_socket), indent=2))
         elif args.command == "replay":
             source = next((source for source in config.sources if source.name == args.source), None)
@@ -2167,7 +2421,7 @@ def main():
                              integer(args.limit, 0, 1000))
             print(json.dumps(report, indent=2))
         elif args.command == "doctor":
-            if config.geo_path or config.reputation:
+            if config.geo_path or any(config.reputation_paths):
                 print("Doctor: loading policy data. Large GeoIP databases may take a while.",
                       file=sys.stderr, flush=True)
             data = Data(config)
@@ -2189,7 +2443,7 @@ def main():
             else:
                 audit.emit("config_ok", mode=config.mode, sources=len(config.sources),
                            rules=len(config.rules), geo_ranges=sum(map(len, data.geo.values())),
-                           reputation_ips=len(data.reputation))
+                           **data.feed_counts())
     except (EOFError, KeyboardInterrupt):
         return 130
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, sqlite3.Error, subprocess.SubprocessError) as error:

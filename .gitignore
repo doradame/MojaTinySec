@@ -12,5 +12,7 @@ __pycache__/
 *.log
 /reputation.csv
 /abuseipdb-reputation.csv
+/reportedip-reputation.csv
+/spamhaus-drop.json
 /dbip-country-lite*.csv
 /dbip-country-lite*.csv.gz

@@ -54,14 +54,14 @@ class SetupTests(unittest.TestCase):
             original = {"allow": ["192.0.2.10/32"], "rules": [{"name": "probe", "paths": ["/probe"]}],
                         "geo": {"mode": "off"}, "graylog": {"host": "log.example"}}
             path.write_text(json.dumps(original))
-            self.run_setup(path, ["web", "", "192.0.2.20", "done", "y"])
+            self.run_setup(path, ["web", "", "192.0.2.20", "done", "", "y"])
             saved = json.loads(path.read_text())
             self.assertEqual(saved["scope"], {"interfaces": ["ens3"], "tcp": [9443, 10443],
                                               "udp": [9443], "destinations": ["192.0.2.20"]})
             for key, value in original.items():
                 self.assertEqual(saved[key], value)
             initial_inode = path.stat().st_ino
-            output = self.run_setup(path, ["", "", "", "done"])
+            output = self.run_setup(path, ["", "", "", "done", ""])
             self.assertIn("unchanged", output)
             self.assertEqual(path.stat().st_ino, initial_inode)
 
@@ -70,7 +70,7 @@ class SetupTests(unittest.TestCase):
             config = Path(directory) / "config.json"
             config.write_text('{"mode":"observe"}\n')
             self.run_setup(config, ["tcp:9443", "", "", "edge", "/var/log/example.jsonl",
-                                    "json", "proxied", "done", "y"], proposal=True)
+                                    "json", "proxied", "done", "", "y"], proposal=True)
             candidate = json.loads(config.with_name("proposed.json").read_text())
             self.assertEqual(candidate["mode"], "enforce")
             self.assertEqual(candidate["sources"][0]["ingress"], "proxied")
@@ -80,9 +80,9 @@ class SetupTests(unittest.TestCase):
     def test_explicit_empty_scope_remains_empty(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"
-            self.run_setup(config, ["none", "none", "", "done", "y"])
+            self.run_setup(config, ["none", "none", "", "done", "", "y"])
             saved = config.read_bytes()
-            self.assertIn("unchanged", self.run_setup(config, ["", "", "", "done"]))
+            self.assertIn("unchanged", self.run_setup(config, ["", "", "", "done", ""]))
             self.assertEqual(config.read_bytes(), saved)
 
     def test_docker_discovery_requests_only_local_port_fields(self):
@@ -105,7 +105,7 @@ class SetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"
             config.write_text('{"mode":"observe"}\n')
-            self.run_setup(config, ["tcp:9443", "", "", "done", "y"], proposal=True, publish_lock=True)
+            self.run_setup(config, ["tcp:9443", "", "", "done", "", "y"], proposal=True, publish_lock=True)
             candidate = mojatinysec.Config(config.with_name("proposed.json"))
             self.assertTrue(candidate.publish_lock)
             with patch("mojatinysec.discover", return_value=self.inventory()):
@@ -114,3 +114,17 @@ class SetupTests(unittest.TestCase):
                          for row in report["publications"]}
             self.assertEqual(approvals, {("tcp", 9443): "approved", ("tcp", 8080): "loopback",
                                          ("udp", 9443): "unapproved"})
+
+    def test_reputation_choices_are_independent_and_removable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            self.run_setup(config, ["web", "", "", "done", "reportedip spamhaus-drop abuseipdb", "y"])
+            chosen = mojatinysec.Config(config)
+            self.assertEqual(chosen.reportedip, mojatinysec.REPORTEDIP_FILE)
+            self.assertEqual(chosen.spamhaus_drop, mojatinysec.SPAMHAUS_DROP_FILE)
+            self.assertEqual(chosen.reputation, mojatinysec.ABUSEIPDB_FILE)
+            self.assertNotIn(".key", config.read_text())
+            self.run_setup(config, ["", "", "", "done", "reportedip", "y"])
+            self.assertEqual(mojatinysec.Config(config).reputation_paths, (None, mojatinysec.REPORTEDIP_FILE, None))
+            self.run_setup(config, ["", "", "", "done", "none", "y"])
+            self.assertNotIn("reputation", json.loads(config.read_text()))

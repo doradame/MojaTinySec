@@ -8,4 +8,4 @@ ConditionPathExists=/etc/mojatinysec/abuseipdb.key
 Type=oneshot
 UMask=0077
 LoadCredential=abuseipdb.key:/etc/mojatinysec/abuseipdb.key
-ExecStart=/usr/local/sbin/mojatinysec-update-abuseipdb
+ExecStart=/usr/local/sbin/mojatinysec-update-abuseipdb --if-configured

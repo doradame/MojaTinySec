@@ -25,6 +25,11 @@ sudo ./install.sh
 
 ```sh
 sudo mojatinysec setup
+```
+
+If you select reputation feeds in setup, [seed the ones you chose](docs/configuration.md#reputation) before validating the configuration.
+
+```sh
 sudo mojatinysec check
 sudo mojatinysec doctor
 sudo systemctl enable --now mojatinysec
@@ -50,9 +55,9 @@ Look for `would_ban` and `would_block` events. The starter config ships with geo
    | Claude Code | `/mojatinysec-install` |
    | Antigravity CLI | `/mojatinysec-install` |
 
-3. **Tell the agent what to install and which services to cover.** Give it the proxy or container name if you know it, the intended host ports, and any services to leave outside the scope. For example:
+3. **Tell the agent what to install and which services to cover.** Give it the proxy or container name if you know it, the intended host ports, and any services to leave outside the scope. You can also choose feeds here. ReportedIP and Spamhaus DROP need no credentials.
 
-   > Inspect this VPS, identify the host ports published by my Caddy container, and install MojaTinySec in observation mode for those ports. Keep SSH outside the scope and verify that MojaTinySec can read the access log.
+   > Inspect this VPS, identify the host ports published by my Caddy container, and install MojaTinySec in observation mode for those ports. Enable ReportedIP and Spamhaus DROP, keep SSH outside the scope, and verify that MojaTinySec can read the access log.
 
 4. **Review the proposed configuration.** Check the interfaces, host ports, and log paths the agent found. If your site is behind a CDN or load balancer, tell the agent so it can configure the source as proxied. Approve package installation and systemd changes through the host's normal administrative prompts.
 

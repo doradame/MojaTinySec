@@ -49,6 +49,8 @@ ip netns add client
 ip link add edge type veth peer name peer netns client
 ip addr add 192.0.2.1/24 dev edge
 ip -6 addr add 2001:db8::1/64 dev edge nodad
+ip addr add 11.123.9.1/24 dev edge
+ip -6 addr add 2600:1234:5::1/64 dev edge nodad
 ip link set edge up
 ip -n client addr add 192.0.2.2/24 dev peer
 ip -n client addr add 192.0.2.3/24 dev peer
@@ -58,6 +60,9 @@ ip -n client addr add 192.0.2.6/24 dev peer
 ip -n client -6 addr add 2001:db8::2/64 dev peer nodad
 ip -n client -6 addr add 2001:db8::5/64 dev peer nodad
 ip -n client -6 addr add 2001:db8::7/64 dev peer nodad
+ip -n client addr add 11.123.9.2/24 dev peer
+ip -n client addr add 11.123.9.3/24 dev peer
+ip -n client -6 addr add 2600:1234:5::2/64 dev peer nodad
 ip -n client link set peer up
 
 # Use a different backend namespace and port so packets traverse FORWARD,
@@ -113,14 +118,26 @@ ip,score,expires_at
 192.0.2.3,99,$expires
 192.0.2.4,99,$expires
 CONFIG
+printf 'ip,score,expires_at\n192.0.2.6,95,%s\n' "$expires" > "$scratch/reportedip.csv"
+python3 - "$scratch/drop.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+import time
+
+metadata = {"type": "metadata", "records": 1, "timestamp": int(time.time()),
+            "copyright": "Synthetic test", "terms": "https://example.org/terms/"}
+Path(sys.argv[1]).write_text(json.dumps({"ipv4": [{"cidr": "11.123.9.0/24"}, metadata],
+                                       "ipv6": [{"cidr": "2600:1234:5::/48"}, metadata]}))
+PY
 cat > "$scratch/config.json" <<CONFIG
 {
   "mode": "enforce",
   "scope": {"interfaces": ["edge"], "tcp": [18080, 18081, 18082]},
   "sources": [{"name": "test", "path": "$scratch/access.jsonl", "format": "json"}],
-  "allow": ["192.0.2.4/32"],
+  "allow": ["192.0.2.4/32", "11.123.9.3/32"],
   "geo": {"mode": "deny", "countries": ["FR"], "database": "$scratch/geo.zip"},
-  "reputation": {"file": "$scratch/reputation.csv"},
+  "reputation": {"file": "$scratch/reputation.csv", "reportedip_file": "$scratch/reportedip.csv", "spamhaus_drop_file": "$scratch/drop.json"},
   "rules": [{"name": "probe", "paths": ["/probe"], "ban_seconds": 12}]
 }
 CONFIG
@@ -173,7 +190,10 @@ must_block --interface 192.0.2.3 http://192.0.2.1:18081/probe
 request --interface 192.0.2.4 http://192.0.2.1:18081/probe
 must_block --interface 192.0.2.5 http://192.0.2.1:18081/probe
 must_block --interface 2001:db8::5 'http://[2001:db8::1]:18082/probe'
-request --interface 192.0.2.6 http://192.0.2.1:18081/probe
+must_block --interface 192.0.2.6 http://192.0.2.1:18081/probe
+must_block --interface 11.123.9.2 http://192.0.2.1:18080/probe
+must_block --interface 2600:1234:5::2 'http://[2001:db8::1]:18082/probe'
+request --interface 11.123.9.3 http://192.0.2.1:18080/probe
 
 for ip in 192.0.2.2 2001:db8::2; do
     printf '{"ts":%s,"ip":"%s","peer_ip":"%s","path":"/probe","status":200}\n' "$(date +%s)" "$ip" "$ip"

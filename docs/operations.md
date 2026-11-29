@@ -9,6 +9,7 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec setup` | Discover local listeners and Docker ports, then interactively write a config or trial proposal. |
 | `mojatinysec publications` | Compare running containers' host port mappings with the configured approval list. |
 | `mojatinysec check` | Validate configuration and load configured data files. |
+| `mojatinysec update-reputation reportedip` or `mojatinysec update-reputation spamhaus-drop` | Validate and publish the selected feed to its configured path. |
 | `mojatinysec doctor` | Validate configured feed data, local interfaces, and log access. In `enforce`, also validate the nftables transaction without applying it. |
 | `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
 | `mojatinysec status` | Check the loaded policy's rule IDs and show live packet counters. Use `--json` for scripts or `--full` for the nftables table and set contents. |

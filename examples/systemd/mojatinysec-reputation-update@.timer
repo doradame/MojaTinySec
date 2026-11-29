@@ -1,0 +1,10 @@
+[Unit]
+Description=Update the %i reputation feed daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

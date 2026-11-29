@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Download the AbuseIPDB basic blacklist and publish a MojaTinySec CSV."""
 
+import argparse
 import csv
 import datetime
 import ipaddress
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import time
 import urllib.error
@@ -15,6 +17,8 @@ import urllib.request
 
 ENDPOINT = "https://api.abuseipdb.com/api/v2/blacklist"
 OUTPUT = Path("/etc/mojatinysec/abuseipdb-reputation.csv")
+CONFIG = OUTPUT.with_name("config.json")
+KEY_FILE = OUTPUT.with_name("abuseipdb.key")
 MAX_RESPONSE_SIZE = 8 * 1024 * 1024
 MAX_ENTRIES = 10_000
 FEED_LIFETIME = 48 * 60 * 60
@@ -74,9 +78,24 @@ def publish(rows):
 
 
 def main():
-    credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
-    key = (credentials / "abuseipdb.key").read_text(encoding="utf-8").strip()
-    if not key or any(char.isspace() for char in key):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-c", "--config", type=Path, help="check the selected configuration before updating")
+    parser.add_argument("--if-configured", action="store_true", help="skip when the installed policy does not use this feed")
+    args = parser.parse_args()
+    if args.config or args.if_configured:
+        config = json.loads((args.config or CONFIG).read_text(encoding="utf-8"))
+        if config.get("reputation", {}).get("file") != str(OUTPUT):
+            if args.if_configured:
+                return
+            raise SystemExit("Set reputation.file to the AbuseIPDB output path in the selected configuration")
+    credentials = os.environ.get("CREDENTIALS_DIRECTORY")
+    key_path = Path(credentials) / KEY_FILE.name if credentials else KEY_FILE
+    with os.fdopen(os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as file:
+        mode = os.fstat(file.fileno()).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise SystemExit("AbuseIPDB key must be a regular file with permissions 0600 or stricter")
+        key = file.read(4097).strip()
+    if not key or len(key) > 4096 or any(char.isspace() for char in key):
         raise ValueError("invalid AbuseIPDB API key")
     rows = feed_rows(download(key), int(time.time()))
     publish(rows)
