@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.key
+*.pem
+*.p12
+/config.json
+*.mmdb
+*.zip
+*.log
+/reputation.csv

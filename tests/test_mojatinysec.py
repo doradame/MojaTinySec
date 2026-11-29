@@ -1,0 +1,178 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+import mojatinysec
+
+
+class MojaTinySecTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.log = self.root / "access.jsonl"
+
+    def config(self, **overrides):
+        config = {
+            "scope": {"interfaces": ["eth0"], "tcp": [80, 443]},
+            "sources": [{"name": "edge", "path": str(self.log), "format": "json"}],
+            "rules": [
+                {"name": "probe", "paths": ["/.git/config"], "ban_seconds": 5},
+                {"name": "auth", "paths": ["/login"], "methods": ["POST"],
+                 "statuses": [401], "hits": 2, "window_seconds": 10},
+            ],
+        }
+        config.update(overrides)
+        self.config_path = self.root / "config.json"
+        self.config_path.write_text(json.dumps(config))
+        return mojatinysec.Config(self.config_path)
+
+    @staticmethod
+    def line(**fields):
+        event = dict(ts=time.time(), ip="192.0.2.10", peer_ip="192.0.2.10",
+                     path="/.git/config", method="GET", host="edge.example", status=404)
+        return json.dumps(event | fields).encode() + b"\n"
+
+    def test_proxy_spoofing_and_encoded_paths(self):
+        config = self.config(allow=["198.51.100.0/24"])
+        source = config.sources[0]
+        policy = mojatinysec.Policy(config)
+        for line in (
+            self.line(ip="198.51.100.20", peer_ip="198.51.100.20"),
+            self.line(ip="192.0.2.22"),
+            self.line(path="/404"),
+        ):
+            self.assertIsNone(policy.match(source, mojatinysec.parse_line(source, line)))
+        line = self.line(path="/%2egit/config?secret=redacted")
+        event = mojatinysec.parse_line(source, line)
+        self.assertEqual(policy.match(source, event).name, "probe")
+
+    def test_event_time_window(self):
+        config = self.config()
+        source = config.sources[0]
+        policy = mojatinysec.Policy(config)
+        for stamp, expected in ((100, None), (110, None), (112, "auth")):
+            line = self.line(ts=stamp, method="POST", status=401, path="/login")
+            rule = policy.match(source, mojatinysec.parse_line(source, line))
+            self.assertEqual(rule.name if rule else None, expected)
+
+    def test_caddy_legacy_direct_and_current_proxied(self):
+        record = {"logger": "http.log.access.edge", "ts": time.time(), "status": 404,
+                  "request": {"remote_ip": "::ffff:192.0.2.10", "host": "edge.example",
+                              "method": "GET", "uri": "/.git/config?token=private"}}
+        direct = mojatinysec.Source("edge", self.log, "caddy", "direct")
+        event = mojatinysec.parse_line(direct, json.dumps(record))
+        self.assertEqual(event.client, event.peer)
+        self.assertEqual(event.path, "/.git/config")
+        record["request"]["client_ip"] = "2001:db8::1"
+        proxied = mojatinysec.Source("edge", self.log, "caddy", "proxied")
+        event = mojatinysec.parse_line(proxied, json.dumps(record))
+        self.assertNotEqual(event.client, event.peer)
+
+    def test_apache_log(self):
+        source = mojatinysec.Source("edge", self.log, "apache", "direct")
+        event = mojatinysec.parse_line(
+            source, b"1700000000123\t192.0.2.10\t192.0.2.10\tedge.example\tGET\t/.git/config\t404\n")
+        self.assertEqual(event.stamp, 1700000000.123)
+        self.assertEqual(event.client, event.peer)
+        self.assertEqual(event.path, "/.git/config")
+        self.assertEqual(event.status, 404)
+
+    def test_geo_and_reputation(self):
+        archive = self.root / "geo.zip"
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr("example-Locations-en.csv", "geoname_id,country_iso_code\n1,IT\n")
+            bundle.writestr("example-Blocks-IPv4.csv", "network,geoname_id\n192.0.2.0/24,1\n")
+            bundle.writestr("example-Blocks-IPv6.csv", "network,geoname_id\n2001:db8::/32,1\n")
+        feed = self.root / "reputation.csv"
+        now = int(time.time())
+        feed.write_text(f"ip,score,expires_at\n192.0.2.55,97,{now + 600}\n192.0.2.56,100,{now - 1}\n")
+        config = self.config(geo={"mode": "allow", "countries": ["IT"], "database": str(archive)},
+                             reputation={"file": str(feed)}, allow=["203.0.113.8/32"])
+        data = mojatinysec.Data(config)
+        self.assertEqual(data.reason(config, mojatinysec.address("198.51.100.1"), now), "geo_allow")
+        self.assertEqual(data.reason(config, mojatinysec.address("192.0.2.55"), now), "reputation")
+        self.assertIsNone(data.reason(config, mojatinysec.address("192.0.2.56"), now))
+        self.assertIsNone(data.reason(config, mojatinysec.address("2001:db8::1"), now))
+        ruleset = data.ruleset(config)
+        self.assertIn("priority -110", ruleset)
+        self.assertIn("fib daddr type local tcp dport { 80, 443 }", ruleset)
+        self.assertIn("ip6 saddr != @geo6 counter drop", ruleset)
+        self.assertIn("203.0.113.8", ruleset)
+        self.assertNotIn("flush set inet mojatinysec ban", ruleset)
+        self.assertLess(ruleset.index("saddr @allow4"), ruleset.index("saddr != @geo4"))
+
+    def test_follower_partial_oversize_rotate_truncate(self):
+        self.log.write_bytes(b"old\n")
+        source = self.config().sources[0]
+        follower = mojatinysec.Follower(source)
+        self.addCleanup(follower.close)
+        audit = Mock()
+        self.assertEqual(list(follower.read(audit)), [])
+        with self.log.open("ab") as file:
+            file.write(b"part")
+        self.assertEqual(list(follower.read(audit)), [])
+        with self.log.open("ab") as file:
+            file.write(b"ial\n" + b"x" * (mojatinysec.MAX_LINE + 1) + b"\nafter\n")
+        self.assertEqual(list(follower.read(audit)), [b"partial", b"", b"after"])
+        self.log.rename(self.root / "rotated")
+        self.log.write_bytes(b"new\n")
+        self.assertEqual(list(follower.read(audit)), [])
+        self.assertEqual(list(follower.read(audit)), [b"new"])
+        self.log.write_bytes(b"x\n")
+        self.assertEqual(list(follower.read(audit)), [])
+        self.assertEqual(list(follower.read(audit)), [b"x"])
+
+    def test_runtime_observation_and_enforcement_commands(self):
+        for mode, action in (("observe", "would_ban"), ("enforce", "ban")):
+            with self.subTest(mode=mode):
+                config = self.config(mode=mode)
+                audit = Mock()
+                runtime = mojatinysec.Runtime(config, audit)
+                self.log.write_bytes(b"")
+                try:
+                    with patch("mojatinysec.nft") as nft:
+                        runtime.process()
+                        self.log.write_bytes(self.line() + self.line(ip="192.0.2.11"))
+                        runtime.process()
+                        self.assertEqual(nft.call_count, int(mode == "enforce"))
+                        if mode == "enforce":
+                            self.assertIn("ban4 { 192.0.2.10 timeout 5s }", nft.call_args.kwargs["script"])
+                    actions = [call.args[0] for call in audit.emit.call_args_list]
+                    self.assertEqual(actions, [action])
+                finally:
+                    runtime.followers[0].close()
+
+    def test_gelf_udp(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(2)
+            audit = mojatinysec.Audit({"host": "127.0.0.1", "port": receiver.getsockname()[1]})
+            with contextlib.redirect_stdout(io.StringIO()) as local:
+                audit.emit("ban", ip="192.0.2.10", rule="probe")
+            self.addCleanup(audit.close)
+            payload = json.loads(receiver.recv(2048))
+            self.assertEqual(payload["_ip"], "192.0.2.10")
+            self.assertEqual(payload["short_message"], "mojatinysec ban")
+            self.assertEqual(json.loads(local.getvalue())["rule"], "probe")
+
+    def test_replay_cli_never_calls_nft(self):
+        self.config(mode="enforce")
+        result = subprocess.run(
+            [sys.executable, str(Path(mojatinysec.__file__)), "-c", str(self.config_path), "replay", "edge"],
+            input=self.line(), capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(result.stdout)["event"], "would_ban")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1310 @@
+#!/usr/bin/env python3
+"""MojaTinySec service and command-line interface."""
+import argparse
+from bisect import bisect_right
+from collections import Counter, OrderedDict, deque
+import csv
+from dataclasses import dataclass
+import fcntl
+from functools import lru_cache
+import io
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+from queue import Full, Queue
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+from threading import Lock, Thread
+import time
+from urllib.parse import unquote
+import zipfile
+
+TABLE = "inet mojatinysec"
+CONFIG_PATH = Path("/etc/mojatinysec/config.json")
+RUN_DIR = Path("/run/mojatinysec")
+MAX_LINE = 65536
+MAX_CONTROL = 1048576
+MAX_TRACKED = 50000
+POLL = 0.25
+REFRESH = 30
+COUNTRY = re.compile(r"[A-Z]{2}")
+IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
+
+
+def settings(obj, keys):
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    if extra := obj.keys() - set(keys.split()):
+        raise ValueError("unknown field(s): " + ", ".join(sorted(extra)))
+    return obj
+
+
+def integer(value, lower, upper):
+    if type(value) is not int or not lower <= value <= upper:
+        raise ValueError(f"expected an integer between {lower} and {upper}")
+    return value
+
+
+def items(value):
+    if not isinstance(value, list):
+        raise ValueError("expected an array")
+    return value
+
+
+def strings(value, pattern=None):
+    for item in items(value):
+        if not isinstance(item, str) or not item or (pattern and not pattern.fullmatch(item)):
+            raise ValueError(f"invalid string: {item!r}")
+    return tuple(value)
+
+
+def choice(value, *choices):
+    if value not in choices:
+        raise ValueError(f"expected one of: {', '.join(choices)}")
+    return value
+
+
+@lru_cache(maxsize=8192)
+def address(value):
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("invalid IP")
+    ip = ipaddress.ip_address(value)
+    if ip.version == 6 and ip.ipv4_mapped:
+        return ip.ipv4_mapped
+    return ip
+
+
+def network(value):
+    block = ipaddress.ip_network(value)
+    if block.version == 6 and block.network_address.ipv4_mapped:
+        mapped = block.network_address.ipv4_mapped
+        return ipaddress.ip_network(f"{mapped}/{block.prefixlen - 96}")
+    return block
+
+
+def absolute(value):
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError("expected an absolute path")
+    return Path(value)
+
+
+@dataclass(frozen=True)
+class Source:
+    name: str
+    path: Path
+    format: str
+    ingress: str
+
+
+@dataclass(frozen=True)
+class Rule:
+    name: str
+    sources: tuple
+    paths: tuple
+    prefixes: tuple
+    methods: tuple
+    statuses: tuple
+    event: str | None
+    hits: int
+    window: int
+    duration: int
+
+
+class Config:
+    def __init__(self, path=None, *, raw=None):
+        if path is not None:
+            with open(path, encoding="utf-8") as file:
+                raw = json.load(file)
+        config = settings(raw, "mode scope sources allow geo reputation rules graylog")
+        self.raw = config
+        self.mode = choice(config.get("mode", "observe"), "observe", "enforce")
+        scope = settings(config.get("scope", {}), "interfaces tcp udp destinations")
+        self.interfaces = strings(scope.get("interfaces", []), INTERFACE)
+        self.ports = {
+            proto: tuple(integer(port, 1, 65535) for port in items(scope.get(proto, [])))
+            for proto in ("tcp", "udp")
+        }
+        self.destinations = tuple(address(ip) for ip in strings(scope.get("destinations", [])))
+        if self.mode == "enforce" and (not self.interfaces or not any(self.ports.values())):
+            raise ValueError("enforce requires interfaces and TCP or UDP ports")
+        self.allow = tuple(network(block) for block in strings(config.get("allow", [])))
+        self.sources = []
+        for item in items(config.get("sources", [])):
+            source = settings(item, "name path format ingress")
+            name = strings([source["name"]], IDENTIFIER)[0]
+            self.sources.append(Source(name, absolute(source["path"]),
+                                       choice(source["format"], "apache", "caddy", "json"),
+                                       choice(source.get("ingress", "direct"), "direct", "proxied")))
+        names = {source.name for source in self.sources}
+        if len(names) != len(self.sources) or len({source.path for source in self.sources}) != len(names):
+            raise ValueError("source names and paths must be unique")
+        self.rules = []
+        for item in items(config.get("rules", [])):
+            rule = settings(item, "name sources paths prefixes methods statuses event hits window_seconds ban_seconds")
+            name = strings([rule["name"]], IDENTIFIER)[0]
+            sources = strings(rule.get("sources", []), IDENTIFIER)
+            if set(sources) - names:
+                raise ValueError(f"unknown source in rule {name}")
+            paths = strings(rule.get("paths", []))
+            prefixes = strings(rule.get("prefixes", []))
+            if any(not path.startswith("/") for path in paths + prefixes):
+                raise ValueError(f"expected an absolute HTTP path in rule {name}")
+            methods = strings(rule.get("methods", []), IDENTIFIER)
+            statuses = tuple(integer(code, 100, 599) for code in items(rule.get("statuses", [])))
+            event = strings([rule["event"]], IDENTIFIER)[0] if "event" in rule else None
+            if not (paths or prefixes or statuses or event):
+                raise ValueError(f"rule {name} needs paths, prefixes, statuses or event")
+            self.rules.append(Rule(name, sources, paths, prefixes, methods, statuses, event,
+                                   integer(rule.get("hits", 1), 1, 100),
+                                   integer(rule.get("window_seconds", 60), 1, 3600),
+                                   integer(rule.get("ban_seconds", 900), 1, 604800)))
+        if len({rule.name for rule in self.rules}) != len(self.rules):
+            raise ValueError("rule names must be unique")
+        geo = settings(config.get("geo", {}), "mode countries database")
+        self.geo_mode = choice(geo.get("mode", "off"), "off", "allow", "deny")
+        self.countries = set(strings(geo.get("countries", []), COUNTRY))
+        self.geo_path = absolute(geo["database"]) if self.geo_mode != "off" else None
+        if self.geo_path and not self.countries:
+            raise ValueError("geo requires at least one country")
+        rep = settings(config.get("reputation", {}), "file min_score")
+        self.reputation = absolute(rep["file"]) if rep else None
+        self.min_score = integer(rep.get("min_score", 95), 0, 100)
+        self.graylog = settings(config.get("graylog", {}), "host port")
+        if self.graylog:
+            strings([self.graylog["host"]])
+            integer(self.graylog.get("port", 12201), 1, 65535)
+
+
+def by_family(blocks):
+    return {
+        family: tuple(map(str, ipaddress.collapse_addresses(
+            block for block in blocks if block.version == family)))
+        for family in (4, 6)
+    }
+
+
+def geo_blocks(path, countries):
+    found = set()
+    blocks = []
+    with zipfile.ZipFile(path) as archive:
+        def rows(suffix):
+            matches = [name for name in archive.namelist() if name.endswith(suffix)]
+            if len(matches) != 1:
+                raise ValueError(f"expected one {suffix} in {path}")
+            with archive.open(matches[0]) as file:
+                yield from csv.DictReader(io.TextIOWrapper(file, encoding="utf-8-sig"))
+
+        locations = {
+            row["geoname_id"]: row["country_iso_code"] for row in rows("-Locations-en.csv")
+        }
+        for family in (4, 6):
+            for row in rows(f"-Blocks-IPv{family}.csv"):
+                country = locations.get(row["geoname_id"])
+                if country in countries:
+                    block = network(row["network"])
+                    if block.version != family:
+                        raise ValueError(f"wrong address family in {path}")
+                    blocks.append(block)
+                    found.add(country)
+    if missing := countries - found:
+        raise ValueError("no GeoIP ranges for " + ", ".join(sorted(missing)))
+    return blocks
+
+
+def reputation_entries(path, min_score):
+    active = {}
+    if path:
+        now = time.time()
+        with path.open(newline="", encoding="utf-8-sig") as file:
+            rows = csv.DictReader(file)
+            if set(rows.fieldnames or []) != {"ip", "score", "expires_at"}:
+                raise ValueError("reputation CSV requires ip,score,expires_at")
+            for row in rows:
+                ip = address(row["ip"])
+                score = integer(int(row["score"]), 0, 100)
+                expires = int(row["expires_at"])
+                if score >= min_score and expires > now:
+                    if expires > now + 30 * 86400:
+                        raise ValueError("reputation entries may expire at most 30 days ahead")
+                    active[ip] = max(expires, active.get(ip, 0))
+                    if len(active) > 200000:
+                        raise ValueError("reputation feed exceeds 200000 active IPs")
+    return active
+
+
+class Data:
+    def __init__(self, config):
+        self.geo = by_family(geo_blocks(config.geo_path, config.countries) if config.geo_path else [])
+        self.allow = by_family(config.allow)
+        self.reputation = reputation_entries(config.reputation, config.min_score)
+        self.geo_ranges = {}
+        for family, entries in self.geo.items():
+            networks = tuple(map(network, entries))
+            self.geo_ranges[family] = (
+                tuple(int(block.network_address) for block in networks),
+                tuple(int(block.broadcast_address) for block in networks),
+            )
+
+    def reason(self, config, ip, now):
+        if config.geo_mode != "off":
+            starts, ends = self.geo_ranges[ip.version]
+            number = int(ip)
+            index = bisect_right(starts, number) - 1
+            listed = index >= 0 and number <= ends[index]
+            if listed == (config.geo_mode == "deny"):
+                return "geo_" + config.geo_mode
+        if self.reputation.get(ip, 0) > now:
+            return "reputation"
+        return None
+
+    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True):
+        script = [f"add table {TABLE}",
+                  f"add chain {TABLE} ingress {{ type filter hook prerouting priority -110; policy accept; }}",
+                  f"flush chain {TABLE} ingress"]
+        for family, nft_family in ((4, "ip"), (6, "ip6")):
+            kind = "ipv4_addr" if family == 4 else "ipv6_addr"
+            for name, flags in (("allow", "flags interval;"), ("geo", "flags interval;"),
+                                ("rep", "flags timeout; size 200000;"),
+                                ("ban", "flags timeout; size 100000;"),
+                                ("trialban", "flags timeout; size 100000;")):
+                script.append(f"add set {TABLE} {name}{family} {{ type {kind}; {flags} }}")
+                if name in ("allow", "geo", "rep") or (name == "trialban" and reset_trial):
+                    script.append(f"flush set {TABLE} {name}{family}")
+            now = time.time()
+            reputations = (f"{ip} timeout {max(1, int(expiry - now))}s"
+                           for ip, expiry in self.reputation.items()
+                           if include_reputation and ip.version == family and expiry > now)
+            for name, entries in (("allow", self.allow[family]), ("geo", self.geo[family]),
+                                  ("rep", reputations)):
+                batch = []
+                for entry in entries:
+                    batch.append(entry)
+                    if len(batch) == 512:
+                        script.append(element("add", f"{name}{family}", batch))
+                        batch.clear()
+                if batch:
+                    script.append(element("add", f"{name}{family}", batch))
+
+            interface_set = ", ".join(json.dumps(i) for i in sorted(set(config.interfaces)))
+            scope = f"meta nfproto ipv{family} iifname {{ {interface_set} }} fib daddr type local"
+            if config.destinations:
+                destinations = ", ".join(sorted({str(ip) for ip in config.destinations if ip.version == family}))
+                if not destinations:
+                    continue
+                scope += f" {nft_family} daddr {{ {destinations} }}"
+            for proto, ports in config.ports.items():
+                if not ports or not config.interfaces:
+                    continue
+                ports_set = ", ".join(map(str, sorted(set(ports))))
+                match = f"{scope} {proto} dport {{ {ports_set} }} {nft_family} saddr"
+                script.append(f"add rule {TABLE} ingress {match} @allow{family} counter return")
+                if config.geo_mode == "allow":
+                    script.append(f"add rule {TABLE} ingress {match} != @geo{family} counter drop")
+                if config.geo_mode == "deny":
+                    script.append(f"add rule {TABLE} ingress {match} @geo{family} counter drop")
+                for name in ("rep", "ban", "trialban") if trial else ("rep", "ban"):
+                    script.append(f"add rule {TABLE} ingress {match} @{name}{family} counter drop")
+        return "\n".join(script) + "\n"
+
+
+def element(verb, name, entries):
+    joined = ", ".join(entries)
+    return f"{verb} element {TABLE} {name} {{ {joined} }}"
+
+
+def nft(*args, script=None, check=True):
+    return subprocess.run(["nft", *args], input=script, text=True, capture_output=True,
+                          check=check, timeout=30, env={**os.environ, "LC_ALL": "C"})
+
+
+def firewall_exists():
+    # Distinguish an absent table from an unavailable or unauthorized firewall.
+    tables = json.loads(nft("-j", "list", "tables").stdout)["nftables"]
+    return any(entry.get("table", {}).get("family") == "inet"
+               and entry["table"].get("name") == "mojatinysec" for entry in tables)
+
+
+class Audit:
+    def __init__(self, graylog):
+        self.graylog = graylog
+        self.hostname = socket.gethostname()
+        self.outbox = Queue(maxsize=1024) if graylog else None
+        self.output_lock = Lock()
+        self.worker = None
+        self.dropped_at = 0
+        if self.outbox is not None:
+            self.worker = Thread(target=self.forward, name="graylog", daemon=True)
+            self.worker.start()
+
+    def emit(self, event, level=6, **fields):
+        stamp = self.local(event, level, fields)
+        if self.outbox is not None:
+            payload = {"version": "1.1", "host": self.hostname, "timestamp": stamp,
+                       "short_message": f"mojatinysec {event}", "level": level, "_event": event}
+            payload.update({f"_{name}": value for name, value in fields.items()
+                            if isinstance(value, (str, int, float))})
+            try:
+                self.outbox.put_nowait(payload)
+            except Full:
+                now = time.monotonic()
+                if now >= self.dropped_at:
+                    self.dropped_at = now + 30
+                    self.local("graylog_queue_full", 4, {})
+
+    def forward(self):
+        remote = None
+        retry_after = 0
+        while True:
+            payload = self.outbox.get()
+            if payload is None:
+                if remote:
+                    remote.close()
+                return
+            if time.monotonic() < retry_after:
+                continue
+            try:
+                if remote is None:
+                    family, kind, protocol, _, target = socket.getaddrinfo(
+                        self.graylog["host"], self.graylog.get("port", 12201), type=socket.SOCK_DGRAM)[0]
+                    remote = socket.socket(family, kind, protocol)
+                    remote.setblocking(False)
+                remote.sendto(json.dumps(payload).encode(), target)
+            except OSError:
+                if remote:
+                    remote.close()
+                    remote = None
+                retry_after = time.monotonic() + 30
+                self.local("graylog_unavailable", 4, {})
+
+    def close(self):
+        if self.outbox is not None:
+            try:
+                self.outbox.put_nowait(None)
+            except Full:
+                return
+            self.worker.join(timeout=0.25)
+
+    def local(self, event, level, fields):
+        stamp = time.time()
+        with self.output_lock:
+            print(json.dumps(dict(timestamp=stamp, event=event, level=level, **fields)), flush=True)
+        return stamp
+
+
+@dataclass(frozen=True)
+class Event:
+    stamp: float
+    client: ipaddress.IPv4Address | ipaddress.IPv6Address
+    peer: ipaddress.IPv4Address | ipaddress.IPv6Address
+    host: str
+    method: str
+    path: str
+    status: int
+    kind: str
+
+
+def parse_line(source, line):
+    if source.format == "apache":
+        stamp, ip, peer, host, method, path, status = line.decode().rstrip("\r\n").split("\t")
+        record = dict(ts=int(stamp) / 1000, ip=ip, peer_ip=peer,
+                      host=host, method=method, path=path, status=status)
+    else:
+        record = json.loads(line)
+    if not isinstance(record, dict):
+        raise ValueError("expected an event object")
+    if source.format == "caddy":
+        if not str(record.get("logger", "")).startswith("http.log.access"):
+            return None
+        request = record["request"]
+        peer = request["remote_ip"]
+        client = request.get("client_ip", peer) if source.ingress == "direct" else request["client_ip"]
+        record = dict(ts=record["ts"], ip=client, peer_ip=peer,
+                      host=request["host"], method=request["method"], path=request["uri"],
+                      status=record["status"])
+    stamp = float(record["ts"])
+    if not math.isfinite(stamp) or stamp <= 0:
+        raise ValueError("invalid timestamp")
+    client = address(record["ip"])
+    peer = address(record["peer_ip"])
+    host, method, path, kind = (record.get(key, default) for key, default in
+                                (("host", ""), ("method", ""), ("path", ""), ("event", "access")))
+    if not all(isinstance(value, str) for value in (host, method, path, kind)):
+        raise ValueError("invalid event fields")
+    path = unquote(path.split("?", 1)[0])
+    return Event(stamp, client, peer, host[:253], method, path,
+                 integer(int(record["status"]), 100, 599), kind)
+
+
+class Policy:
+    def __init__(self, config):
+        self.rules = config.rules
+        self.allow = config.allow
+        self.history = OrderedDict()
+        self.saturated = 0
+
+    def allowed(self, ip):
+        if ip.is_unspecified or ip.is_multicast or ip.is_loopback or ip.is_link_local:
+            return True
+        return any(ip in block for block in self.allow)
+
+    def match(self, source, event):
+        ip = event.client
+        if self.allowed(ip):
+            return None
+        if source.ingress == "direct" and ip != event.peer:
+            return None
+        for rule in self.rules:
+            if rule.sources and source.name not in rule.sources:
+                continue
+            if (rule.paths or rule.prefixes) and not (
+                    event.path in rule.paths or (rule.prefixes and event.path.startswith(rule.prefixes))):
+                continue
+            if rule.methods and event.method not in rule.methods:
+                continue
+            if rule.statuses and event.status not in rule.statuses:
+                continue
+            if rule.event and event.kind != rule.event:
+                continue
+            if rule.hits == 1:
+                return rule
+            key = (rule.name, source.name, ip)
+            # Keep windows in event time even when reading a backlog.
+            if key not in self.history and len(self.history) >= MAX_TRACKED:
+                self.history.popitem(last=False)
+                self.saturated += 1
+            stamps = self.history.setdefault(key, deque())
+            self.history.move_to_end(key)
+            if stamps and event.stamp < stamps[-1]:
+                continue
+            while stamps and stamps[0] <= event.stamp - rule.window:
+                stamps.popleft()
+            stamps.append(event.stamp)
+            if len(stamps) >= rule.hits:
+                del self.history[key]
+                return rule
+        return None
+
+
+def limited_lines(file):
+    while line := file.readline(MAX_LINE + 1):
+        if len(line) <= MAX_LINE:
+            yield line
+        else:
+            while line and not line.endswith(b"\n"):
+                line = file.readline(MAX_LINE + 1)
+            yield b""
+
+
+class Follower:
+    def __init__(self, source):
+        self.source = source
+        self.file = None
+        self.identity = None
+        self.pending = b""
+        self.discard = False
+        self.starting = True
+        self.previous_error = None
+
+    def close(self):
+        if self.file:
+            self.file.close()
+        self.file = None
+        self.identity = None
+        self.pending = b""
+        self.discard = False
+
+    def open(self):
+        # Nonblocking open prevents a misconfigured pipe from stalling every source.
+        fd = os.open(self.source.path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb", buffering=0) as probe:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("source is not a regular file")
+            if self.starting:
+                probe.seek(0, os.SEEK_END)
+            self.file = os.fdopen(os.dup(fd), "rb", buffering=0)
+            self.identity = (info.st_dev, info.st_ino)
+        self.starting = False
+
+    def chunks(self):
+        if not self.file:
+            self.open()
+        data = self.file.read(256 * 1024)
+        if not data:
+            info = self.source.path.stat()
+            if (info.st_dev, info.st_ino) != self.identity:
+                self.close()
+                self.open()
+            elif info.st_size < self.file.tell():
+                self.pending = b""
+                self.discard = False
+                self.file.seek(0)
+        return data
+
+    def read(self, audit):
+        try:
+            data = self.chunks()
+        except (OSError, ValueError) as error:
+            if self.previous_error != str(error):
+                audit.emit("source_unavailable", 4, source=self.source.name, detail=str(error))
+                self.previous_error = str(error)
+            self.starting = False
+            return
+        if self.previous_error:
+            audit.emit("source_available", source=self.source.name)
+            self.previous_error = None
+        if not data:
+            return
+        lines = data.split(b"\n")
+        for line in lines[:-1]:
+            if self.discard or len(self.pending) + len(line) > MAX_LINE:
+                yield b""
+            else:
+                yield self.pending + line
+            self.pending = b""
+            self.discard = False
+        if not self.discard:
+            self.pending += lines[-1]
+            if len(self.pending) > MAX_LINE:
+                self.pending = b""
+                self.discard = True
+
+
+def parse_event(source, line, counts):
+    try:
+        return parse_line(source, line)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        counts[(source.name, "invalid_event")] += 1
+        return None
+
+
+def emit_decision(audit, action, source, event, rule, **fields):
+    audit.emit(action, source=source.name, ip=str(event.client), site=event.host,
+               rule=rule.name, status=event.status, ban_seconds=rule.duration, **fields)
+
+
+def signature(config):
+    versions = []
+    for path in (config.geo_path, config.reputation):
+        if path:
+            info = path.stat()
+            versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+    return tuple(versions)
+
+
+def apply_policy(config, data, **options):
+    nft("-f", "-", script=data.ruleset(config, **options))
+
+
+def atomic_json(path, value, mode=0o600):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            os.fchmod(file.fileno(), mode)
+            json.dump(value, file, indent=2)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def scope_report(config):
+    return {"interfaces": config.interfaces, "destinations": list(map(str, config.destinations)),
+            "ports": config.ports}
+
+
+def active_report(config, expiry=None):
+    return {"mode": config.mode, "scope": scope_report(config), "geo_mode": config.geo_mode,
+            "countries": sorted(config.countries), "trial_expires_at": expiry}
+
+
+def restore_firewall(config, data):
+    if config.mode == "enforce":
+        apply_policy(config, data, reset_trial=True)
+    elif firewall_exists():
+        nft("delete", "table", *TABLE.split())
+
+
+def recover_trial(audit):
+    marker = RUN_DIR / "trial.json"
+    with service_lock():
+        try:
+            state = json.loads(marker.read_text())
+        except FileNotFoundError:
+            return
+        try:
+            installed = Config(CONFIG_PATH).raw
+        except (OSError, ValueError, KeyError):
+            installed = None
+        if state.get("confirming") and installed == state["candidate"]:
+            atomic_json(RUN_DIR / "active.json", state["confirmed"])
+            marker.unlink()
+            return
+        if state["ruleset"]:
+            now = time.time()
+            commands = [state["ruleset"]]
+            for family in ("4", "6"):
+                entries = [f"{ip} timeout {max(1, int(expiry - now))}s"
+                           for ip, expiry in state["reputation"][family] if expiry > now]
+                for start in range(0, len(entries), 512):
+                    commands.append(element("add", f"rep{family}", entries[start:start + 512]) + "\n")
+            nft("-f", "-", script="".join(commands))
+        elif firewall_exists():
+            nft("delete", "table", *TABLE.split())
+        atomic_json(RUN_DIR / "active.json", state["active"])
+        marker.unlink()
+        audit.emit("trial_rolled_back", 4, reason="service_stopped")
+
+
+def notify_systemd(message):
+    location = os.environ["NOTIFY_SOCKET"]
+    if location.startswith("@"):
+        location = "\0" + location[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(message, location)
+
+
+class Control:
+    def __init__(self):
+        self.path = RUN_DIR / "control.sock"
+        self.path.unlink(missing_ok=True)
+        self.listener = socket.socket(socket.AF_UNIX)
+        try:
+            self.listener.bind(str(self.path))
+            self.path.chmod(0o600)
+            self.listener.listen(4)
+            self.listener.setblocking(False)
+        except OSError:
+            self.close()
+            raise
+
+    def close(self):
+        self.listener.close()
+        self.path.unlink(missing_ok=True)
+
+    def poll(self, runtime):
+        try:
+            connection, _ = self.listener.accept()
+        except BlockingIOError:
+            return
+        with connection:
+            connection.settimeout(2)
+            try:
+                with connection.makefile("rb") as request:
+                    result = runtime.command(json.loads(request.readline(MAX_CONTROL + 1)))
+                result = {"ok": True, **result}
+            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile,
+                    csv.Error, subprocess.SubprocessError) as error:
+                result = {"ok": False, "detail": error_text(error)}
+            try:
+                connection.sendall(json.dumps(result).encode() + b"\n")
+            except OSError:
+                pass
+
+
+def control_request(**request):
+    payload = json.dumps(request).encode() + b"\n"
+    if len(payload) > MAX_CONTROL:
+        raise ValueError("trial configuration exceeds 1 MiB")
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(75)
+        connection.connect(str(RUN_DIR / "control.sock"))
+        connection.sendall(payload)
+        with connection.makefile("rb") as response:
+            result = json.loads(response.readline(MAX_LINE))
+    if not result["ok"]:
+        raise ValueError(result["detail"])
+    print(json.dumps(result, indent=2))
+
+
+@dataclass
+class Trial:
+    config: Config
+    data: Data
+    deadline: float
+    expires_at: float
+
+
+class Runtime:
+    def __init__(self, config, audit):
+        self.config = config
+        self.audit = audit
+        self.enforce = config.mode == "enforce"
+        self.followers = [Follower(source) for source in config.sources]
+        self.policy = Policy(config)
+        self.counts = Counter()
+        self.recent = OrderedDict()
+        self.versions = signature(config)
+        self.data = Data(config)
+        self.running = True
+        self.trial = None
+        self.retry_rollback_at = 0
+        self.control = None
+
+    def switch(self, config, data, versions):
+        followers = {follower.source: follower for follower in self.followers}
+        self.followers = [followers.pop(source, None) or Follower(source) for source in config.sources]
+        for follower in followers.values():
+            follower.close()
+        if config.graylog != self.config.graylog:
+            self.audit.close()
+            self.audit = Audit(config.graylog)
+        self.config = config
+        self.enforce = config.mode == "enforce"
+        self.policy = Policy(config)
+        self.data = data
+        self.versions = versions
+        self.recent.clear()
+
+    def command(self, request):
+        action = request["action"]
+        if action == "trial":
+            return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600))
+        if action not in ("confirm", "rollback"):
+            raise ValueError("unknown control action")
+        if not self.trial:
+            raise ValueError("no active trial")
+        if action == "confirm" and time.monotonic() >= self.trial.deadline:
+            raise ValueError("trial expired")
+        return self.finish_trial(action == "confirm", "operator")
+
+    def begin_trial(self, candidate, seconds):
+        marker = RUN_DIR / "trial.json"
+        if self.trial or marker.exists():
+            raise ValueError("a trial is already active")
+        baseline = self.config
+        if Config(CONFIG_PATH).raw != baseline.raw:
+            raise ValueError("installed configuration changed; restart MojaTinySec before starting a trial")
+        if candidate.mode != "enforce":
+            raise ValueError("trial candidate must use enforce mode")
+        if candidate.raw == baseline.raw:
+            raise ValueError("candidate is identical to the installed policy")
+        if not self.enforce and firewall_exists():
+            raise ValueError("an existing MojaTinySec table is active in observe mode; clear it before a trial")
+        versions = signature(candidate)
+        data = Data(candidate)
+        if doctor(candidate, data, self.audit):
+            raise ValueError("candidate failed preflight")
+        state = {"active": active_report(baseline), "candidate": candidate.raw, "confirmed": active_report(candidate),
+                 "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False)
+                 if self.enforce else None,
+                 "reputation": {str(family): [(str(ip), expiry) for ip, expiry in self.data.reputation.items()
+                                              if ip.version == family] for family in (4, 6)}}
+        atomic_json(marker, state)
+        trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds)
+        self.trial = trial
+        try:
+            apply_policy(candidate, data, trial=True, reset_trial=True)
+            self.switch(candidate, data, versions)
+            atomic_json(RUN_DIR / "active.json", active_report(candidate, trial.expires_at))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.finish_trial(False, "activation_failed")
+            raise
+        self.audit.emit("trial_started", expires_at=trial.expires_at, seconds=seconds)
+        return {"trial_expires_at": trial.expires_at, "scope": scope_report(candidate)}
+
+    def finish_trial(self, confirm, reason):
+        trial = self.trial
+        marker = RUN_DIR / "trial.json"
+        if confirm:
+            if Config(CONFIG_PATH).raw != trial.config.raw:
+                raise ValueError("installed configuration changed during the trial")
+            # Trial bans are isolated. Confirmation retains the policy and existing production bans.
+            apply_policy(self.config, self.data, reset_trial=True)
+            state = json.loads(marker.read_text())
+            atomic_json(marker, {**state, "confirming": True})
+            atomic_json(CONFIG_PATH, self.config.raw, mode=0o640)
+        else:
+            restore_firewall(trial.config, trial.data)
+            self.switch(trial.config, trial.data, None)
+        marker.unlink()
+        self.trial = None
+        self.recent.clear()
+        atomic_json(RUN_DIR / "active.json", active_report(self.config))
+        action = "trial_confirmed" if confirm else "trial_rolled_back"
+        self.audit.emit(action, reason=reason)
+        return {"event": action}
+
+    def expire_trial(self, now):
+        if self.trial and now >= max(self.trial.deadline, self.retry_rollback_at):
+            try:
+                self.finish_trial(False, "expired")
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self.audit.emit("trial_rollback_failed", 3, detail=error_text(error))
+                self.retry_rollback_at = now + 1
+
+    def stop(self, signum, frame):
+        self.running = False
+
+    def refresh(self):
+        config = self.config
+        try:
+            versions = signature(config)
+            if versions != self.versions:
+                candidate = Data(config)
+                if self.enforce:
+                    apply_policy(config, candidate, trial=bool(self.trial))
+                self.data = candidate
+                self.versions = versions
+                self.audit.emit("data_reloaded",
+                                geo_ranges=sum(map(len, candidate.geo.values())),
+                                reputation_ips=len(candidate.reputation))
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
+            self.audit.emit("data_reload_failed", 3, detail=error_text(error))
+        if self.enforce and not firewall_exists():
+            apply_policy(config, self.data, trial=bool(self.trial))
+            self.recent.clear()
+            self.audit.emit("firewall_restored", 4)
+
+    def process(self):
+        pending = {}
+        now = time.time()
+        monotonic = time.monotonic()
+        for follower in self.followers:
+            source = follower.source
+            for line in follower.read(self.audit):
+                event = parse_event(source, line, self.counts)
+                if event is None or not now - 300 <= event.stamp <= now + 30:
+                    continue
+                if source.ingress == "direct" and event.client != event.peer:
+                    self.counts[(source.name, "client_peer_mismatch")] += 1
+                    continue
+                key = (source.ingress, event.client)
+                if key in pending or self.recent.get(key, 0) > monotonic:
+                    continue
+                if not self.enforce or source.ingress == "proxied":
+                    if not self.policy.allowed(event.client):
+                        reason = self.data.reason(self.config, event.client, now)
+                        if reason:
+                            self.audit.emit("would_block", source=source.name, site=event.host,
+                                            ip=str(event.client), rule=reason, ingress=source.ingress)
+                            self.remember(key, monotonic + 60)
+                            continue
+                if rule := self.policy.match(source, event):
+                    pending[key] = (source, event, rule)
+        script = []
+        for (ingress, ip), (source, event, rule) in pending.items():
+            if self.enforce and ingress == "direct":
+                prefix = "trialban" if self.trial else "ban"
+                script.append(element("add", f"{prefix}{ip.version}", [f"{ip} timeout {rule.duration}s"]))
+        if script:
+            try:
+                nft("-f", "-", script="\n".join(script) + "\n")
+            except subprocess.SubprocessError as error:
+                self.audit.emit("ban_batch_failed", 3, count=len(script), detail=error_text(error))
+                for (ingress, _), (source, event, rule) in pending.items():
+                    if ingress == "direct":
+                        emit_decision(self.audit, "ban_failed", source, event, rule)
+                raise
+        for key, (source, event, rule) in pending.items():
+            applied = self.enforce and source.ingress == "direct"
+            emit_decision(self.audit, "ban" if applied else "would_ban", source, event, rule,
+                          ingress=source.ingress, expires_at=now + rule.duration, trial=bool(self.trial))
+            self.remember(key, monotonic + rule.duration)
+
+    def remember(self, key, deadline):
+        self.recent[key] = deadline
+        self.recent.move_to_end(key)
+        if len(self.recent) > MAX_TRACKED:
+            self.recent.popitem(last=False)
+
+    def run(self):
+        signal.signal(signal.SIGINT, self.stop)
+        signal.signal(signal.SIGTERM, self.stop)
+        try:
+            if self.enforce:
+                apply_policy(self.config, self.data)
+            if os.environ.get("NOTIFY_SOCKET"):
+                self.control = Control()
+                atomic_json(RUN_DIR / "active.json", active_report(self.config))
+                notify_systemd(b"READY=1")
+            self.audit.emit("started", mode=self.config.mode, sources=len(self.followers),
+                            geo_mode=self.config.geo_mode,
+                            geo_ranges=sum(map(len, self.data.geo.values())),
+                            reputation_ips=len(self.data.reputation))
+            refresh_at = time.monotonic() + REFRESH
+            watchdog_at = 0
+            watchdog_seconds = int(os.environ.get("WATCHDOG_USEC", "0")) / 3_000_000
+            while self.running:
+                start = time.monotonic()
+                if self.control and watchdog_seconds and start >= watchdog_at:
+                    notify_systemd(b"WATCHDOG=1")
+                    watchdog_at = start + watchdog_seconds
+                self.expire_trial(start)
+                if self.control:
+                    self.control.poll(self)
+                if start >= refresh_at:
+                    self.refresh()
+                    for (source, event), count in self.counts.items():
+                        self.audit.emit(event, 4, source=source, count=count)
+                    self.counts.clear()
+                    if self.policy.saturated:
+                        self.audit.emit("tracking_limit", 4, evicted=self.policy.saturated)
+                        self.policy.saturated = 0
+                    refresh_at = start + REFRESH
+                self.process()
+                time.sleep(max(0, POLL - (time.monotonic() - start)))
+        finally:
+            if self.control:
+                self.control.close()
+            for follower in self.followers:
+                follower.close()
+            self.audit.emit("stopped")
+            self.audit.close()
+
+
+def replay(config, source, audit):
+    policy = Policy(config)
+    counts = Counter()
+    previous = 0
+    for line in limited_lines(sys.stdin.buffer):
+        event = parse_event(source, line, counts)
+        if event is None:
+            continue
+        if event.stamp < previous:
+            counts[(source.name, "out_of_order_event")] += 1
+            continue
+        previous = event.stamp
+        if rule := policy.match(source, event):
+            emit_decision(audit, "would_ban", source, event, rule, ingress=source.ingress)
+    for (name, event), count in counts.items():
+        audit.emit(event, 4, source=name, count=count)
+
+
+class Simulation:
+    def __init__(self, config, stamp):
+        self.config = config
+        self.policy = Policy(config)
+        self.data = Data(config)
+        self.stamp = stamp
+        self.cooldown = {}
+        self.decisions = {}
+        self.activity = Counter()
+        self.sites = set()
+
+    def add(self, source, event):
+        key = (source.ingress, str(event.client))
+        if source.ingress == "direct" and event.client != event.peer:
+            self.activity["client_peer_mismatch"] += 1
+            return
+        if source.ingress == "direct" and event.host:
+            self.sites.add(event.host)
+        if self.policy.allowed(event.client) or self.cooldown.get(key, 0) > event.stamp:
+            return
+        reason = self.data.reason(self.config, event.client, self.stamp)
+        duration = None
+        if reason is None:
+            rule = self.policy.match(source, event)
+            if not rule:
+                return
+            reason, duration = rule.name, rule.duration
+            self.cooldown[key] = event.stamp + duration
+        decision = (reason, duration)
+        self.activity[reason] += 1
+        self.decisions.setdefault(key, {}).setdefault(
+            decision, {"rule": reason, "ban_seconds": duration, "source": source.name, "site": event.host}
+        )
+
+    def summary(self):
+        return {"scope": scope_report(self.config), "direct_sites_observed": sorted(self.sites),
+                "rule_hits": self.activity, "unique_client_ingresses": len(self.decisions)}
+
+
+def preview(current, candidate, minutes, limit):
+    now = time.time()
+    simulations = Simulation(current, now), Simulation(candidate, now)
+    sources = {}
+    for simulation in simulations:
+        for source in simulation.config.sources:
+            sources.setdefault((source.path, source.format, source.ingress), []).append((simulation, source))
+    events = []
+    stats = {}
+    for (path, format_name, ingress), consumers in sources.items():
+        source = consumers[0][1]
+        label = f"{path} ({format_name}, {ingress})"
+        counts = Counter()
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as file:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("source is not a regular file")
+                size = file.seek(0, os.SEEK_END)
+                # Bound the total snapshot and drop the first partial line.
+                budget = min(4 << 20, (32 << 20) // len(sources))
+                file.seek(max(0, size - budget))
+                snapshot = io.BytesIO(file.read(budget))
+                if size > budget:
+                    snapshot.readline()
+                rows = []
+                for line in limited_lines(snapshot):
+                    if not line.endswith(b"\n") and snapshot.tell() == snapshot.getbuffer().nbytes:
+                        counts[(source.name, "partial_line")] += 1
+                        continue
+                    event = parse_event(source, line, counts)
+                    if event and now - minutes * 60 <= event.stamp <= now:
+                        rows.append((event, consumers))
+                stats[label] = {"events": len(rows), "tail_limited": size > budget,
+                                "input_issues": {name: count for (_, name), count in counts.items()}}
+                events.extend(rows)
+        except (OSError, ValueError) as error:
+            stats[label] = {"error": error_text(error)}
+    for event, consumers in sorted(events, key=lambda row: row[0].stamp):
+        for simulation, source in consumers:
+            simulation.add(source, event)
+    before, after = simulations
+    changes = Counter()
+    examples = []
+    for key in sorted(before.decisions.keys() | after.decisions.keys()):
+        old = before.decisions.get(key, {})
+        new = after.decisions.get(key, {})
+        if old.keys() == new.keys():
+            changes["unchanged"] += 1
+            continue
+        change = "changed" if old and new else "added" if new else "removed"
+        changes[change] += 1
+        if len(examples) < limit:
+            ingress, ip = key
+            examples.append({"ip": ip, "ingress": ingress, "change": change,
+                             "before": list(old.values()), "after": list(new.values())})
+    return {"window_minutes": minutes, "log_samples": stats, "changes": changes, "examples": examples,
+            "before": before.summary(), "after": after.summary()}
+
+
+def recent_audit(ip):
+    result = subprocess.run(
+        ["journalctl", "-u", "mojatinysec.service", "--since", "7 days ago", "--no-pager",
+         "-o", "cat", "--grep", re.escape(json.dumps(str(ip))), "-n", "30"],
+        capture_output=True, text=True, timeout=10
+    )
+    if result.returncode and (result.stderr or result.returncode != 1):
+        result.check_returncode()
+    records = []
+    for line in result.stdout.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("ip") == str(ip):
+            records.append(record)
+    return records
+
+
+def kernel_member(name, ip):
+    result = nft("get", "element", *TABLE.split(), f"{name}{ip.version}",
+                 "{", str(ip), "}", check=False)
+    if result.returncode == 0:
+        return result.stdout.strip()
+    if "No such file or directory" in result.stderr:
+        return None
+    raise ValueError(result.stderr.strip())
+
+
+def explain(config, ip):
+    report = {"ip": str(ip), "decision": None, "configured": active_report(config)}
+    try:
+        report["audit"] = recent_audit(ip)
+    except (OSError, subprocess.SubprocessError) as error:
+        report["audit_error"] = error_text(error)
+    if any(record.get("ingress") == "proxied" for record in report.get("audit", [])):
+        report["proxied_ingress"] = "enforce this client at the CDN or trusted reverse proxy"
+    try:
+        active_path = RUN_DIR / "active.json"
+        active = json.loads(active_path.read_text()) if active_path.exists() else None
+        report["active"] = active
+        if not firewall_exists():
+            report["decision"] = "no_mojatinysec_table"
+            return report
+        if not active or active["mode"] != "enforce":
+            report["decision"] = "kernel_scope_unknown"
+            return report
+        destinations = active["scope"]["destinations"]
+        if destinations and not any(address(value).version == ip.version for value in destinations):
+            report["decision"] = "address_family_out_of_scope"
+            return report
+        for name in ("allow", "geo", "rep", "ban", "trialban"):
+            if name == "trialban" and active["trial_expires_at"] is None:
+                continue
+            mode = active["geo_mode"]
+            if name == "geo" and mode == "off":
+                continue
+            entry = kernel_member(name, ip)
+            matches = not entry if name == "geo" and mode == "allow" else bool(entry)
+            if not matches:
+                continue
+            report["decision"] = {"allow": "exempt", "geo": "geo_" + mode, "rep": "reputation",
+                                  "ban": "banned", "trialban": "trial_banned"}[name]
+            if entry:
+                report["kernel_entry"] = entry
+                if expiry := re.search(r"\bexpires\s+(\S+)", entry):
+                    report["kernel_expires_in"] = expiry.group(1)
+            if name in ("ban", "trialban"):
+                for record in reversed(report.get("audit", [])):
+                    if (record.get("event") == "ban" and bool(record.get("trial")) == (name == "trialban")
+                            and record.get("expires_at", 0) > time.time()):
+                        report["trigger"] = record
+                        break
+            return report
+        report["decision"] = "no_mojatinysec_block"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        report["decision"] = "kernel_unavailable"
+        report["kernel_error"] = error_text(error)
+    return report
+
+
+def error_text(error):
+    return (getattr(error, "stderr", None) or str(error)).strip()[:600]
+
+
+def doctor(config, data, audit):
+    errors = 0
+    interfaces = {name for _, name in socket.if_nameindex()}
+    for name in sorted(set(config.interfaces) - interfaces):
+        audit.emit("interface_missing", 3, interface=name)
+        errors += 1
+    for source in config.sources:
+        follower = Follower(source)
+        try:
+            follower.open()
+        except (OSError, ValueError) as error:
+            audit.emit("source_unavailable", 3, source=source.name, detail=error_text(error))
+            errors += 1
+        finally:
+            follower.close()
+    if config.mode == "enforce":
+        try:
+            nft("-c", "-f", "-", script=data.ruleset(config))
+        except (OSError, subprocess.SubprocessError) as error:
+            audit.emit("firewall_check_failed", 3, detail=error_text(error))
+            errors += 1
+    audit.emit("doctor", level=3 if errors else 6, errors=errors, mode=config.mode)
+    return int(bool(errors))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-c", "--config", default=str(CONFIG_PATH))
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check", help="validate configuration and local data")
+    commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
+    commands.add_parser("ruleset", help="print the generated nftables transaction")
+    commands.add_parser("run", help="start the service")
+    commands.add_parser("status", help="show active kernel rules and bans")
+    commands.add_parser("clear", help="remove only MojaTinySec's table after stopping the service")
+    unban = commands.add_parser("unban", help="remove a temporary ban")
+    unban.add_argument("ip")
+    unban.add_argument("--trial", action="store_true", help="remove a ban generated during a trial")
+    replay_cmd = commands.add_parser("replay", help="simulate rules from chronological access logs on stdin")
+    replay_cmd.add_argument("source")
+    explain_cmd = commands.add_parser("explain", help="show kernel decisions, scope and audit for one IP")
+    explain_cmd.add_argument("ip")
+    preview_cmd = commands.add_parser("preview", help="compare a proposed policy against recent access logs")
+    preview_cmd.add_argument("candidate")
+    preview_cmd.add_argument("--minutes", type=int, default=60)
+    preview_cmd.add_argument("--limit", type=int, default=25)
+    trial_cmd = commands.add_parser("trial", help="temporarily apply an enforcement policy")
+    trial_cmd.add_argument("candidate")
+    trial_cmd.add_argument("--seconds", type=int, default=300)
+    commands.add_parser("confirm", help="persist the active trial policy")
+    commands.add_parser("rollback", help="end an active trial immediately")
+    commands.add_parser("recover-trial", help="restore an interrupted trial after the service stops")
+    args = parser.parse_args()
+    audit = Audit({})
+    try:
+        if args.command == "status":
+            if firewall_exists():
+                print(nft("list", "table", *TABLE.split()).stdout, end="")
+            else:
+                print("MojaTinySec firewall table is absent")
+            return 0
+        if args.command == "clear":
+            with service_lock():
+                if firewall_exists():
+                    nft("delete", "table", *TABLE.split())
+                    audit.emit("firewall_cleared")
+            return 0
+        if args.command == "unban":
+            ip = address(args.ip)
+            prefix = "trialban" if args.trial else "ban"
+            nft("-f", "-", script=element("delete", f"{prefix}{ip.version}", [str(ip)]) + "\n")
+            audit.emit("unban", ip=str(ip), trial=args.trial)
+            return 0
+        if args.command == "recover-trial":
+            recover_trial(audit)
+            return 0
+        if args.command in ("trial", "confirm", "rollback"):
+            if Path(args.config) != CONFIG_PATH:
+                raise ValueError("trial commands control the installed MojaTinySec systemd service")
+            if args.command == "trial":
+                candidate = Config(args.candidate)
+                control_request(action="trial", candidate=candidate.raw,
+                                seconds=integer(args.seconds, 10, 3600))
+            else:
+                control_request(action=args.command)
+            return 0
+        config = Config(args.config)
+        if args.command == "replay":
+            source = next((source for source in config.sources if source.name == args.source), None)
+            if not source:
+                raise ValueError(f"unknown source: {args.source}")
+            replay(config, source, audit)
+        elif args.command == "explain":
+            print(json.dumps(explain(config, address(args.ip)), indent=2))
+        elif args.command == "preview":
+            report = preview(config, Config(args.candidate), integer(args.minutes, 1, 1440),
+                             integer(args.limit, 0, 1000))
+            print(json.dumps(report, indent=2))
+        elif args.command == "run":
+            audit = Audit(config.graylog)
+            if config.mode == "enforce" or os.environ.get("NOTIFY_SOCKET"):
+                with service_lock():
+                    Runtime(config, audit).run()
+            else:
+                Runtime(config, audit).run()
+        else:
+            data = Data(config)
+            if args.command == "ruleset":
+                print(data.ruleset(config), end="")
+            elif args.command == "doctor":
+                return doctor(config, data, audit)
+            else:
+                audit.emit("config_ok", mode=config.mode, sources=len(config.sources),
+                           rules=len(config.rules), geo_ranges=sum(map(len, data.geo.values())),
+                           reputation_ips=len(data.reputation))
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
+        audit.emit("error", 3, detail=error_text(error))
+        return 1
+    finally:
+        audit.close()
+    return 0
+
+
+def service_lock():
+    # Keep the inode stable across daemon restarts and CLI operations.
+    directory = RUN_DIR
+    directory.mkdir(mode=0o755, exist_ok=True)
+    lock = os.fdopen(os.open(directory / "lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise ValueError("an enforcement process already holds /run/mojatinysec/lock") from None
+    return lock
+
+
+if __name__ == "__main__":
+    sys.exit(main())

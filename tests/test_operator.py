@@ -1,0 +1,137 @@
+import json
+from pathlib import Path
+from subprocess import CalledProcessError
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import mojatinysec
+
+
+class OperatorTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.log = self.root / "access.jsonl"
+        self.log.touch()
+        self.installed = self.root / "config.json"
+        self.base = {
+            "mode": "observe",
+            "scope": {"interfaces": ["lo"], "tcp": [443]},
+            "sources": [{"name": "web", "path": str(self.log), "format": "json"}],
+        }
+        self.proposed = self.base | {
+            "mode": "enforce",
+            "scope": {"interfaces": ["lo"], "tcp": [443, 8443]},
+            "rules": [{"name": "probe", "paths": ["/probe"], "ban_seconds": 5}],
+        }
+        self.installed.write_text(json.dumps(self.base))
+        self.patches = patch.multiple(mojatinysec, RUN_DIR=self.root, CONFIG_PATH=self.installed)
+        self.patches.start()
+        self.addCleanup(self.patches.stop)
+
+    def runtime(self):
+        runtime = mojatinysec.Runtime(mojatinysec.Config(self.installed), Mock())
+        self.addCleanup(lambda: [follower.close() for follower in runtime.followers])
+        return runtime
+
+    def test_preview_replays_one_snapshot_for_both_configs(self):
+        now = time.time()
+        base = dict(ts=now - 1, ip="192.0.2.4", peer_ip="192.0.2.4",
+                    host="demo.example", path="/probe", status=404)
+        self.log.write_text("\n".join(json.dumps(row) for row in
+                            (base, base | {"ts": now - 4000}, base | {"ip": "192.0.2.5"})) + "\n")
+        with patch("mojatinysec.nft") as nft:
+            report = mojatinysec.preview(mojatinysec.Config(raw=self.base), mojatinysec.Config(raw=self.proposed), 30, 5)
+            nft.assert_not_called()
+        self.assertEqual(report["changes"], {"added": 1})
+        self.assertEqual(report["examples"][0]["ip"], "192.0.2.4")
+        self.assertEqual(report["examples"][0]["after"][0]["rule"], "probe")
+        self.assertEqual(report["after"]["scope"]["ports"]["tcp"], (443, 8443))
+        self.assertEqual(report["after"]["direct_sites_observed"], ["demo.example"])
+
+    def test_explain_checks_kernel_precedence_and_audit(self):
+        config = mojatinysec.Config(raw=self.proposed)
+        (self.root / "active.json").write_text(json.dumps(mojatinysec.active_report(config)))
+        audit = [{"event": "ban", "rule": "probe", "expires_at": time.time() + 30, "site": "demo.example"}]
+        with patch("mojatinysec.recent_audit", return_value=audit), patch("mojatinysec.firewall_exists", return_value=True):
+            with patch("mojatinysec.kernel_member", side_effect=[None, None, "expires 25s"]) as member:
+                report = mojatinysec.explain(config, mojatinysec.address("192.0.2.4"))
+                self.assertEqual([call.args[0] for call in member.call_args_list], ["allow", "rep", "ban"])
+                self.assertEqual(report["decision"], "banned")
+                self.assertEqual(report["kernel_expires_in"], "25s")
+                self.assertEqual(report["trigger"]["rule"], "probe")
+            with patch("mojatinysec.kernel_member", return_value="192.0.2.4") as member:
+                report = mojatinysec.explain(config, mojatinysec.address("192.0.2.4"))
+                self.assertEqual(report["decision"], "exempt")
+                self.assertEqual(member.call_count, 1)
+
+    def test_trial_expires_and_removes_trial_table_from_observe(self):
+        runtime = self.runtime()
+        with patch("mojatinysec.firewall_exists", side_effect=[False, True]), patch("mojatinysec.nft") as nft:
+            runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
+            self.assertIn("@trialban4", nft.call_args.kwargs["script"])
+            self.assertEqual(json.loads(self.installed.read_text()), self.base)
+            runtime.expire_trial(runtime.trial.deadline + 1)
+            nft.assert_called_with("delete", "table", "inet", "mojatinysec")
+        self.assertFalse(runtime.enforce)
+        self.assertFalse((self.root / "trial.json").exists())
+        self.assertEqual(runtime.audit.emit.call_args.kwargs["reason"], "expired")
+
+    def test_confirm_persists_candidate_and_clears_only_trial_bans(self):
+        runtime = self.runtime()
+        with patch("mojatinysec.firewall_exists", return_value=False), patch("mojatinysec.nft") as nft:
+            runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
+            result = runtime.command({"action": "confirm"})
+        transaction = nft.call_args.kwargs["script"]
+        self.assertIn("flush set inet mojatinysec trialban4", transaction)
+        self.assertNotIn("flush set inet mojatinysec ban4", transaction)
+        self.assertNotIn("saddr @trialban4", transaction)
+        self.assertEqual(result["event"], "trial_confirmed")
+        self.assertEqual(json.loads(self.installed.read_text()), self.proposed)
+        self.assertFalse((self.root / "trial.json").exists())
+
+    def test_service_stop_recovers_previous_enforced_policy(self):
+        baseline = self.proposed | {"scope": self.base["scope"]}
+        self.installed.write_text(json.dumps(baseline))
+        runtime = self.runtime()
+        runtime.data.reputation = {mojatinysec.address("192.0.2.4"): int(time.time()) + 100,
+                                   mojatinysec.address("192.0.2.5"): int(time.time()) - 1}
+        audit = Mock()
+        with patch("mojatinysec.nft") as nft:
+            runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
+            mojatinysec.recover_trial(audit)
+        transaction = nft.call_args.kwargs["script"]
+        self.assertIn("tcp dport { 443 }", transaction)
+        self.assertNotIn("8443", transaction)
+        self.assertNotIn("flush set inet mojatinysec ban4", transaction)
+        self.assertIn("192.0.2.4 timeout", transaction)
+        self.assertNotIn("192.0.2.5 timeout", transaction)
+        self.assertFalse((self.root / "trial.json").exists())
+        self.assertEqual(json.loads(self.installed.read_text()), baseline)
+
+    def test_failed_switch_restores_baseline(self):
+        runtime = self.runtime()
+        with patch("mojatinysec.firewall_exists", return_value=False), patch("mojatinysec.nft") as nft:
+            nft.side_effect = [Mock(), CalledProcessError(1, "nft", stderr="apply failed")]
+            with self.assertRaises(CalledProcessError):
+                runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
+        self.assertIsNone(runtime.trial)
+        self.assertFalse(runtime.enforce)
+        self.assertFalse((self.root / "trial.json").exists())
+
+    def test_recovery_preserves_commit_after_interruption(self):
+        runtime = self.runtime()
+        with patch("mojatinysec.firewall_exists", return_value=False), patch("mojatinysec.nft") as nft:
+            runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
+            marker = self.root / "trial.json"
+            mojatinysec.atomic_json(marker, json.loads(marker.read_text()) | {"confirming": True})
+            mojatinysec.atomic_json(self.installed, self.proposed)
+            nft.reset_mock()
+            mojatinysec.recover_trial(Mock())
+            nft.assert_not_called()
+        state = json.loads((self.root / "active.json").read_text())
+        self.assertIsNone(state["trial_expires_at"])
+        self.assertEqual(state["mode"], "enforce")

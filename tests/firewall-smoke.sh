@@ -1,0 +1,196 @@
+#!/bin/sh
+# Exercise the actual daemon and kernel from isolated network/mount namespaces.
+set -eu
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+
+if [ "${1:-}" != --isolated ]; then
+    if [ "$(id -u)" -ne 0 ]; then
+        echo 'Run with sudo on a development VPS.' >&2
+        exit 1
+    fi
+    exec unshare --net --mount --propagation private -- "$root/tests/firewall-smoke.sh" --isolated
+fi
+
+# Refuse nested setup if invoked directly in the initial network or mount namespace.
+if [ "$(readlink /proc/self/ns/net)" = "$(readlink /proc/1/ns/net)" ] ||
+   [ "$(readlink /proc/self/ns/mnt)" = "$(readlink /proc/1/ns/mnt)" ]; then
+    echo 'Both private namespaces are required.' >&2
+    exit 1
+fi
+
+mount -t tmpfs -o mode=0755 tmpfs /run
+scratch=$(mktemp -d)
+server4=
+server6=
+backend=
+daemon=
+
+cleanup() {
+    result=$?
+    trap - EXIT
+    for pid in "$server4" "$server6" "$backend" "$daemon"; do
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    if [ "$result" -ne 0 ] && [ -f "$scratch/audit" ]; then
+        cat "$scratch/audit" >&2
+    fi
+    ip netns del client 2>/dev/null || true
+    ip netns del backend 2>/dev/null || true
+    rm -rf -- "$scratch"
+    exit "$result"
+}
+trap cleanup EXIT
+
+ip netns add client
+ip link add edge type veth peer name peer netns client
+ip addr add 192.0.2.1/24 dev edge
+ip -6 addr add 2001:db8::1/64 dev edge nodad
+ip link set edge up
+ip -n client addr add 192.0.2.2/24 dev peer
+ip -n client addr add 192.0.2.3/24 dev peer
+ip -n client addr add 192.0.2.4/24 dev peer
+ip -n client addr add 192.0.2.5/24 dev peer
+ip -n client addr add 192.0.2.6/24 dev peer
+ip -n client -6 addr add 2001:db8::2/64 dev peer nodad
+ip -n client -6 addr add 2001:db8::5/64 dev peer nodad
+ip -n client link set peer up
+
+# Use a different backend namespace and port so packets traverse FORWARD,
+# as they do for a Docker bridge published port.
+ip netns add backend
+ip link add inside type veth peer name workload netns backend
+ip addr add 198.51.100.1/24 dev inside
+ip link set inside up
+ip -n backend addr add 198.51.100.2/24 dev workload
+ip -n backend link set workload up
+ip -n backend route add 192.0.2.0/24 via 198.51.100.1
+sysctl -qw net.ipv4.ip_forward=1
+
+nft -f - <<'RULES'
+add table ip mojatinysec_test_nat
+add chain ip mojatinysec_test_nat pre { type nat hook prerouting priority dstnat; policy accept; }
+add rule ip mojatinysec_test_nat pre iifname "edge" ip daddr 192.0.2.1 tcp dport 18081 dnat to 198.51.100.2:28081
+RULES
+
+printf 'ok\n' > "$scratch/probe"
+python3 -m http.server 18080 --bind 192.0.2.1 --directory "$scratch" > "$scratch/http4" 2>&1 &
+server4=$!
+python3 -m http.server 18082 --bind 2001:db8::1 --directory "$scratch" > "$scratch/http6" 2>&1 &
+server6=$!
+ip netns exec backend python3 -m http.server 28081 --bind 198.51.100.2 --directory "$scratch" > "$scratch/http-backend" 2>&1 &
+backend=$!
+
+touch "$scratch/access.jsonl"
+python3 - "$scratch/geo.zip" <<'PY'
+from sys import argv
+from zipfile import ZipFile
+
+with ZipFile(argv[1], "w") as archive:
+    archive.writestr("Test-Locations-en.csv", "geoname_id,country_iso_code\n1,IT\n2,FR\n")
+    archive.writestr(
+        "Test-Blocks-IPv4.csv", "network,geoname_id\n192.0.2.2/31,1\n192.0.2.5/32,2\n"
+    )
+    archive.writestr(
+        "Test-Blocks-IPv6.csv", "network,geoname_id\n2001:db8::2/128,1\n2001:db8::5/128,2\n"
+    )
+PY
+expires=$(($(date +%s) + 60))
+cat > "$scratch/reputation.csv" <<CONFIG
+ip,score,expires_at
+192.0.2.3,99,$expires
+192.0.2.4,99,$expires
+CONFIG
+cat > "$scratch/config.json" <<CONFIG
+{
+  "mode": "enforce",
+  "scope": {"interfaces": ["edge"], "tcp": [18080, 18081, 18082]},
+  "sources": [{"name": "test", "path": "$scratch/access.jsonl", "format": "json"}],
+  "allow": ["192.0.2.4/32"],
+  "geo": {"mode": "deny", "countries": ["FR"], "database": "$scratch/geo.zip"},
+  "reputation": {"file": "$scratch/reputation.csv"},
+  "rules": [{"name": "probe", "paths": ["/probe"], "ban_seconds": 8}]
+}
+CONFIG
+
+wait_event() {
+    attempts=0
+    until grep -Fq "$1" "$scratch/audit"; do
+        kill -0 "$daemon"
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 50 ]; then
+            echo "Timed out waiting for $1" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
+request() {
+    ip netns exec client curl --noproxy '*' -fsS --max-time 0.4 "$@"
+}
+
+must_block() {
+    result=0
+    request "$@" >/dev/null 2>&1 || result=$?
+    if [ "$result" -ne 28 ]; then
+        echo "Expected a dropped connection (curl 28), got $result: $*" >&2
+        return 1
+    fi
+}
+
+request --retry 5 --retry-connrefused --retry-delay 1 http://192.0.2.1:18080/probe
+request --retry 5 --retry-connrefused --retry-delay 1 'http://[2001:db8::1]:18082/probe'
+request --retry 5 --retry-connrefused --retry-delay 1 http://192.0.2.1:18081/probe
+for address in 192.0.2.2 192.0.2.3 192.0.2.4 192.0.2.5 192.0.2.6; do
+    request --interface "$address" http://192.0.2.1:18081/probe
+done
+request --interface 2001:db8::5 'http://[2001:db8::1]:18082/probe'
+
+python3 mojatinysec.py -c "$scratch/config.json" doctor
+python3 mojatinysec.py -c "$scratch/config.json" run > "$scratch/audit" &
+daemon=$!
+wait_event '"event": "started"'
+sleep 0.4
+request --interface 192.0.2.2 http://192.0.2.1:18080/probe
+request --interface 192.0.2.2 http://192.0.2.1:18081/probe
+request 'http://[2001:db8::1]:18082/probe'
+must_block --interface 192.0.2.3 http://192.0.2.1:18081/probe
+request --interface 192.0.2.4 http://192.0.2.1:18081/probe
+must_block --interface 192.0.2.5 http://192.0.2.1:18081/probe
+must_block --interface 2001:db8::5 'http://[2001:db8::1]:18082/probe'
+request --interface 192.0.2.6 http://192.0.2.1:18081/probe
+
+for ip in 192.0.2.2 2001:db8::2; do
+    printf '{"ts":%s,"ip":"%s","peer_ip":"%s","path":"/probe","status":200}\n' "$(date +%s)" "$ip" "$ip"
+done >> "$scratch/access.jsonl"
+
+wait_event '"event": "ban"'
+wait_event '"ip": "2001:db8::2"'
+must_block --interface 192.0.2.2 http://192.0.2.1:18080/probe
+must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
+must_block 'http://[2001:db8::1]:18082/probe'
+python3 mojatinysec.py unban 192.0.2.2
+request --interface 192.0.2.2 http://192.0.2.1:18081/probe
+sleep 8
+request 'http://[2001:db8::1]:18082/probe'
+
+kill "$daemon"
+wait "$daemon"
+daemon=
+sed 's/"mode": "deny", "countries": \["FR"\]/"mode": "allow", "countries": ["IT"]/' \
+    "$scratch/config.json" > "$scratch/allow.json"
+python3 mojatinysec.py -c "$scratch/allow.json" doctor
+python3 mojatinysec.py -c "$scratch/allow.json" run > "$scratch/audit" &
+daemon=$!
+wait_event '"event": "started"'
+request --interface 192.0.2.2 http://192.0.2.1:18081/probe
+request --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
+request --interface 192.0.2.4 http://192.0.2.1:18081/probe
+must_block --interface 192.0.2.5 http://192.0.2.1:18081/probe
+must_block --interface 192.0.2.6 http://192.0.2.1:18081/probe
+must_block --interface 2001:db8::5 'http://[2001:db8::1]:18082/probe'
+echo 'PASS: IPv4, IPv6, pre-DNAT, countries, reputation, allow override, temporary ban, unban and expiry'

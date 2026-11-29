@@ -1,0 +1,15 @@
+example.com {
+	log {
+		output file /var/log/mojatinysec/access.jsonl
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				resp_headers delete
+				request>uri regexp "[?].*$" ""
+			}
+		}
+	}
+
+	reverse_proxy app:8000
+}

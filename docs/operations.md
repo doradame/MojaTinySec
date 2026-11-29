@@ -1,0 +1,66 @@
+# Operations
+
+## Command reference
+
+Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the firewall or control the installed service generally require administrative privileges.
+
+| Command | Behavior |
+| --- | --- |
+| `mojatinysec check` | Validate configuration and load configured data files. |
+| `mojatinysec doctor` | Check local interfaces and log access. In `enforce`, also validate the nftables transaction without applying it. |
+| `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
+| `mojatinysec status` | Show MojaTinySec's live nftables table, its sets, and counters. |
+| `mojatinysec explain IP` | Show configured scope, recorded active scope, kernel decision, and matching audit history when accessible. |
+| `mojatinysec replay SOURCE < log` | Simulate log-triggered rules for one named source on chronologically ordered input. |
+| `mojatinysec preview CANDIDATE` | Compare the configured policy and the candidate using recent log samples. |
+| `mojatinysec trial CANDIDATE` | Preflight and temporarily apply an enforcement policy through the running systemd service. |
+| `mojatinysec confirm` | Save an active trial candidate as the installed policy. |
+| `mojatinysec rollback` | End an active trial and restore the previous policy immediately. |
+| `mojatinysec unban IP` | Remove a temporary ban. Use `--trial` to target a ban created during the trial. |
+| `mojatinysec clear` | Remove MojaTinySec's table after stopping the service. |
+
+## Compare, trial, confirm
+
+1. Copy the installed configuration, make the changes in the copy, and run `preview`. The default window is 60 minutes. Use `--minutes` from 1 to 1440 and `--limit` from 0 to 1000 to control the report. The report identifies unreadable logs and samples truncated by size. Feed comparisons use today's configured data, and the output lists observed direct sites separately from the port scope. A log line without listener information cannot prove which site shares which port.
+2. Set the candidate mode to `enforce` and start a trial. The default duration is 300 seconds. Use `--seconds` from 10 to 3600 to set a different window. The installer-managed service must be running with the current installed config loaded. If an observation-mode service finds a leftover MojaTinySec table, stop and clear it before starting a trial.
+3. Test from a separate client against the relevant listeners. Use `status`, `explain`, and journald to inspect results. A block is applied on the scope selected before DNAT. Check trusted exceptions and any other services sharing those ports.
+4. Run `confirm` before the deadline to save the policy, or run `rollback`. The service restores the previous policy if the trial expires. The systemd stop hook can recover an interrupted trial from its saved rollback state.
+
+Keep edits in the candidate file until confirmation. MojaTinySec retains bans already in its regular sets. Bans generated during a trial use separate sets and are removed at confirmation or rollback. The installed configuration is written atomically on confirmation.
+
+## Read the audit output
+
+```sh
+sudo journalctl -u mojatinysec.service -o cat
+sudo mojatinysec explain 192.0.2.20
+```
+
+`would_ban` and `would_block` describe simulated or proxied decisions. `ban` records a log-triggered ban applied to a kernel set. Configured static filtering happens in the kernel and contributes to nftables counters. The service does not emit a userspace log for every dropped packet.
+
+`explain` checks nftables set membership and looks for matching MojaTinySec records in the past seven days of available journal history. Kernel and journal permissions are independent. A missing trigger can mean that the matching audit event is outside retention or that the kernel ban outlived the available journal.
+
+For Graylog, create a GELF UDP input and set `graylog.host` and optionally `graylog.port` (default 12201). The local log remains available independently of the UDP destination. GELF UDP is best effort. When you need TLS or durable forwarding, send the journal through your existing log shipper. [Graylog GELF documentation](https://go2docs.graylog.org/1380099/getting_in_log_data/gelf.html)
+
+## Troubleshoot
+
+| Symptom | What to check |
+| --- | --- |
+| Service starts but reports no events | Check the actual host file path, rotation, source format, source name in rules, and timestamps. The service follows new entries on startup. |
+| Requests appear in the log but never produce direct bans | Compare `ip` with `peer_ip`, inspect the ingress mode, check the selectors, and verify that the IP is outside the trusted exemptions. |
+| A ban is recorded but traffic still reaches the service | Verify the incoming interface, protocol, original host port, destination IP family, and whether the upstream proxy changes the peer. Confirm that the request comes from outside the host network namespace. |
+| A country policy blocks an expected client | Check exemptions, effective IP, and GeoIP data. In `geo.mode: "allow"`, an unmapped IP is outside the permitted countries. |
+| `doctor` or `explain` cannot access the kernel | Check effective `CAP_NET_ADMIN` in the host network namespace. Some development containers lack it even when running as root. |
+| A dynamic unban changes nothing | Check the static country policy and the reputation feed. Add a trusted CIDR exception only if the client is within your intended network audience. |
+
+## Upgrade or disable enforcement
+
+Rerun `sudo ./install.sh` from the updated checkout, then use `sudo systemctl restart mojatinysec`. The installer preserves the existing config and reloads the unit definitions. MojaTinySec normally retains the nftables table across a stop or restart, including existing bans that have yet to expire.
+
+To remove enforcement and return to observation, stop the service, clear its table, set the config to `observe`, then start the service again.
+
+```sh
+sudo systemctl stop mojatinysec
+sudo mojatinysec clear
+sudoedit /etc/mojatinysec/config.json
+sudo systemctl start mojatinysec
+```

@@ -1,0 +1,31 @@
+[Unit]
+Description=MojaTinySec web ingress protection
+Wants=network-online.target
+After=network-online.target nftables.service ufw.service docker.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/mojatinysec run
+ExecStopPost=/usr/local/sbin/mojatinysec recover-trial
+Restart=on-failure
+RestartSec=5s
+WatchdogSec=90s
+RuntimeDirectory=mojatinysec
+RuntimeDirectoryPreserve=yes
+UMask=0077
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/mojatinysec
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

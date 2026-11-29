@@ -1,0 +1,91 @@
+# Configuration reference
+
+The installed service reads `/etc/mojatinysec/config.json`. Start with the [example configuration](../examples/config.json). JSON keys are case-sensitive, and unknown keys are rejected. For most read-only commands, put `-c /path/to/config.json` before the subcommand to use a different file.
+
+```sh
+mojatinysec -c ./examples/config.json check
+```
+
+## Top-level settings
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `mode` | `"observe"` | Choose `observe` for audit-only behavior or `enforce` to install firewall rules. |
+| `scope` | Empty | Select ingress interfaces, protocols, ports, and optionally destination IPs. |
+| `sources` | `[]` | Define access logs to follow. |
+| `allow` | `[]` | Exempt trusted IPv4 and IPv6 CIDRs from MojaTinySec blocks. |
+| `geo` | Off | Allow or deny selected countries using a local database. |
+| `reputation` | Omitted | Load scored, expiring IP entries from a local CSV. |
+| `rules` | `[]` | Match access-log events and issue temporary bans. |
+| `graylog` | Omitted | Forward audit events to a GELF UDP input. |
+
+## Traffic scope
+
+| Field | Meaning |
+| --- | --- |
+| `interfaces` | Interface names as reported by `ip -br link`. Match the interface receiving the connection. |
+| `tcp`, `udp` | Arrays of port numbers from 1 to 65535. For Docker, use the published host port. Add UDP 443 only if you want the policy to cover HTTP/3. |
+| `destinations` | Optional local destination IP addresses. When omitted, all local destinations on the selected interfaces and ports are in scope. When supplied, include each IPv4 or IPv6 destination you want covered. |
+
+Enforcement requires at least one interface and one TCP or UDP port. The scope is shared by all policy types and log sources. A ban triggered by one site affects that IP across all in-scope listeners, including other virtual hosts on the same address and port. TLS server names and HTTP hosts are available in logs for diagnosis. The firewall scope uses network addresses and ports.
+
+## Sources and event rules
+
+Each source supplies a unique `name`, an absolute file `path`, and a `format` of `apache`, `caddy`, or `json`. File paths must also be unique. Set `ingress` to `direct` (the default) when the client's IP is visible on the incoming connection. Use `proxied` for reporting on visitors behind a trusted upstream proxy. Follow the [logging guide](logging.md) before enabling enforcement.
+
+| Rule field | Behavior |
+| --- | --- |
+| `name` | Unique rule name used in decisions and audit events. |
+| `sources` | Source names eligible for this rule. An empty or omitted list applies to every source. |
+| `paths`, `prefixes` | Match an exact HTTP path or literal prefix. Values start with `/`. Either list can match when you specify both. |
+| `methods` | HTTP methods to match, such as `POST`. |
+| `statuses` | HTTP status codes to match, such as `401` or `403`. |
+| `event` | Exact application event name, such as `login_failed`. |
+| `hits` | Matches needed to trigger the rule. Default 1, range 1–100. |
+| `window_seconds` | Rolling window when a rule requires multiple hits. Default 60, range 1–3600. |
+| `ban_seconds` | Lifetime of a temporary ban. Default 900, range 1–604800. |
+
+A rule needs at least one path, prefix, status, or event selector. Different selector types are combined with AND. Rules are evaluated in configuration order. The first rule to trigger wins for that event. Counts are maintained per rule, source, and IP. Matching sees the path after dropping the query string and decoding percent escapes once.
+
+## Policy precedence
+
+Inside the configured traffic scope, MojaTinySec applies trusted CIDR exemptions first, then country policy, reputation, and temporary bans. Other firewall rules and application authorization can still reject an exempt IP.
+
+The `allow` list is an exemption from MojaTinySec checks. To restrict a listener to specific CIDRs, enforce a default-deny access policy at your firewall or upstream edge.
+
+### Countries
+
+`geo.mode` accepts `off`, `deny`, or `allow`. The `countries` list contains uppercase two-letter country codes, such as `["IT", "CH"]`. With `deny`, the listed countries are blocked. With `allow`, only the listed countries pass the country check, and unknown or unmapped IPs are blocked unless explicitly exempted.
+
+Set `database` to the absolute path of a [GeoLite2 Country CSV ZIP](https://dev.maxmind.com/geoip/docs/databases/city-and-country/). MojaTinySec reads its IPv4, IPv6, and English locations CSV files. Keep the upstream archive format and publish replacements by atomic rename at the configured path. Geographic data can lag address reassignment and reports the location associated with an IP. A country match alone cannot establish the caller's identity, nationality, or infrastructure provider.
+
+### Reputation
+
+Set `reputation.file` to an absolute path and optionally set `min_score` from 0 to 100. The default threshold is 95. The CSV header is `ip,score,expires_at`. Use one IP address per row, an integer score from 0 to 100, and an expiry as Unix epoch seconds. Expired rows and rows below the threshold are ignored. Accepted entries may expire up to 30 days ahead. For duplicate IPs that pass the threshold, the latest expiry wins.
+
+MojaTinySec consumes the file you supply. Run your provider's downloader or conversion job separately and publish a completed CSV by atomic rename. The service checks configured data files about every 30 seconds and keeps its last loaded data when a refresh fails. On startup, a configured data file must load successfully.
+
+### Example optional settings
+
+Merge these keys into your existing configuration. The addresses and hostname are documentation examples.
+
+```json
+{
+  "allow": ["192.0.2.10/32", "2001:db8::1/128"],
+  "geo": {
+    "mode": "allow",
+    "countries": ["IT", "CH"],
+    "database": "/etc/mojatinysec/GeoLite2-Country-CSV.zip"
+  },
+  "reputation": {
+    "file": "/etc/mojatinysec/reputation.csv",
+    "min_score": 95
+  },
+  "graylog": {
+    "host": "graylog.example",
+    "port": 12201
+  }
+}
+```
+
+Replace the country list with the countries intended for your service before enforcing the example. Review the [operations guide](operations.md) for audit and rollout controls.

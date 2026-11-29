@@ -1,0 +1,26 @@
+{
+  "mode": "observe",
+  "scope": {"interfaces": ["eth0"], "tcp": [80, 443], "udp": []},
+  "sources": [
+    {"name": "edge", "path": "/var/log/mojatinysec/access.jsonl", "format": "caddy", "ingress": "direct"}
+  ],
+  "allow": [],
+  "geo": {"mode": "off"},
+  "rules": [
+    {
+      "name": "git-config-probe",
+      "paths": ["/.git/config"],
+      "statuses": [400, 403, 404],
+      "ban_seconds": 3600
+    },
+    {
+      "name": "login-failures",
+      "paths": ["/login"],
+      "methods": ["POST"],
+      "statuses": [401],
+      "hits": 5,
+      "window_seconds": 60,
+      "ban_seconds": 900
+    }
+  ]
+}
