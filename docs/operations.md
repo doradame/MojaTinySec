@@ -6,6 +6,7 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 
 | Command | Behavior |
 | --- | --- |
+| `mojatinysec setup` | Discover local listeners and Docker ports, then interactively write a config or trial proposal. |
 | `mojatinysec check` | Validate configuration and load configured data files. |
 | `mojatinysec doctor` | Check local interfaces and log access. In `enforce`, also validate the nftables transaction without applying it. |
 | `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
@@ -18,6 +19,22 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec rollback` | End an active trial and restore the previous policy immediately. |
 | `mojatinysec unban IP` | Remove a temporary ban. Use `--trial` to target a ban created during the trial. |
 | `mojatinysec clear` | Remove MojaTinySec's table after stopping the service. |
+
+## Guided setup
+
+Run `sudo mojatinysec setup` from a terminal. It displays TCP and UDP listeners and the host port bindings of running containers. For a mapping like `8443:443`, select the row for host port 8443. Type the displayed numbers, a manual entry such as `tcp:9443`, `web` to select the suggested web candidates, or `none`. Web suggestions use common web ports and recognized HTTP process names. Review them against your applications. Loopback-only and recognized SSH listeners are excluded from suggestions.
+
+Choose the ingress interfaces and destination IPs, then keep or add a log source. A selected protocol and port applies across the chosen interface and destination scope. Review all bindings in a row when multiple services share the same port. Existing policy rules, allow lists, feeds, and Graylog settings are preserved. Repeating the same setup leaves the file untouched.
+
+```sh
+sudo mojatinysec setup --inventory
+sudo mojatinysec setup --proposal
+sudo mojatinysec preview /etc/mojatinysec/proposed.json
+```
+
+`--inventory` prints JSON without prompting or writing a file. Local listener and interface discovery uses `ss` and `ip` from `iproute2`. Docker discovery is optional and uses the local Unix socket at `/var/run/docker.sock`. Use `--docker-socket /absolute/path/to/docker.sock` for a different local socket. Without the Docker CLI or a reachable socket, host discovery still works. Host-network containers appear in the inventory, and their listeners are discovered through the host socket table.
+
+Ordinary setup writes the observation config. `--proposal` writes an enforcement candidate to `proposed.json` beside the installed configuration. Setup also uses a proposal automatically when the installed config is already in enforce mode. Use `--output` to choose a different proposal path. The wizard leaves the running service and the firewall untouched. Apply a proposal separately with `trial`.
 
 ## Compare, trial, confirm
 

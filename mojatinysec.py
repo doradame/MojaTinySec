@@ -1195,6 +1195,318 @@ def doctor(config, data, audit):
     return int(bool(errors))
 
 
+WEB_PORTS = {80, 443, 3000, 5000, 8000, 8080, 8443, 8888}
+WEB_PROCESSES = {"apache2", "caddy", "haproxy", "httpd", "nginx", "traefik"}
+SSH_PROCESSES = {"sshd", "dropbear"}
+DOCKER_PORT_TEMPLATE = (
+    '{"name":{{json .Name}},"mode":{{json .HostConfig.NetworkMode}},'
+    '"ports":{{json .NetworkSettings.Ports}}}'
+)
+
+
+@dataclass(frozen=True)
+class Listener:
+    protocol: str
+    port: int
+    bind: str
+    owner: str
+    container_port: int | None = None
+
+    @property
+    def key(self):
+        return self.protocol, self.port
+
+    @property
+    def loopback(self):
+        return self.bind not in ("", "*") and address(self.bind.split("%", 1)[0]).is_loopback
+
+    @property
+    def management(self):
+        return self.port == 22 or self.container_port == 22 or self.owner in SSH_PROCESSES
+
+    @property
+    def suggests_web(self):
+        if self.loopback or self.management:
+            return False
+        if self.protocol == "udp":
+            return self.container_port == 443 or self.port == 443
+        if self.container_port is not None:
+            return self.container_port in WEB_PORTS
+        return self.owner in WEB_PROCESSES or self.port in (80, 443, 8080, 8443)
+
+    def describe(self):
+        bind = f"[{self.bind}]" if ":" in self.bind else self.bind or "*"
+        host = f"{bind}:{self.port}"
+        return (f"{host} → {self.owner}:{self.container_port}" if self.container_port
+                else f"{host} ({self.owner})")
+
+
+def local_command(*args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=8, check=True).stdout
+
+
+def host_listeners(output):
+    for line in output.splitlines():
+        columns = line.split(None, 6)
+        if len(columns) < 6 or columns[0] not in ("tcp", "udp"):
+            continue
+        bind, _, port = columns[4].rpartition(":")
+        if not port.isdecimal() or not 1 <= int(port) <= 65535:
+            continue
+        names = re.findall(r'\("([A-Za-z0-9_.-]+)",pid=', columns[6]) if len(columns) == 7 else []
+        owner = next((name for name in names if name in SSH_PROCESSES), names[0] if names else "host listener")
+        yield Listener(columns[0], int(port), bind.strip("[]"), owner)
+
+
+def docker_listeners(containers):
+    for container in containers:
+        for target, bindings in (container["ports"] or {}).items():
+            port, _, protocol = target.partition("/")
+            if protocol not in ("tcp", "udp") or not port.isdecimal():
+                continue
+            for binding in bindings or []:
+                host_port = binding["HostPort"]
+                if not host_port.isdecimal() or not 1 <= int(host_port) <= 65535:
+                    continue
+                yield Listener(protocol, int(host_port), binding["HostIp"],
+                               container["name"].lstrip("/"), int(port))
+
+
+def discover(docker_socket):
+    errors = {}
+
+    def read(label, operation, default):
+        try:
+            return operation()
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            errors[label] = error_text(error)
+            return default
+
+    def inspect_containers():
+        # Select the local daemon explicitly and request only fields needed for port discovery.
+        docker = ("docker", "--host", "unix://" + str(docker_socket))
+        ids = local_command(*docker, "container", "ls", "-q").split()
+        containers = []
+        for start in range(0, len(ids), 128):
+            try:
+                output = local_command(*docker, "container", "inspect", "--format", DOCKER_PORT_TEMPLATE,
+                                       *ids[start:start + 128])
+            except subprocess.CalledProcessError as error:
+                errors["docker"] = error_text(error)
+                output = error.stdout or ""
+            containers.extend(json.loads(line) for line in output.splitlines() if line)
+        return containers
+
+    containers = read("docker", inspect_containers, [])
+    listeners = read("listeners", lambda: list(host_listeners(local_command("ss", "-H", "-lntup"))), [])
+    published = list(docker_listeners(containers))
+    listeners = [item for item in listeners if item.owner != "docker-proxy"
+                 or not any(other.key == item.key and other.bind == item.bind for other in published)]
+    interfaces = read("interfaces", lambda: json.loads(local_command("ip", "-j", "address", "show")), [])
+    defaults = set()
+    for family in ("-4", "-6"):
+        routes = read(f"default_routes_{family[1:]}", lambda: json.loads(
+            local_command("ip", "-j", family, "route", "show", "default")), [])
+        defaults.update(route["dev"] for route in routes if "dev" in route)
+    interfaces = {
+        item["ifname"]: [info["local"] for info in item.get("addr_info", [])
+                         if info.get("scope") == "global" and "local" in info]
+        for item in interfaces if "LOOPBACK" not in item.get("flags", [])
+    }
+    groups = {}
+    for item in sorted(set(listeners + published), key=lambda item: (item.key, item.describe())):
+        groups.setdefault(item.key, []).append(item)
+    return groups, interfaces, defaults, containers, errors
+
+
+def suggested_ports(groups):
+    return {key for key, rows in groups.items() if any(row.suggests_web for row in rows)
+            and not any(row.management for row in rows)}
+
+
+def ask(prompt, parse, default):
+    while True:
+        value = input(f"{prompt} [{default}] > ").strip() or default
+        try:
+            return parse(value)
+        except ValueError as error:
+            print(error)
+
+
+def numbered(value, choices):
+    if value == "none":
+        return []
+    selected = []
+    for item in value.replace(",", " ").split():
+        if not item.isascii() or not item.isdecimal() or not 1 <= int(item) <= len(choices):
+            raise ValueError("Choose the displayed numbers, separated by spaces or commas.")
+        selected.append(choices[int(item) - 1])
+    return list(dict.fromkeys(selected))
+
+
+def interface_selection(value, choices):
+    if value == "none":
+        return []
+    selected = []
+    for item in value.replace(",", " ").split():
+        if item.isascii() and item.isdecimal():
+            selected.extend(numbered(item, choices))
+        else:
+            selected.extend(strings([item], INTERFACE))
+    return list(dict.fromkeys(selected))
+
+
+def destination_selection(value):
+    if value == "all":
+        return []
+    return sorted({str(address(item)) for item in value.replace(",", " ").split()})
+
+
+def port_selection(value, choices, suggested):
+    if value == "web":
+        return suggested
+    if value == "none":
+        return set()
+    selected = set()
+    for item in value.replace(",", " ").split():
+        if ":" in item:
+            protocol, port = item.split(":", 1)
+            if protocol not in ("tcp", "udp") or not port.isascii() or not port.isdecimal():
+                raise ValueError("Use a displayed number or a port such as tcp:8443.")
+            selected.add((protocol, integer(int(port), 1, 65535)))
+        else:
+            selected.update(numbered(item, choices))
+    return selected
+
+
+def setup_sources(raw):
+    sources = {source["name"]: source for source in raw.get("sources", [])}
+    while True:
+        if sources:
+            print("\nAccess logs")
+            for source in sources.values():
+                print(f"  {source['name']}  {source['format']}  {source['path']}")
+        name = ask("Log source name to add or update, or done", lambda value: strings([value], IDENTIFIER)[0], "done")
+        if name == "done":
+            return list(sources.values())
+        previous = sources.get(name, {})
+        path = ask("Absolute host log path", lambda value: str(absolute(value)), previous.get("path", ""))
+        format_name = ask("Log format (apache, caddy, json)", lambda value: choice(value, "apache", "caddy", "json"),
+                          previous.get("format", "caddy"))
+        ingress = ask("Client connection (direct or proxied)", lambda value: choice(value, "direct", "proxied"),
+                      previous.get("ingress", "direct"))
+        if any(other != name and source["path"] == path for other, source in sources.items()):
+            print("This log path is already assigned to another source.")
+            continue
+        sources[name] = {"name": name, "path": path, "format": format_name, "ingress": ingress}
+        if not Path(path).is_file():
+            print("Log file is not present yet. Configure the proxy and run doctor before enforcement.")
+
+
+def setup(config_path, output, inventory_only, docker_socket, proposal=False):
+    groups, interfaces, defaults, containers, errors = discover(docker_socket)
+    suggested = suggested_ports(groups)
+    if inventory_only:
+        print(json.dumps({
+            "listeners": [
+                {"protocol": proto, "port": port, "suggested": (proto, port) in suggested,
+                 "bindings": [vars(row) for row in rows]}
+                for (proto, port), rows in groups.items()
+            ],
+            "interfaces": interfaces, "default_routes": sorted(defaults),
+            "containers": containers, "discovery_errors": errors,
+        }, indent=2))
+        return 0
+
+    if not sys.stdin.isatty():
+        raise ValueError("setup needs a terminal. Use setup --inventory for read-only JSON output.")
+    installed = Config(config_path) if config_path.exists() else Config(raw={})
+    proposal = proposal or installed.mode == "enforce"
+    output = output or (config_path.with_name("proposed.json") if proposal else config_path)
+    if proposal and output.resolve() == config_path.resolve():
+        raise ValueError("write an enforcement proposal to a separate file using --output")
+    original_output = Config(output).raw if output.exists() else None
+    previous = Config(raw=original_output) if original_output is not None else installed
+    raw = previous.raw.copy()
+    configured = {(proto, port) for proto, ports in previous.ports.items() for port in ports}
+    choices = sorted(groups.keys() | configured)
+    print("MojaTinySec setup")
+    for name, detail in errors.items():
+        print(f"  {name}: {detail}")
+    for container in containers:
+        if container["mode"] == "host":
+            print(f"  {container['name']} uses host networking. Look for its ports under host listeners.")
+        elif not any(row.owner == container["name"].lstrip("/") for rows in groups.values() for row in rows):
+            print(f"  {container['name']} has no discovered TCP or UDP host-port mapping.")
+    print("\nHost ports")
+    for index, key in enumerate(choices, 1):
+        rows = groups.get(key, ())
+        labels = []
+        if key in suggested:
+            labels.append("web candidate")
+        if key in configured:
+            labels.append("configured")
+        if any(row.management for row in rows):
+            labels.append("SSH or management")
+        if rows and all(row.loopback for row in rows):
+            labels.append("loopback only")
+        details = "; ".join(row.describe() for row in rows) or "no listener discovered"
+        if labels:
+            details += " (" + ", ".join(labels) + ")"
+        print(f"  {index:2}. {key[1]}/{key[0]}  {details}")
+    default_ports = " ".join(str(index) for index, key in enumerate(choices, 1) if key in configured)
+    if not default_ports:
+        scope_has_ports = bool(previous.raw.get("scope", {}).keys() & {"tcp", "udp"})
+        default_ports = "none" if scope_has_ports else "web"
+    selected = ask("Ports to protect (numbers, tcp:PORT, web, or none)",
+                   lambda value: port_selection(value, choices, suggested), default_ports)
+    for key in sorted(selected):
+        if any(row.management for row in groups.get(key, ())) or key[1] == 22:
+            if not ask(f"Include management port {key[1]}/{key[0]}? (y/n)", yes_no, "n"):
+                selected.remove(key)
+    choices = sorted(set(interfaces) | set(previous.interfaces))
+    print("\nIngress interfaces")
+    for index, name in enumerate(choices, 1):
+        details = ", ".join(interfaces.get(name, ())) or "no global address discovered"
+        print(f"  {index:2}. {name}  {details}" + (" (default route)" if name in defaults else ""))
+    default_interfaces = (previous.interfaces if "interfaces" in previous.raw.get("scope", {})
+                          else sorted(defaults & interfaces.keys()))
+    picked = " ".join(str(choices.index(name) + 1) for name in default_interfaces if name in choices) or "none"
+    selected_interfaces = ask("Ingress interfaces (numbers, interface names, or none)",
+                              lambda value: interface_selection(value, choices), picked)
+    scope = raw.get("scope", {}).copy()
+    destinations = ask("Destination IPs (space separated, or all)", destination_selection,
+                       " ".join(scope.get("destinations", [])) or "all")
+    scope.update(interfaces=sorted(selected_interfaces),
+                 **{proto: sorted(port for protocol, port in selected if protocol == proto) for proto in ("tcp", "udp")})
+    if destinations or "destinations" in scope:
+        scope["destinations"] = destinations
+    raw.update(mode="enforce" if proposal else "observe", scope=scope, sources=setup_sources(raw))
+    config = Config(raw=raw)
+    print("\nResulting scope")
+    print(json.dumps(scope_report(config), indent=2))
+    print("Each selected port applies across the chosen interfaces and destination addresses.")
+    if original_output == raw:
+        print(f"Configuration is unchanged at {output}.")
+        return 0
+    if not ask(f"Save {config.mode} configuration to {output}? (y/n)", yes_no, "n"):
+        print("Configuration unchanged.")
+        return 0
+    if (Config(output).raw if output.exists() else None) != original_output:
+        raise ValueError(f"{output} changed during setup. Run setup again to review the current file.")
+    atomic_json(output, raw, mode=0o640)
+    print(f"Saved {output}. The running service and firewall were not changed.")
+    if config.mode == "enforce":
+        print(f"Review with mojatinysec preview {output}, then use trial when ready.")
+    else:
+        print(f"Check log access and interfaces with mojatinysec -c {output} doctor.")
+    return 0
+
+
+def yes_no(value):
+    return choice(value.lower(), "y", "n") == "y"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-c", "--config", default=str(CONFIG_PATH))
@@ -1222,9 +1534,17 @@ def main():
     commands.add_parser("confirm", help="persist the active trial policy")
     commands.add_parser("rollback", help="end an active trial immediately")
     commands.add_parser("recover-trial", help="restore an interrupted trial after the service stops")
+    setup_cmd = commands.add_parser("setup", help="discover listeners and build a configuration interactively")
+    setup_cmd.add_argument("--inventory", action="store_true", help="print the local inventory as JSON")
+    setup_cmd.add_argument("--proposal", action="store_true", help="prepare an enforce candidate for trial")
+    setup_cmd.add_argument("--output", type=Path, help="write the proposed JSON to this path")
+    setup_cmd.add_argument("--docker-socket", type=absolute, default=Path("/var/run/docker.sock"),
+                           help="local Docker Unix socket")
     args = parser.parse_args()
     audit = Audit({})
     try:
+        if args.command == "setup":
+            return setup(Path(args.config), args.output, args.inventory, args.docker_socket, args.proposal)
         if args.command == "status":
             if firewall_exists():
                 print(nft("list", "table", *TABLE.split()).stdout, end="")
@@ -1285,6 +1605,8 @@ def main():
                 audit.emit("config_ok", mode=config.mode, sources=len(config.sources),
                            rules=len(config.rules), geo_ranges=sum(map(len, data.geo.values())),
                            reputation_ips=len(data.reputation))
+    except (EOFError, KeyboardInterrupt):
+        return 130
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
         audit.emit("error", 3, detail=error_text(error))
         return 1

@@ -1,0 +1,102 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import mojatinysec
+
+
+class SetupTests(unittest.TestCase):
+    def inventory(self):
+        published = [
+            {"name": "/frontend", "mode": "default", "ports": {
+                "443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9443"},
+                            {"HostIp": "::", "HostPort": ""}],
+                "443/udp": [{"HostIp": "::", "HostPort": "9443"}],
+                "80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}],
+                "5432/tcp": None,
+            }},
+            {"name": "/database", "mode": "default", "ports": {"5432/tcp": None}},
+        ]
+        host = (
+            'tcp LISTEN 0 128 0.0.0.0:2022 0.0.0.0:* users:(("sshd",pid=9,fd=3))\n'
+            'tcp LISTEN 0 128 [::]:10443 [::]:* users:(("nginx",pid=7,fd=3))\n'
+        )
+        groups = {}
+        for item in [*mojatinysec.host_listeners(host), *mojatinysec.docker_listeners(published)]:
+            groups.setdefault(item.key, []).append(item)
+        return groups, {"ens3": ["192.0.2.20"]}, {"ens3"}, published, {}
+
+    def run_setup(self, config, choices, **options):
+        with patch("mojatinysec.discover", return_value=self.inventory()), \
+             patch("mojatinysec.sys.stdin.isatty", return_value=True), \
+             patch("builtins.input", side_effect=choices), \
+             patch("mojatinysec.nft") as nft, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            mojatinysec.setup(config, None, False, Path("/var/run/docker.sock"), **options)
+            nft.assert_not_called()
+        return output.getvalue()
+
+    def test_detection_uses_docker_host_ports_and_ignores_loopback(self):
+        groups, *_ = self.inventory()
+        self.assertEqual(mojatinysec.suggested_ports(groups),
+                         {("tcp", 9443), ("tcp", 10443), ("udp", 9443)})
+        self.assertEqual(groups[("tcp", 9443)][0].container_port, 443)
+        self.assertTrue(groups[("tcp", 2022)][0].management)
+        self.assertNotIn(("tcp", 5432), groups)
+
+    def test_existing_policy_is_preserved_and_repeated_setup_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            original = {"allow": ["192.0.2.10/32"], "rules": [{"name": "probe", "paths": ["/probe"]}],
+                        "geo": {"mode": "off"}, "graylog": {"host": "log.example"}}
+            path.write_text(json.dumps(original))
+            self.run_setup(path, ["web", "", "192.0.2.20", "done", "y"])
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["scope"], {"interfaces": ["ens3"], "tcp": [9443, 10443],
+                                              "udp": [9443], "destinations": ["192.0.2.20"]})
+            for key, value in original.items():
+                self.assertEqual(saved[key], value)
+            initial_inode = path.stat().st_ino
+            output = self.run_setup(path, ["", "", "", "done"])
+            self.assertIn("unchanged", output)
+            self.assertEqual(path.stat().st_ino, initial_inode)
+
+    def test_proposal_does_not_change_installed_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            config.write_text('{"mode":"observe"}\n')
+            self.run_setup(config, ["tcp:9443", "", "", "edge", "/var/log/example.jsonl",
+                                    "json", "proxied", "done", "y"], proposal=True)
+            candidate = json.loads(config.with_name("proposed.json").read_text())
+            self.assertEqual(candidate["mode"], "enforce")
+            self.assertEqual(candidate["sources"][0]["ingress"], "proxied")
+            self.assertEqual(candidate["scope"]["tcp"], [9443])
+            self.assertEqual(config.read_text(), '{"mode":"observe"}\n')
+
+    def test_explicit_empty_scope_remains_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            self.run_setup(config, ["none", "none", "", "done", "y"])
+            saved = config.read_bytes()
+            self.assertIn("unchanged", self.run_setup(config, ["", "", "", "done"]))
+            self.assertEqual(config.read_bytes(), saved)
+
+    def test_docker_discovery_requests_only_local_port_fields(self):
+        def command(*args):
+            if args[:6] == ("docker", "--host", "unix:///var/run/docker.sock", "container", "ls", "-q"):
+                return "a1\n"
+            if args[:5] == ("docker", "--host", "unix:///var/run/docker.sock", "container", "inspect"):
+                self.assertIn("--format", args)
+                self.assertNotIn(".Config.Env", args[-2])
+                return '{"name":"/edge","mode":"host","ports":{}}\n'
+            return "" if args[0] == "ss" else "[]"
+
+        with patch("mojatinysec.local_command", side_effect=command):
+            groups, _, _, containers, errors = mojatinysec.discover(Path("/var/run/docker.sock"))
+        self.assertEqual(containers[0]["mode"], "host")
+        self.assertEqual(groups, {})
+        self.assertEqual(errors, {})

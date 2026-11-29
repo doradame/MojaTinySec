@@ -13,16 +13,16 @@ Start by observing your traffic. Preview a proposed policy against recent logs, 
 You need Python 3.10 or newer, nftables, systemd, and administrative access to the host. Run these commands from a checkout of this repository.
 
 ```sh
-sudo apt install python3 nftables
+sudo apt install python3 nftables iproute2
 sudo ./install.sh
 ```
 
 1. Set up a dedicated access log using the [proxy integration guide](docs/logging.md).
-2. Edit `/etc/mojatinysec/config.json`. Set the access log path and format, find the ingress interface with `ip -br link`, and list the host ports you want to protect. For a Docker mapping such as `8443:443`, configure `8443`.
-3. Leave `mode` set to `observe`, validate the configuration, and start the service.
+2. Run `mojatinysec setup` to see local listeners and Docker port mappings, select ports and interfaces, and add access logs. You can also edit `/etc/mojatinysec/config.json` directly. For a Docker mapping such as `8443:443`, configure `8443`.
+3. Start in `observe`, validate the configuration, and start the service.
 
 ```sh
-sudoedit /etc/mojatinysec/config.json
+sudo mojatinysec setup
 sudo mojatinysec check
 sudo mojatinysec doctor
 sudo systemctl enable --now mojatinysec
