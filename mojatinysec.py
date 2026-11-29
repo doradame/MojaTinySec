@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 from functools import lru_cache
+from getpass import getpass
 import gzip
 import hashlib
 from http.client import HTTPException
@@ -22,7 +23,7 @@ import math
 import os
 from pathlib import Path
 import posixpath
-from queue import Full, Queue
+from queue import Empty, Full, Queue
 import re
 import shlex
 import signal
@@ -39,6 +40,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import zipfile
 import zlib
+
+import mojatinysec_fleet as fleet
 
 TABLE = "inet mojatinysec"
 CHAINS = {"ingress": ("prerouting", -110), "publish_lock": ("forward", -10)}
@@ -188,7 +191,7 @@ class Config:
         if path is not None:
             with open(path, encoding="utf-8") as file:
                 raw = json.load(file)
-        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock")
+        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet")
         self.raw = config
         self.mode = choice(config.get("mode", "observe"), "observe", "enforce")
         scope = settings(config.get("scope", {}), "interfaces tcp udp destinations")
@@ -269,6 +272,19 @@ class Config:
         if self.graylog:
             strings([self.graylog["host"]])
             integer(self.graylog.get("port", 12201), 1, 65535)
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip")
+        self.fleet_credentials = absolute(options["credentials"]) if options else None
+        self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
+        self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
+        self.fleet_reportedip = options.get("reportedip", False)
+        if type(self.fleet_reportedip) is not bool or self.fleet_rules - {rule.name for rule in self.rules}:
+            raise ValueError("fleet.reportedip must be boolean and fleet.rules must name existing rules")
+        if self.fleet_mode == "enforce" and (self.mode != "enforce" or not self.interfaces or not any(self.ports.values())):
+            raise ValueError("Fleet Guard enforcement requires an enforced ingress scope")
+
+    @property
+    def fleet_kernel(self):
+        return bool(self.fleet_credentials and self.fleet_mode == "enforce")
 
     @property
     def reputation_paths(self):
@@ -333,26 +349,37 @@ def dbip_blocks(path, countries):
 
 
 def reputation_entries(path, min_score):
-    active = {}
     if path:
-        now = time.time()
         with path.open(newline="", encoding="utf-8-sig") as file:
-            rows = csv.DictReader(dropwhile(lambda line: line.startswith("#"), file))
-            if set(rows.fieldnames or []) != {"ip", "score", "expires_at"}:
-                raise ValueError("reputation CSV requires ip,score,expires_at")
-            for row in rows:
-                if not all(row.values()) or None in row:
-                    raise ValueError(f"invalid reputation CSV row in {path}")
-                ip = address(row["ip"])
-                score = integer(int(row["score"]), 0, 100)
-                expires = int(row["expires_at"])
-                if score >= min_score and expires > now:
-                    if expires > now + 30 * 86400:
-                        raise ValueError("reputation entries may expire at most 30 days ahead")
-                    active[ip] = max(expires, active.get(ip, 0))
-                    if len(active) > 200000:
-                        raise ValueError("reputation feed exceeds 200000 active IPs")
+            return parse_reputation(file, min_score, str(path))
+    return {}
+
+
+def parse_reputation(file, min_score, origin):
+    active = {}
+    now = time.time()
+    rows = csv.DictReader(dropwhile(lambda line: line.startswith("#"), file))
+    if set(rows.fieldnames or []) != {"ip", "score", "expires_at"}:
+        raise ValueError("reputation CSV requires ip,score,expires_at")
+    for row in rows:
+        if not all(row.values()) or None in row:
+            raise ValueError(f"invalid reputation CSV row in {origin}")
+        ip = address(row["ip"])
+        score = integer(int(row["score"]), 0, 100)
+        expires = int(row["expires_at"])
+        if score >= min_score and expires > now:
+            if expires > now + 30 * 86400:
+                raise ValueError("reputation entries may expire at most 30 days ahead")
+            active[ip] = max(expires, active.get(ip, 0))
+            if len(active) > 200000:
+                raise ValueError("reputation feed exceeds 200000 active IPs")
     return active
+
+
+def fleet_reportedip(content):
+    now = time.time()
+    feed = parse_reputation(io.StringIO(content), REPORTEDIP_MIN_SCORE, "Fleet Guard ReportedIP")
+    return {fleet.public_ip(str(ip)): expiry for ip, expiry in feed.items() if expiry <= now + 3 * 86400}
 
 
 def drop_networks(records, family, now):
@@ -441,7 +468,7 @@ class Data:
             return "crowdsec"
         return None
 
-    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=()):
+    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=(), fleet_snapshot=None):
         script = [f"add table {TABLE}"]
         for name, (hook, priority) in CHAINS.items():
             if name in replace_chains:
@@ -472,6 +499,11 @@ class Data:
             script.extend(element_batches(f"allow{family}", self.allow[family]))
             script.extend(element_batches(f"geo{family}", self.geo[family]))
 
+        if config.fleet_kernel:
+            for family, kind in ((4, "ipv4_addr"), (6, "ipv6_addr")):
+                for label in fleet_set_names(config):
+                    script.append(f"add set {TABLE} {label}{family} {{ type {kind}; flags timeout; size 200000; }}")
+            script.extend(fleet_elements(config, fleet_snapshot, now))
         for rules in policy_rules(config, trial).values():
             script.extend(f'{rule} comment "{rule_id(rule)}"' for rule in rules)
         return "\n".join(script) + "\n"
@@ -521,6 +553,9 @@ def ingress_rules(config, trial):
                 if path and config.log_reputation_drops:
                     yield f'{feed_match} limit rate 2/minute burst 2 packets log prefix "mojatinysec {label} "'
                 yield f"{feed_match} counter drop"
+            if config.fleet_kernel:
+                for label in fleet_set_names(config):
+                    yield f"{match} @{label}{family} counter drop"
             for name in ("ban", "trialban") if trial else ("ban",):
                 yield f"{match} @{name}{family} counter drop"
                 if family == 6:
@@ -565,6 +600,19 @@ def publication_rules(config):
 def element(verb, name, entries):
     joined = ", ".join(entries)
     return f"{verb} element {TABLE} {name} {{ {joined} }}"
+
+
+def fleet_set_names(config):
+    return ("fleet", "fleetrep") if config.fleet_reportedip else ("fleet",)
+
+
+def fleet_elements(config, snapshot, now):
+    for label, rows in zip(fleet_set_names(config), snapshot or ({}, {})):
+        for family in (4, 6):
+            name = f"{label}{family}"
+            yield f"flush set {TABLE} {name}"
+            entries = ((ip, expiry) for ip, expiry in rows.items() if address(ip).version == family)
+            yield from element_batches(name, timed_elements(entries, now))
 
 
 def nft(*args, script=None, check=True, timeout=30):
@@ -629,6 +677,7 @@ def firewall_status():
     state = "degraded" if issues else "active" if expected is not None else "unverified"
     counters = []
     labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
+              "fleet": "Fleet quarantine", "fleetrep": "Fleet ReportedIP",
               "ban": "Temporary ban",
               "trialban": "Trial ban", "allow": "Trusted exemption"}
     for item in snapshot:
@@ -1299,12 +1348,13 @@ def active_report(config, expiry=None):
             "countries": sorted(config.countries), "trial_expires_at": expiry,
             "reportedip": bool(config.reportedip), "spamhaus_drop": bool(config.spamhaus_drop),
             "crowdsec": bool(config.crowdsec),
+            "fleet": list(fleet_set_names(config)) if config.fleet_kernel else [],
             "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None}
 
 
-def restore_firewall(config, data, restored=()):
+def restore_firewall(config, data, restored=(), **options):
     if config.mode == "enforce":
-        apply_policy(config, data, restored=restored, reset_trial=True)
+        apply_policy(config, data, restored=restored, reset_trial=True, **options)
     elif firewall_exists():
         nft("delete", "table", *TABLE.split())
 
@@ -1444,8 +1494,79 @@ class Runtime:
         self.trial = None
         self.retry_rollback_at = 0
         self.control = None
+        self.fleet_probe = None
+        self.fleet_snapshot = ({}, {})
+        self.fleet_applied = None
+        self.fleet_retry_at = 0
+
+    def start_fleet(self):
+        if not self.config.fleet_credentials:
+            return
+        try:
+            url, secret = fleet.credentials(self.config.fleet_credentials)
+        except (OSError, ValueError) as error:
+            self.audit.emit("fleet_credentials_unavailable", 3, detail=error_text(error))
+            return
+        self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
+                                       fleet_reportedip, self.audit)
+        self.fleet_probe.start()
+
+    def fleet_options(self, config):
+        if config.fleet_kernel and (config.fleet_credentials, config.fleet_reportedip) == (
+                self.config.fleet_credentials, self.config.fleet_reportedip):
+            return {"fleet_snapshot": self.fleet_snapshot}
+        return {}
+
+    def sync_fleet(self, monotonic):
+        if not self.fleet_probe:
+            return
+        try:
+            snapshot = self.fleet_probe.outbox.get_nowait()
+        except Empty:
+            snapshot = self.fleet_snapshot
+        if snapshot != self.fleet_snapshot:
+            added = snapshot[0].keys() - self.fleet_snapshot[0].keys()
+            for ip in sorted(added)[:20]:
+                self.audit.emit("fleet_quarantine_received", ip=ip, expires_at=snapshot[0][ip],
+                                mode=self.config.fleet_mode)
+            self.audit.emit("fleet_synced", quarantines=len(snapshot[0]), reportedip_ips=len(snapshot[1]))
+            self.fleet_snapshot = snapshot
+        if not self.config.fleet_kernel or self.fleet_applied == snapshot or monotonic < self.fleet_retry_at:
+            return
+        now = time.time()
+        try:
+            changes = list(fleet_elements(self.config, snapshot, now))
+            nft("-f", "-", script="\n".join(changes) + "\n", timeout=5)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.fleet_retry_at = monotonic + fleet.SYNC_INTERVAL
+            self.audit.emit("fleet_apply_failed", 3, detail=error_text(error))
+            return
+        self.fleet_applied = snapshot
+        count = sum(expiry > now for expiry in snapshot[0].values())
+        self.fleet_probe.applied = count
+        self.audit.emit("fleet_applied", quarantines=count, reportedip_ips=len(snapshot[1]))
+
+    def observe_fleet(self, source, event, now, monotonic):
+        if not self.fleet_probe or (self.config.fleet_kernel and source.ingress == "direct"):
+            return
+        ip = str(event.client)
+        key = ("fleet-observe", ip)
+        if self.policy.allowed(event.client) or self.recent.get(key, 0) > monotonic:
+            return
+        for reason, entries in zip(("fleet", "fleet_reportedip"), self.fleet_snapshot):
+            if entries.get(ip, 0) > now:
+                self.audit.emit("would_block", source=source.name, ip=ip, rule=reason, ingress=source.ingress)
+                self.remember(key, monotonic + 60)
+                break
 
     def switch(self, config, data, versions):
+        fleet_changed = (config.fleet_credentials, config.fleet_reportedip, config.graylog) != (
+            self.config.fleet_credentials, self.config.fleet_reportedip, self.config.graylog)
+        if self.fleet_probe and fleet_changed:
+            self.fleet_probe.close()
+            self.fleet_probe = None
+            self.fleet_snapshot = ({}, {})
+        self.fleet_applied = None
         followers = {follower.source: follower for follower in self.followers}
         self.followers = [followers.pop(source, None) or Follower(source) for source in config.sources]
         for follower in followers.values():
@@ -1463,6 +1584,11 @@ class Runtime:
         self.pending_count.clear()
         self.retry_bans.clear()
         self.batch_sizes.clear()
+        if fleet_changed:
+            self.start_fleet()
+        elif self.fleet_probe:
+            self.fleet_probe.mode = config.fleet_mode
+            self.fleet_probe.applied = 0
 
     def command(self, request):
         action = request["action"]
@@ -1514,7 +1640,8 @@ class Runtime:
         trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds)
         self.trial = trial
         try:
-            apply_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True)
+            apply_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True,
+                         **self.fleet_options(candidate))
             self.switch(candidate, data, versions)
             atomic_json(RUN_DIR / "active.json", active_report(candidate, trial.expires_at))
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -1530,12 +1657,13 @@ class Runtime:
             if Config(CONFIG_PATH).raw != trial.config.raw:
                 raise ValueError("installed configuration changed during the trial")
             # Trial bans are isolated. Confirmation retains the policy and existing production bans.
-            apply_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True)
+            apply_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True,
+                         **self.fleet_options(self.config))
             state = json.loads(marker.read_text())
             atomic_json(marker, {**state, "confirming": True})
             atomic_json(CONFIG_PATH, self.config.raw, mode=0o640)
         else:
-            restore_firewall(trial.config, trial.data, self.saved_bans(False))
+            restore_firewall(trial.config, trial.data, self.saved_bans(False), **self.fleet_options(trial.config))
             self.switch(trial.config, trial.data, None)
         self.clear_trial_snapshot()
         marker.unlink()
@@ -1572,7 +1700,8 @@ class Runtime:
             if versions != self.versions:
                 candidate = Data(config)
                 if self.enforce:
-                    apply_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial))
+                    apply_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial),
+                                 **self.fleet_options(config))
                 self.data = candidate
                 self.versions = versions
                 self.audit.emit("data_reloaded",
@@ -1604,7 +1733,8 @@ class Runtime:
             issues, replace = firewall_drift(firewall_snapshot(), expected_rule_ids(self.config, trial))
             if issues:
                 rows = self.saved_bans(trial)
-                apply_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace)
+                apply_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
+                             **self.fleet_options(self.config))
                 self.audit.emit("firewall_restored", 4, bans=len(rows), detail=", ".join(issues))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.audit.emit("firewall_check_failed", 3, detail=error_text(error))
@@ -1633,6 +1763,7 @@ class Runtime:
                     continue
                 if self.recent.get(key, 0) > monotonic:
                     continue
+                self.observe_fleet(source, event, now, monotonic)
                 if not self.enforce or source.ingress == "proxied":
                     if not self.policy.allowed(event.client):
                         reason = self.data.reason(self.config, event.client, now)
@@ -1642,6 +1773,10 @@ class Runtime:
                             self.remember(key, monotonic + 60)
                             continue
                 if rule := self.policy.match(source, event):
+                    if (self.fleet_probe and not trial and source.ingress == "direct"
+                            and rule.name in self.config.fleet_rules
+                            and not self.fleet_probe.signal(event.client, rule.name, event.stamp)):
+                        self.counts[(source.name, "fleet_queue_full")] += 1
                     if self.enforce and source.ingress == "direct":
                         if self.pending_count[target.version] < MAX_PENDING_BANS:
                             self.pending[(trial, target)] = (source, event, rule, now + rule.duration)
@@ -1728,6 +1863,7 @@ class Runtime:
             if self.enforce or os.environ.get("NOTIFY_SOCKET"):
                 self.control = Control()
                 atomic_json(RUN_DIR / "active.json", active_report(self.config))
+            self.start_fleet()
             if os.environ.get("NOTIFY_SOCKET"):
                 notify_systemd(b"READY=1")
             self.audit.emit("started", mode=self.config.mode, sources=len(self.followers),
@@ -1759,10 +1895,13 @@ class Runtime:
                         self.audit.emit("tracking_limit", 4, evicted=self.policy.saturated)
                         self.policy.saturated = 0
                     refresh_at = start + REFRESH
+                self.sync_fleet(start)
                 # Under backlog, start another bounded round with control and timers before reading.
                 if not self.process():
                     time.sleep(max(0, POLL - (time.monotonic() - start)))
         finally:
+            if self.fleet_probe:
+                self.fleet_probe.close()
             if self.control:
                 self.control.close()
             if self.store:
@@ -1980,12 +2119,14 @@ def explain(config, ip):
         if destinations and not any(address(value).version == ip.version for value in destinations):
             report["decision"] = "address_family_out_of_scope"
             return report
-        for name in ("allow", "geo", "rep", "reported", "drop", "crowdsec", "ban", "trialban"):
+        for name in ("allow", "geo", "rep", "reported", "drop", "crowdsec", "fleet", "fleetrep", "ban", "trialban"):
             if name == "trialban" and active["trial_expires_at"] is None:
                 continue
             if (name == "reported" and not active.get("reportedip")) or (name == "drop" and not active.get("spamhaus_drop")):
                 continue
             if name == "crowdsec" and not active.get("crowdsec"):
+                continue
+            if name in ("fleet", "fleetrep") and name not in active.get("fleet", []):
                 continue
             mode = active["geo_mode"]
             if name == "geo" and mode == "off":
@@ -1996,6 +2137,7 @@ def explain(config, ip):
                 continue
             report["decision"] = {"allow": "exempt", "geo": "geo_" + mode, "rep": "reputation",
                                   "reported": "reportedip", "drop": "spamhaus_drop", "crowdsec": "crowdsec",
+                                  "fleet": "fleet", "fleetrep": "fleet_reportedip",
                                   "ban": "banned", "trialban": "trial_banned"}[name]
             if entry:
                 report["kernel_entry"] = entry
@@ -2463,10 +2605,125 @@ def yes_no(value):
     return choice(value.lower(), "y", "n") == "y"
 
 
+def fleet_join(config_path, args):
+    config = Config(config_path)
+    node_path = config_path.with_name("fleet-node.json")
+    if config.fleet_credentials:
+        raise ValueError("a Fleet Guard probe is already configured")
+    proposed = dict(config.raw, fleet={"credentials": str(node_path), "mode": "observe",
+                                       "rules": sorted(set(args.rule)), "reportedip": args.reportedip})
+    Config(raw=proposed)
+    if not args.invite_file and not sys.stdin.isatty():
+        raise ValueError("run fleet join in a terminal or use --invite-file with a mode 0600 file")
+    code = (fleet.read_secret(args.invite_file).decode("ascii") if args.invite_file else getpass("Fleet invitation: ")).strip()
+    url, invitation = fleet.decode_invite(code)
+    if args.coordinator and url != fleet.hub_url(args.coordinator):
+        raise ValueError("the invitation does not match the expected Fleet Guard coordinator")
+    bind = fleet.hash_token(invitation)
+    lock_path = node_path.with_name(".fleet-join.lock")
+    with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if Config(config_path).raw != config.raw:
+            raise ValueError("the policy changed during Fleet Guard enrollment")
+        try:
+            node = json.loads(fleet.read_secret(node_path))
+        except FileNotFoundError:
+            node = {"url": url, "token": fleet.secrets.token_urlsafe(32), "pending": bind}
+            atomic_json(node_path, node)
+        if not isinstance(node, dict) or node.get("pending") != bind or node.get("url") != url:
+            raise ValueError("existing Fleet Guard credentials belong to a different enrollment")
+        secret = fleet.token(node["token"])
+        joined = fleet.request(url, "/v1/join", {"invite": invitation, "token": secret})
+        label = fleet.name(joined["probe"])
+        if Config(config_path).raw != config.raw:
+            raise ValueError("the policy changed during enrollment; use the same invitation to retry")
+        atomic_json(config_path, proposed, mode=0o640)
+        atomic_json(node_path, {"url": url, "token": secret})
+    print(f"Joined Fleet Guard as {label} in observation mode. Run doctor and restart MojaTinySec.")
+    return 0
+
+
+def refresh_fleet_feed(path, audit):
+    config = Config(raw={"reputation": {"reportedip_file": str(path.with_name(fleet.REPORTEDIP_NAME))}})
+    update_reputation(config, "reportedip", audit)
+
+
+def fleet_feed_worker(path, audit):
+    snapshot = path.with_name(fleet.REPORTEDIP_NAME)
+    while True:
+        try:
+            now = int(time.time()) // 86400
+            if not snapshot.exists() or int(snapshot.stat().st_mtime) // 86400 < now:
+                refresh_fleet_feed(path, audit)
+        except (OSError, ValueError, KeyError, csv.Error) as error:
+            audit.emit("fleet_reportedip_update_failed", 4, detail=error_text(error))
+        time.sleep(3600)
+
+
+def fleet_command(args, audit):
+    state = args.state
+    if args.fleet_action == "join":
+        return fleet_join(Path(args.config).absolute(), args)
+    if args.fleet_action == "init":
+        state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        password = fleet.initialize(state, args.url, args.quorum, args.window, args.duration)
+        print("Dashboard username: admin")
+        print(f"Dashboard password: {password}")
+    elif args.fleet_action == "serve":
+        def ready():
+            Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
+
+        on_ready = ready if args.reportedip or os.environ.get("FLEET_REPORTEDIP") == "1" else None
+        fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready)
+    elif args.fleet_action == "invite":
+        invite = fleet.create_invite(state, args.name)
+        audit.emit("fleet_invite_created", probe=args.name, lifetime=fleet.INVITE_LIFETIME)
+        print(invite)
+    elif args.fleet_action == "revoke":
+        withdrawn = fleet.revoke(state, args.name)
+        audit.emit("fleet_probe_revoked", probe=args.name, quarantines_removed=withdrawn)
+    elif args.fleet_action == "release":
+        removed = fleet.release(state, args.ip)
+        audit.emit("fleet_quarantine_released", ip=args.ip, removed=removed)
+    elif args.fleet_action == "refresh-reportedip":
+        with fleet.database(state) as db:
+            db.execute("SELECT url FROM metadata").fetchone()
+        refresh_fleet_feed(state, audit)
+    return 0
+
+
+def fleet_arguments(commands):
+    command = commands.add_parser("fleet", help="coordinate private security probes")
+    command.add_argument("--state", type=absolute, default=fleet.STATE, help="coordinator database")
+    actions = command.add_subparsers(dest="fleet_action", required=True)
+    initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
+    initialize.add_argument("--url", default=os.environ.get("FLEET_PUBLIC_URL"),
+                            help="public HTTPS URL using the certificate FQDN")
+    initialize.add_argument("--quorum", type=int, default=2)
+    initialize.add_argument("--window", type=int, default=600, help="confirmation window in seconds")
+    initialize.add_argument("--duration", type=int, default=900, help="quarantine duration in seconds")
+    serve = actions.add_parser("serve", help="start the coordinator and dashboard")
+    serve.add_argument("--bind", default="127.0.0.1", help="local IP address to listen on")
+    serve.add_argument("--port", type=lambda value: integer(int(value), 1, 65535), default=8878)
+    serve.add_argument("--tls-cert", type=absolute, help="certificate chain in PEM format")
+    serve.add_argument("--tls-key", type=absolute, help="certificate private key in PEM format")
+    serve.add_argument("--reportedip", action="store_true", help="refresh the public ReportedIP snapshot daily")
+    actions.add_parser("invite", help="generate a one-use invitation").add_argument("name")
+    actions.add_parser("revoke", help="revoke a probe").add_argument("name")
+    actions.add_parser("release", help="release a quarantined IP across the fleet").add_argument("ip")
+    actions.add_parser("refresh-reportedip", help="download the public ReportedIP snapshot for fleet probes")
+    join = actions.add_parser("join", help="enroll this probe in observation mode")
+    join.add_argument("--rule", action="append", default=[], help="name an existing rule allowed to produce fleet signals")
+    join.add_argument("--reportedip", action="store_true", help="consume the coordinator's public ReportedIP snapshot")
+    join.add_argument("--invite-file", type=absolute, help="read the invitation from a private file")
+    join.add_argument("--coordinator", help="check the invitation against this HTTPS origin before joining")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-c", "--config", default=str(CONFIG_PATH))
     commands = parser.add_subparsers(dest="command", required=True)
+    fleet_arguments(commands)
     commands.add_parser("check", help="validate configuration and local data")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
@@ -2510,6 +2767,8 @@ def main():
     args = parser.parse_args()
     audit = Audit({})
     try:
+        if args.command == "fleet":
+            return fleet_command(args, audit)
         if args.command == "setup":
             return setup(Path(args.config), args.output, args.inventory, args.docker_socket,
                          args.proposal, args.publish_lock)
@@ -2581,6 +2840,8 @@ def main():
                 print("Doctor: loading policy data. Large GeoIP databases may take a while.",
                       file=sys.stderr, flush=True)
             data = Data(config)
+            if config.fleet_credentials:
+                fleet.credentials(config.fleet_credentials)
             if config.mode == "enforce":
                 print("Doctor: checking log access, interfaces, and nftables.",
                       file=sys.stderr, flush=True)
@@ -2594,6 +2855,8 @@ def main():
                 Runtime(config, audit).run()
         else:
             data = Data(config)
+            if config.fleet_credentials and args.command == "check":
+                fleet.credentials(config.fleet_credentials)
             if args.command == "ruleset":
                 print(data.ruleset(config), end="")
             else:

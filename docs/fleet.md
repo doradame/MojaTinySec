@@ -1,0 +1,102 @@
+# Fleet Guard
+
+Fleet Guard correlates selected log-triggered rules across MojaTinySec probes. The default quorum is two distinct probes in ten minutes. A confirmed public IP is quarantined for 15 minutes and can be dropped on the receiving nodes' configured ingress ports. Each decision applies to one IPv4 or IPv6 address. Existing local allow rules retain precedence.
+
+The coordinator dashboard shows probe health, last sync, observation or enforcement mode, applied quarantine counts, active quarantines with witnesses and expiry, and recent rule matches. The dashboard is read-only. Enrollment, revocation, and release use the coordinator CLI.
+
+## Coordinator with Docker Compose
+
+Use a DNS name covered by a trusted certificate. Point its A or AAAA record at the selected interface, according to the intended access path. Each probe needs access to the HTTPS port and a synchronized clock.
+
+Create a local environment file outside the repository. Set these values for the real host.
+
+```dotenv
+FLEET_FQDN=fleet.example.com
+FLEET_BIND_IP=192.0.2.20
+FLEET_HTTPS_PORT=8443
+FLEET_STATE_DIR=/srv/mojatinysec-fleet/state
+FLEET_CERT_DIR=/srv/mojatinysec-fleet/tls
+FLEET_REPORTEDIP=1
+```
+
+The Compose defaults bind the published port to loopback. Set an explicit reachable host address for remote probes. For an IPv6 binding, use the address as `FLEET_BIND_IP`; Compose uses a named host-IP field. HTTPS terminates inside the container. The container runs as UID/GID 10001 with a read-only root filesystem, a writable private state directory, a read-only TLS mount, and all capabilities dropped.
+
+```sh
+sudo install -d -o 10001 -g 10001 -m 0700 /srv/mojatinysec-fleet/state /srv/mojatinysec-fleet/tls
+```
+
+Issue a Let's Encrypt certificate for the FQDN with your ACME client. HTTP-01 uses port 80, even if the dashboard runs on 8443. DNS-01 provides automatic renewal through a supported DNS API when port 80 is unavailable. An existing reverse proxy can also handle ACME independently. [Let's Encrypt challenge types](https://letsencrypt.org/docs/challenge-types/) · [Certbot guide](https://eff-certbot.readthedocs.io/en/stable/using.html)
+
+Copy the current certificate chain and key into the TLS directory with restricted ownership and permissions. These commands assume Certbot issued a lineage named `fleet.example.com`.
+
+```sh
+sudo install -o 10001 -g 10001 -m 0644 /etc/letsencrypt/live/fleet.example.com/fullchain.pem /srv/mojatinysec-fleet/tls/fullchain.pem
+sudo install -o 10001 -g 10001 -m 0600 /etc/letsencrypt/live/fleet.example.com/privkey.pem /srv/mojatinysec-fleet/tls/privkey.pem
+```
+
+Use a Certbot deploy hook for this lineage to copy the renewed pair and restart the Compose service. Run the two copy commands inside the hook using paths under `$RENEWED_LINEAGE`, then run `docker compose --project-directory /absolute/checkout --env-file /absolute/fleet.env -f /absolute/checkout/fleet.compose.yml restart coordinator`. Keep that hook and the environment file root-owned. [Certbot deploy hooks](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)
+
+Run these from the checkout and save the dashboard password in a password manager.
+
+```sh
+docker compose --env-file /absolute/fleet.env -f fleet.compose.yml build
+docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm coordinator init
+docker compose --env-file /absolute/fleet.env -f fleet.compose.yml up -d
+```
+
+Open `https://fleet.example.com:8443` and sign in as `admin` using the generated password. For a TLS check, `curl -sS -o /dev/null -w '%{http_code}\n' https://fleet.example.com:8443/` should return `401` for an unauthenticated request. Use the same Compose file and environment for all coordinator commands. The original public URL is stored in SQLite and included in issued invites.
+
+## Coordinator behind an existing HTTPS reverse proxy
+
+The installed CLI can run the same coordinator as an unprivileged local user. Store the database in a directory owned by that user, and initialize it with the reverse proxy's public HTTPS URL and port.
+
+```sh
+state="$(mktemp -d)/fleet.sqlite3"
+mojatinysec fleet --state "$state" init --url https://fleet.example.com:8443
+mojatinysec fleet --state "$state" serve --bind 127.0.0.1 --port 8878 --reportedip
+```
+
+For a persistent deployment, use a fixed private state directory and supervise the command as an unprivileged service. Forward `/`, `/v1/join` and `/v1/sync` to the loopback listener. Preserve `Authorization`, cap request bodies at 32 KiB, and avoid logging Authorization headers or request bodies. Let the proxy handle the certificate and TLS policy. The CLI accepts `--tls-cert` and `--tls-key` for a direct TLS listener on any selected IP and port.
+
+## Enroll one probe
+
+1. Install MojaTinySec and prepare its local ingress rules and log sources first. Choose existing rule names suitable for correlation, such as a repeated authentication attack or a path that your application never serves.
+2. On the coordinator, issue a named invitation from a trusted terminal. It is valid for ten minutes and can enroll one node. Keep the invitation out of chat logs and support transcripts.
+
+   ```sh
+   docker compose --env-file /absolute/fleet.env -f fleet.compose.yml exec coordinator invite vps-staging
+   ```
+
+3. On that VPS, paste the invitation into the hidden prompt. Repeat `--rule` to select more than one rule. Omit all rules for a recipient that only receives fleet decisions. Add `--reportedip` if this probe should use the coordinator's ReportedIP snapshot.
+
+   ```sh
+   sudo mojatinysec fleet join --coordinator https://fleet.example.com:8443 --rule high-confidence-probe --reportedip
+   sudo mojatinysec doctor
+   sudo systemctl restart mojatinysec
+   ```
+
+4. Check that the probe is online and in `observe` in the dashboard. For automation, `fleet join --invite-file /absolute/private/invite` accepts a regular file with mode `0600`. The join command saves the unique token in a separate protected file. A lost enrollment response can be retried with the same invitation and local token before the invitation expires.
+
+Fleet settings live in the same policy JSON. The coordinator receives the IP, rule name, and observation time from explicitly selected rules on direct-ingress logs. Feed matches, Wazuh alerts, proxied sources, and trial events stay out of fleet votes. A probe in `observe` can still vote when its operator has selected fleet rules. On the receiver, `fleet.mode: "observe"` logs matches without adding fleet firewall rules. Use a normal policy trial with `fleet.mode` and the main `mode` both set to `enforce` to test activation. The nftables timeouts still expire when the coordinator is unreachable.
+
+Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token and retract its active quarantines. Use `fleet release IP` to end a specific quarantine and clear its recorded votes. Connected probes reconcile with the coordinator on their next sync. Keep abandoned local probe credentials protected until removed.
+
+## Reputation data
+
+`FLEET_REPORTEDIP=1` checks for the public ReportedIP snapshot once per day and shares validated data with opted-in probes. `fleet refresh-reportedip` refreshes it manually. The CSV retains attribution and its original expiries. Remove a probe's local `reputation.reportedip_file` and disable its ReportedIP timer when switching that probe to the central feed. Other provider connectors remain local. [ReportedIP attribution and provider terms](../THIRD_PARTY.md#ip-geolocation-and-reputation-data)
+
+## Coexist with Wazuh
+
+Use MojaTinySec to enforce web ingress rules and Wazuh to monitor host events, file integrity and endpoint health. On machines running both, audit the existing Wazuh Active Response rules. Keep MojaTinySec events out of Wazuh automatic firewall responses to avoid duplicate bans. A stock Wazuh `firewall-drop` is address-based and can affect other services on the endpoint. If you need strict port separation, scope individual responses explicitly. An allow rule in MojaTinySec cannot override a drop elsewhere in the host firewall. [Wazuh response scripts](https://documentation.wazuh.com/current/user-manual/capabilities/active-response/default-active-response-scripts.html)
+
+If Wazuh already collects the complete journal, its collector has this source already. For selective collection, add this block under `<ossec_conf>` in the Wazuh agent configuration and reload the agent through the normal deployment workflow.
+
+```xml
+<localfile>
+  <location>journald</location>
+  <log_format>journald</log_format>
+  <filter field="_SYSTEMD_UNIT">^mojatinysec[.]service$</filter>
+</localfile>
+```
+
+Verify receipt and decoding on the Wazuh manager with `wazuh-logtest` before adding alert rules. Track local `ban`, `fleet_quarantine_received`, `fleet_applied` and `fleet_sync_failed` events for investigation. Give these events alert rules without attaching an Active Response. Verify from a separate client that the intended web test is blocked and SSH management remains reachable. The coordinator container logs are available through `docker compose logs coordinator`. [Wazuh journald collection](https://documentation.wazuh.com/current/user-manual/capabilities/log-data-collection/journald.html) · [Wazuh JSON decoding](https://documentation.wazuh.com/current/user-manual/ruleset/decoders/json-decoder.html)

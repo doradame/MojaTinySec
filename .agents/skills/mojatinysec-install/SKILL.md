@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, configure, or diagnose MojaTinySec on a Debian or Ubuntu host. Use when the user wants to discover Docker or native listeners, connect proxy logs, choose reputation feeds, or prepare, preview, and trial an ingress policy.
+description: Install, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, reputation feeds, ingress trials, a Fleet Guard coordinator with HTTPS, or Fleet Guard probe enrollment.
 ---
 
 # Install MojaTinySec
@@ -28,3 +28,9 @@ Use the MojaTinySec checkout containing `install.sh`, `mojatinysec.py`, and `exa
 - For an authorized installation, install missing prerequisites using the system package manager, then run the checked-out `sudo ./install.sh` on the target. It preserves an existing config. Put the validated observation config in `/etc/mojatinysec/config.json` for a fresh deployment. If the request includes starting the service, enable it in observation mode and verify systemd status and the journal. An existing enforcement deployment should keep running with its current policy while you prepare the proposal.
 - For a policy review, run `mojatinysec preview` with a separate candidate and explain which ports, addresses, and observed services may be affected. Enter enforcement only when the user has authorized the concrete target and scope. Use `trial` with the validated candidate, verify reachable and blocked cases from an appropriate client, and confirm only after those checks pass. Roll back a failed trial. If the client-side checks are unavailable, leave the candidate and its unverified checks clear, or let an authorized trial roll back.
 - Report the actual state reached and the commands used. Distinguish a saved candidate, a running observation service, a live trial, and confirmed enforcement.
+
+## Fleet Guard
+
+- Follow the [Fleet Guard guide](../../../docs/fleet.md) for the coordinator and probes. Determine the intended FQDN, bind IP, port and certificate renewal path on the actual coordinator host. Choose direct TLS with Compose or the loopback listener behind an existing HTTPS reverse proxy.
+- Verify the FQDN, certificate chain and port from a probe before enrollment. Generate one named invite on the coordinator and have the operator paste it into the probe's local `fleet join` prompt. Pass the validated origin with `--coordinator`. For authorized automation, transfer the invite directly as a private file and remove it after use. Keep invites, probe tokens, dashboard passwords, certificates and the coordinator database outside the public checkout.
+- Keep new probes in `observe`. Select the existing local rule names that should count as fleet signals, verify both the probe heartbeat and reported mode in the dashboard, and use the regular trial for enforcement. Where Wazuh is present, review its Active Response scope and follow the [coexistence instructions](../../../docs/fleet.md#coexist-with-wazuh).

@@ -17,5 +17,10 @@ __pycache__/
 /crowdsec-reputation.csv
 /crowdsec.json
 /.crowdsec-*.last-pull
+/fleet-node.json
+/.fleet-join.lock
+/fleet-state/
+/fleet-tls/
+/fleet.sqlite3*
 /dbip-country-lite*.csv
 /dbip-country-lite*.csv.gz

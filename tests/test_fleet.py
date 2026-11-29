@@ -1,0 +1,140 @@
+import argparse
+import contextlib
+import io
+import json
+from pathlib import Path
+from queue import Empty
+import secrets
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import mojatinysec as sec
+import mojatinysec_fleet as fleet
+
+
+class FleetTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.path = Path(work.name)
+        self.state = self.path / "fleet.sqlite3"
+        self.url = "https://fleet.example.net:8443"
+        self.admin = fleet.initialize(self.state, self.url, 2, 600, 120)
+        self.now = int(time.time())
+
+    def enroll(self, label):
+        url, secret = fleet.decode_invite(fleet.create_invite(self.state, label, self.now))
+        self.assertEqual(url, self.url)
+        probe = secrets.token_urlsafe(32)
+        self.assertEqual(fleet.redeem(self.state, secret, probe, self.now), label)
+        return secret, probe
+
+    def send(self, probe, *signals, offset=0):
+        return fleet.sync(self.state, probe, {"signals": list(signals), "feed_version": None,
+                                              "mode": "observe", "applied": 0}, self.now + offset)
+
+    def test_invite_is_expiring_and_reserved_after_first_use(self):
+        invitation, probe = self.enroll("alpha")
+        self.assertEqual(fleet.redeem(self.state, invitation, probe, self.now + 1), "alpha")
+        with self.assertRaises(fleet.Denied):
+            fleet.redeem(self.state, invitation, secrets.token_urlsafe(32), self.now + 1)
+        with self.assertRaises(fleet.Denied):
+            fleet.redeem(self.state, invitation, probe, self.now + fleet.INVITE_LIFETIME)
+        with fleet.database(self.state) as db:
+            self.assertEqual(db.execute("SELECT token FROM probes").fetchone()[0], fleet.hash_token(probe))
+            self.assertEqual(db.execute("SELECT admin FROM metadata").fetchone()[0], fleet.hash_token(self.admin))
+
+    def test_distinct_observations_create_scoped_time_limited_quarantine(self):
+        _, a = self.enroll("alpha")
+        _, b = self.enroll("beta")
+        event = {"ip": "8.8.8.8", "rule": "probe", "stamp": self.now}
+        _, leases, _ = self.send(a, event, event)
+        self.assertEqual(leases, [])
+        _, leases, created = self.send(b, event, offset=1)
+        self.assertEqual(leases, [{"ip": "8.8.8.8", "expires": self.now + 121}])
+        self.assertEqual({item["probe"] for item in created[0]["evidence"]}, {"alpha", "beta"})
+        self.assertEqual(self.send(b, event, offset=122)[1], [])
+        self.send(b, dict(event, stamp=self.now + 123), offset=123)
+        self.assertEqual(fleet.revoke(self.state, "alpha", self.now + 124), 1)
+        self.assertEqual(self.send(b, offset=125)[1], [])
+        with self.assertRaises(fleet.Denied):
+            self.send(a, event, offset=125)
+
+    def test_sources_must_be_public_exact_addresses_within_window(self):
+        _, a = self.enroll("alpha")
+        _, b = self.enroll("beta")
+        with self.assertRaises(ValueError):
+            self.send(a, {"ip": "8.8.8.0/24", "rule": "probe", "stamp": self.now})
+        with self.assertRaises(ValueError):
+            self.send(a, {"ip": "127.0.0.1", "rule": "probe", "stamp": self.now})
+        original = {"ip": "2606:4700:4700::1111", "rule": "probe", "stamp": self.now}
+        self.send(a, original)
+        _, leases, _ = self.send(b, dict(original, stamp=self.now + 601), offset=601)
+        self.assertFalse(leases)
+
+    def test_join_writes_observe_policy_and_secret_without_exposing_token(self):
+        config = self.path / "config.json"
+        config.write_text(json.dumps({"rules": [{"name": "probe", "paths": ["/never"]}]}))
+        invitation = self.path / "invite"
+        invitation.write_text(fleet.create_invite(self.state, "alpha"))
+        invitation.chmod(0o600)
+        args = argparse.Namespace(rule=["probe"], reportedip=True, invite_file=invitation, coordinator=self.url)
+
+        with patch.object(fleet, "request") as network:
+            with self.assertRaisesRegex(ValueError, "expected Fleet Guard coordinator"):
+                sec.fleet_join(config, argparse.Namespace(**{**vars(args), "coordinator": "https://other.example.net"}))
+            network.assert_not_called()
+
+        def redeem(url, path, payload):
+            self.assertEqual(url, self.url)
+            self.assertEqual(path, "/v1/join")
+            return {"probe": fleet.redeem(self.state, payload["invite"], payload["token"], self.now)}
+
+        with patch.object(fleet, "request", side_effect=redeem), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(sec.fleet_join(config, args), 0)
+        node = sec.Config(config)
+        _, secret = fleet.credentials(node.fleet_credentials)
+        self.assertNotIn(secret, config.read_text())
+        self.assertNotIn(secret, output.getvalue())
+        self.assertEqual(node.fleet_mode, "observe")
+        self.assertEqual(node.fleet_rules, {"probe"})
+        self.assertEqual(node.fleet_credentials.stat().st_mode & 0o777, 0o600)
+
+    def test_observe_and_enforce_keep_allow_and_service_scope(self):
+        raw = {"mode": "enforce", "scope": {"interfaces": ["eth0"], "tcp": [443]},
+               "allow": ["8.8.4.4/32"], "fleet": {"credentials": "/etc/example.json", "reportedip": True}}
+        cfg = sec.Config(raw=raw)
+        self.assertNotIn("@fleet4", sec.Data(cfg).ruleset(cfg))
+        raw["fleet"]["mode"] = "enforce"
+        cfg = sec.Config(raw=raw)
+        script = sec.Data(cfg).ruleset(cfg, fleet_snapshot=(
+            {"8.8.8.8": self.now + 120}, {"2606:4700:4700::1111": self.now + 300}))
+        self.assertLess(script.index("saddr @allow4"), script.index("saddr @fleet4"))
+        self.assertIn('iifname { "eth0" } fib daddr type local tcp dport { 443 } ip saddr @fleet4', script)
+        self.assertIn("add element inet mojatinysec fleetrep6 { 2606:4700:4700::1111 timeout ", script)
+        probe = Mock()
+        snapshot = ({"8.8.8.8": self.now + 120}, {})
+        probe.outbox.get_nowait.side_effect = [Empty, snapshot, Empty]
+        runtime = sec.Runtime(cfg, Mock())
+        runtime.fleet_probe = probe
+        with patch.object(sec, "nft") as nft:
+            runtime.sync_fleet(10)
+            runtime.sync_fleet(11)
+            runtime.sync_fleet(12)
+        self.assertEqual(nft.call_count, 2)  # Initial empty sets, then the lease.
+        self.assertEqual(probe.applied, 1)
+
+    def test_dashboard_escapes_labels_and_public_http_bind_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "native TLS"):
+            fleet.Coordinator(0, self.state, "0.0.0.0")
+        data = fleet.dashboard_data(self.state, self.now)
+        data["probes"] = [{"name": "<script>", "seen": self.now, "mode": "observe", "applied": 0, "revoked": 0}]
+        page = fleet.dashboard(data, self.now)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("<script>", page)
+
+
+if __name__ == "__main__":
+    unittest.main()

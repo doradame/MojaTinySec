@@ -1,0 +1,623 @@
+# SPDX-License-Identifier: MIT
+"""Fleet Guard coordinator, enrollment, and probe transport."""
+
+import base64
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import re
+import secrets
+import socket
+import sqlite3
+import ssl
+import stat
+from threading import BoundedSemaphore, Event, Thread
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+STATE = Path("/var/lib/mojatinysec-fleet/fleet.sqlite3")
+REPORTEDIP_NAME = "reportedip-reputation.csv"
+NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+MAX_PROBES = 128
+MAX_LEASES = 4096
+MAX_SIGNALS = 64
+MAX_REQUEST = 32 * 1024
+MAX_RESPONSE = 2 * 1024 * 1024
+SIGNAL_LIFETIME = 3600
+INVITE_LIFETIME = 600
+SYNC_INTERVAL = 5
+ONLINE_AGE = 30
+
+
+def hash_token(value):
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
+def token(value):
+    if not isinstance(value, str) or not TOKEN.fullmatch(value):
+        raise ValueError("invalid Fleet Guard token")
+    return value
+
+
+def name(value):
+    if not isinstance(value, str) or not NAME.fullmatch(value):
+        raise ValueError("use a Fleet Guard name with 1–64 letters, digits, dots, colons, underscores or dashes")
+    return value
+
+
+def hub_url(value):
+    if not isinstance(value, str) or not value.isascii() or re.search(r"[\s\\%]", value):
+        raise ValueError("invalid Fleet Guard coordinator URL")
+    url = urlsplit(value)
+    if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+            or url.path not in ("", "/") or url.query or url.fragment
+            or url.port is not None and not 1 <= url.port <= 65535
+            or not re.fullmatch(r"[A-Za-z0-9.:-]+", url.hostname)):
+        raise ValueError("Fleet Guard requires an HTTPS origin with no credentials or path")
+    return value.rstrip("/")
+
+
+def public_ip(value):
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("expected a public IPv4 or IPv6 address")
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        raise ValueError("expected a public IPv4 or IPv6 address") from None
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
+        raise ValueError("expected a public IPv4 or IPv6 address")
+    return str(ip)
+
+
+def read_secret(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        mode = os.fstat(file.fileno()).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise ValueError("Fleet Guard secrets require a regular file with mode 0600 or stricter")
+        data = file.read(8193)
+    if len(data) > 8192:
+        raise ValueError("Fleet Guard secret file is too large")
+    return data
+
+
+def credentials(path):
+    try:
+        raw = json.loads(read_secret(path))
+        return hub_url(raw["url"]), token(raw["token"])
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("invalid Fleet Guard probe credentials (use a private JSON file created by fleet join)") from None
+
+
+SCHEMA = """
+CREATE TABLE metadata (url TEXT NOT NULL, admin TEXT NOT NULL,
+                       quorum INTEGER NOT NULL, window INTEGER NOT NULL, ttl INTEGER NOT NULL);
+CREATE TABLE probes (name TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, joined INTEGER NOT NULL,
+                     seen INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT 'observe',
+                     applied INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE invites (token TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+                      expires INTEGER NOT NULL, redeemed TEXT);
+CREATE TABLE signals (probe TEXT NOT NULL, ip TEXT NOT NULL, rule TEXT NOT NULL, seen INTEGER NOT NULL,
+                      PRIMARY KEY (probe, ip));
+CREATE INDEX signals_ip_seen ON signals (ip, seen);
+CREATE INDEX signals_seen ON signals (seen);
+CREATE TABLE leases (ip TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+                     evidence TEXT NOT NULL);
+"""
+
+
+@contextmanager
+def database(path, *, create=False):
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
+    try:
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise ValueError("Fleet Guard database must be a regular file with mode 0600")
+    finally:
+        os.close(fd)
+    with closing(sqlite3.connect(path, timeout=3)) as db, db:
+        db.row_factory = sqlite3.Row
+        yield db
+
+
+def initialize(path, url, quorum, window, ttl):
+    url = hub_url(url)
+    hostname = urlsplit(url).hostname
+    if not re.fullmatch(r"(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*", hostname):
+        raise ValueError("use the HTTPS FQDN covered by the coordinator certificate")
+    if not 2 <= quorum <= 10 or not 30 <= window <= SIGNAL_LIFETIME or not 30 <= ttl <= 3600:
+        raise ValueError("Fleet Guard needs quorum 2–10, window 30–3600s, and duration 30–3600s")
+    password = secrets.token_urlsafe(32)
+    with database(path, create=True) as db:
+        db.executescript(SCHEMA)
+        db.execute("INSERT INTO metadata VALUES (?, ?, ?, ?, ?)", (url, hash_token(password), quorum, window, ttl))
+    return password
+
+
+def create_invite(path, probe, now=None):
+    now = int(time.time()) if now is None else now
+    name(probe)
+    secret = secrets.token_urlsafe(32)
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM invites WHERE expires <= ?", (now,))
+        if db.execute("SELECT 1 FROM probes WHERE name=? AND revoked=0", (probe,)).fetchone():
+            raise ValueError("that probe is already enrolled")
+        if db.execute("SELECT COUNT(*) FROM invites").fetchone()[0] >= MAX_PROBES:
+            raise ValueError("too many pending Fleet Guard invites")
+        db.execute("INSERT OR REPLACE INTO invites VALUES (?, ?, ?, NULL)", (hash_token(secret), probe, now + INVITE_LIFETIME))
+        url = db.execute("SELECT url FROM metadata").fetchone()[0]
+    encoded = base64.urlsafe_b64encode(json.dumps({"url": url, "invite": secret}, separators=(",", ":")).encode())
+    return "mts1." + encoded.decode().rstrip("=")
+
+
+def decode_invite(code):
+    try:
+        if not re.fullmatch(r"mts1\.[A-Za-z0-9_-]{1,1024}", code):
+            raise ValueError
+        value = code[5:]
+        doc = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+        return hub_url(doc["url"]), token(doc["invite"])
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("invalid Fleet Guard enrollment code") from None
+
+
+class Denied(ValueError):
+    pass
+
+
+def redeem(path, invite, node_token, now):
+    digest = hash_token(token(invite))
+    node_hash = hash_token(token(node_token))
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM invites WHERE token=? AND expires>?", (digest, now)).fetchone()
+        if row is None:
+            raise Denied("invite expired or unknown")
+        probe = row["name"]
+        if row["redeemed"]:
+            if hmac.compare_digest(row["redeemed"], node_hash) and db.execute(
+                    "SELECT 1 FROM probes WHERE name=? AND token=? AND revoked=0", (probe, node_hash)).fetchone():
+                return probe
+            raise Denied("invite already used")
+        enrolled = db.execute("SELECT COUNT(*) FROM probes WHERE revoked=0").fetchone()[0]
+        if enrolled >= MAX_PROBES:
+            raise Denied("Fleet Guard probe limit reached")
+        db.execute("INSERT INTO probes (name,token,joined) VALUES (?,?,?) "
+                   "ON CONFLICT(name) DO UPDATE SET token=excluded.token, joined=excluded.joined, "
+                   "seen=0, mode='observe', applied=0, revoked=0 WHERE probes.revoked=1", (probe, node_hash, now))
+        if not db.execute("SELECT 1 FROM probes WHERE name=? AND token=?", (probe, node_hash)).fetchone():
+            raise Denied("probe already enrolled")
+        db.execute("UPDATE invites SET redeemed=? WHERE token=?", (node_hash, digest))
+    return probe
+
+
+def revoke(path, probe, now=None):
+    now = int(time.time()) if now is None else now
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("UPDATE probes SET revoked=? WHERE name=? AND revoked=0", (now, name(probe))).rowcount != 1:
+            raise ValueError("unknown or already revoked probe")
+        db.execute("DELETE FROM invites WHERE name=?", (probe,))
+        db.execute("DELETE FROM signals WHERE probe=?", (probe,))
+        retract = [(row["ip"],) for row in db.execute("SELECT ip,evidence FROM leases")
+                   if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
+        db.executemany("DELETE FROM leases WHERE ip=?", retract)
+    return len(retract)
+
+
+def release(path, ip):
+    ip = public_ip(ip)
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM signals WHERE ip=?", (ip,))
+        return db.execute("DELETE FROM leases WHERE ip=?", (ip,)).rowcount > 0
+
+
+def validated_sync(payload, now):
+    if (not isinstance(payload, dict) or set(payload) != {"signals", "mode", "applied", "feed_version"}
+            or payload["mode"] not in ("observe", "enforce")
+            or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
+            or not isinstance(payload["signals"], list) or len(payload["signals"]) > MAX_SIGNALS
+            or payload["feed_version"] is not None
+            and (not isinstance(payload["feed_version"], str) or not re.fullmatch(r"[a-f0-9]{0,64}", payload["feed_version"]))):
+        raise ValueError("invalid Fleet Guard sync")
+    events = []
+    for event in payload["signals"]:
+        if not isinstance(event, dict) or set(event) != {"ip", "rule", "stamp"} or type(event["stamp"]) is not int:
+            raise ValueError("invalid Fleet Guard signal")
+        ip, rule, stamp = public_ip(event["ip"]), name(event["rule"]), event["stamp"]
+        if now - SIGNAL_LIFETIME <= stamp <= now + 30:
+            events.append((ip, rule, min(now, stamp)))
+    return events
+
+
+def sync(path, node_token, payload, now):
+    digest = hash_token(token(node_token))
+    events = validated_sync(payload, now)
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        probe = db.execute("SELECT name FROM probes WHERE token=? AND revoked=0", (digest,)).fetchone()
+        if not probe:
+            raise Denied("probe is not authorized")
+        probe = probe["name"]
+        db.execute("UPDATE probes SET seen=?, mode=?, applied=? WHERE name=?", (now, payload["mode"], payload["applied"], probe))
+        db.execute("DELETE FROM signals WHERE seen<?", (now - SIGNAL_LIFETIME,))
+        db.execute("DELETE FROM leases WHERE expires<=?", (now,))
+        meta = db.execute("SELECT quorum,window,ttl FROM metadata").fetchone()
+        fresh = set()
+        for ip, rule, stamp in events:
+            changed = db.execute("INSERT INTO signals (probe,ip,rule,seen) VALUES (?,?,?,?) "
+                                 "ON CONFLICT(probe,ip) DO UPDATE SET rule=excluded.rule, seen=excluded.seen "
+                                 "WHERE excluded.seen>signals.seen", (probe, ip, rule, stamp)).rowcount
+            if changed and stamp >= now - meta["window"]:
+                fresh.add(ip)
+        if events:
+            db.execute("DELETE FROM signals WHERE probe=? AND ip NOT IN "
+                       "(SELECT ip FROM signals WHERE probe=? ORDER BY seen DESC,ip LIMIT 2048)", (probe, probe))
+        count = db.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
+        created = []
+        for ip in sorted(fresh):
+            if count >= MAX_LEASES:
+                break
+            witnesses = [dict(row) for row in db.execute(
+                "SELECT probe,rule,seen FROM signals WHERE ip=? AND seen>=? ORDER BY seen DESC,probe LIMIT ?",
+                (ip, now - meta["window"], meta["quorum"]))]
+            if len(witnesses) == meta["quorum"] and db.execute(
+                    "INSERT OR IGNORE INTO leases VALUES (?,?,?,?)",
+                    (ip, now, now + meta["ttl"], json.dumps(witnesses))).rowcount:
+                count += 1
+                created.append({"ip": ip, "expires": now + meta["ttl"], "evidence": witnesses})
+        active = [dict(row) for row in db.execute("SELECT ip,expires FROM leases ORDER BY ip")]
+    return probe, active, created
+
+
+def audit(event, **fields):
+    print(json.dumps({"event": event, "timestamp": time.time(), **fields}), flush=True)
+
+
+def dashboard_data(path, now):
+    with database(path) as db:
+        probes = [dict(row) for row in db.execute("SELECT name,seen,mode,applied,revoked FROM probes ORDER BY name LIMIT 256")]
+        active = [dict(row) for row in db.execute(
+            "SELECT ip,created,expires,evidence FROM leases WHERE expires>? ORDER BY created DESC,ip LIMIT 100", (now,))]
+        signals = [dict(row) for row in db.execute(
+            "SELECT probe,ip,rule,seen FROM signals WHERE seen>=? ORDER BY seen DESC,probe,ip LIMIT 100", (now - SIGNAL_LIFETIME,))]
+        total = db.execute("SELECT COUNT(*) FROM leases WHERE expires>?", (now,)).fetchone()[0]
+        meta = dict(db.execute("SELECT quorum,window,ttl FROM metadata").fetchone())
+    return {"probes": probes, "leases": active, "signals": signals, "total": total, **meta}
+
+
+def dashboard(data, now):
+    def esc(value):
+        return html.escape(str(value), quote=True)
+
+    def clock(stamp):
+        return datetime.fromtimestamp(stamp, timezone.utc).strftime("%H:%M:%S") if stamp else "—"
+
+    def table(title, headings, rows, empty):
+        headers = "".join(f"<th scope=col>{esc(value)}</th>" for value in headings)
+        entries = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+        if not entries:
+            entries = f"<tr><td colspan={len(headings)}>{esc(empty)}</td></tr>"
+        return f"<section><h2>{esc(title)}</h2><div class=scroll><table><thead><tr>{headers}</tr></thead><tbody>{entries}</tbody></table></div></section>"
+
+    probes = []
+    online = 0
+    for row in data["probes"]:
+        state = "Revoked" if row["revoked"] else "Online" if row["seen"] >= now - ONLINE_AGE else "Offline"
+        online += state == "Online"
+        probes.append((esc(row["name"]), f'<span class="state {state.lower()}">{state}</span>',
+                       esc(row["mode"]), clock(row["seen"]), esc(row["applied"])))
+    leases = [("<code>" + esc(row["ip"]) + "</code>",
+               "<br>".join(esc(item["probe"]) + " · " + esc(item["rule"]) for item in json.loads(row["evidence"])),
+               clock(row["created"]), clock(row["expires"])) for row in data["leases"]]
+    signals = [(clock(row["seen"]), esc(row["probe"]), "<code>" + esc(row["ip"]) + "</code>", esc(row["rule"]))
+               for row in data["signals"]]
+    content = table("Probes", ("Probe", "Status", "Mode", "Last sync UTC", "Fleet bans applied"),
+                    probes, "No probes enrolled.")
+    content += table("Active quarantines", ("Address", "Confirmed by", "Started UTC", "Expires UTC"),
+                     leases, "No active quarantines.")
+    content += table("Recent probe signals", ("Time UTC", "Probe", "Address", "Local rule"),
+                     signals, "No probe signals in the last hour.")
+    return f"""<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
+<title>Fleet Guard · MojaTinySec</title><style>
+:root{{color-scheme:dark;background:#111418;color:#e5e9ec;font:15px system-ui}}
+body{{margin:0}}main{{max-width:1120px;margin:auto;padding:36px clamp(16px,4vw,44px)}}
+header{{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}}
+h1{{font-size:34px;margin:0;letter-spacing:-.04em}}h2{{font-size:18px;margin:0 0 14px}}
+a{{color:#a3dad1;text-decoration:none;border:1px solid #435259;padding:8px 14px;border-radius:6px}}
+a:focus-visible{{outline:2px solid #a3dad1;outline-offset:4px}}
+header p{{color:#abb6be;margin:5px 0 0}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1px;background:#34414a;
+border:1px solid #34414a;border-radius:8px;overflow:hidden;margin:28px 0}}
+dl div{{background:#1b2229;padding:14px 16px}}dt{{color:#abb6be}}dd{{font-size:24px;margin:3px 0 0;font-variant-numeric:tabular-nums}}
+section{{border:1px solid #34414a;border-radius:8px;background:#1b2229;padding:18px;margin:16px 0}}
+.scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}}
+th,td{{padding:10px 13px 10px 0;border-bottom:1px solid #34414a;vertical-align:top}}tr:last-child td{{border-bottom:0}}
+th{{font-size:13px;color:#abb6be;font-weight:600}}code{{color:#b2e4dc}}
+.online{{color:#a9e4c3}}.offline{{color:#f3ce88}}.revoked{{color:#ffaaa8}}
+</style><main><header><div><h1>Fleet Guard</h1><p>MojaTinySec</p></div><a href="/">Refresh</a></header>
+<dl><div><dt>Probes online</dt><dd>{online}</dd></div><div><dt>Active quarantines</dt><dd>{data["total"]}</dd></div>
+<div><dt>Required confirmations</dt><dd>{data["quorum"]}</dd></div></dl>{content}</main></html>"""
+
+
+class Coordinator(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, port, path, bind="127.0.0.1", tls=None):
+        interface = ipaddress.ip_address(bind)
+        if not interface.is_loopback and tls is None:
+            raise ValueError("native TLS is required when binding Fleet Guard outside loopback")
+        if interface.version == 6:
+            self.address_family = socket.AF_INET6
+        self.path = path
+        self.tls = tls
+        self.slots = BoundedSemaphore(16)
+        super().__init__((bind, port), Handler)
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            if self.tls:
+                request.settimeout(5)
+                try:
+                    request = self.tls.wrap_socket(request, server_side=True)
+                except OSError:
+                    self.close_request(request)
+                    return
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
+
+    def reportedip(self, version):
+        if version is None:
+            return {}
+        path = self.path.with_name(REPORTEDIP_NAME)
+        try:
+            with path.open("rb") as file:
+                content = file.read(MAX_RESPONSE // 2 + 1)
+        except FileNotFoundError:
+            return {"feed_version": "", "reportedip": None}
+        if len(content) > MAX_RESPONSE // 2:
+            raise ValueError("Fleet Guard ReportedIP snapshot is too large")
+        digest = hashlib.sha256(content).hexdigest()
+        return {"feed_version": digest, "reportedip": content.decode("utf-8") if digest != version else None}
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 5
+    server_version = "MojaTinySec"
+    sys_version = ""
+
+    def log_message(self, *_):
+        pass
+
+    def respond(self, status, body, mime="application/json", headers=()):
+        content = (json.dumps(body, ensure_ascii=True) if mime == "application/json" else body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Strict-Transport-Security", "max-age=31536000")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        for key, value in headers:
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_GET(self):
+        if self.path != "/":
+            self.respond(404, {"error": "not found"})
+            return
+        try:
+            auth = self.headers.get("Authorization", "")
+            if not auth.startswith("Basic ") or len(auth) > 256:
+                raise ValueError
+            user, sep, password = base64.b64decode(auth[6:], validate=True).decode("ascii").partition(":")
+            supplied = hash_token(token(password))
+            if not sep or user != "admin":
+                raise ValueError
+            with database(self.server.path) as db:
+                expected = db.execute("SELECT admin FROM metadata").fetchone()[0]
+            if not hmac.compare_digest(expected, supplied):
+                raise ValueError
+        except ValueError:
+            self.respond(401, "Fleet Guard authentication required", "text/plain; charset=utf-8",
+                         (("WWW-Authenticate", 'Basic realm="MojaTinySec Fleet Guard"'),))
+            return
+        except sqlite3.Error:
+            self.respond(503, {"error": "coordinator unavailable"})
+            return
+        now = int(time.time())
+        try:
+            content = dashboard(dashboard_data(self.server.path, now), now)
+        except sqlite3.Error:
+            self.respond(503, {"error": "coordinator unavailable"})
+            return
+        self.respond(200, content, "text/html; charset=utf-8")
+
+    def do_POST(self):
+        if self.path not in ("/v1/join", "/v1/sync"):
+            self.respond(404, {"error": "not found"})
+            return
+        try:
+            lengths = self.headers.get_all("Content-Length") or []
+            if (len(lengths) != 1 or self.headers.get("Transfer-Encoding")
+                    or len(lengths[0]) > 5 or not lengths[0].isascii() or not lengths[0].isdecimal()
+                    or not 0 < int(lengths[0]) <= MAX_REQUEST
+                    or self.headers.get("Content-Type") != "application/json"):
+                self.respond(400, {"error": "invalid request body"})
+                return
+            payload = json.loads(self.rfile.read(int(lengths[0])))
+            now = int(time.time())
+            if self.path == "/v1/join":
+                if not isinstance(payload, dict) or set(payload) != {"invite", "token"}:
+                    raise ValueError
+                probe = redeem(self.server.path, payload["invite"], payload["token"], now)
+                audit("fleet_join", probe=probe)
+                answer = {"probe": probe}
+            else:
+                authorization = self.headers.get("Authorization", "")
+                if not authorization.startswith("Bearer ") or not TOKEN.fullmatch(authorization[7:]):
+                    raise Denied("probe is not authorized")
+                probe, leases, created = sync(self.server.path, authorization[7:], payload, now)
+                for entry in created:
+                    audit("fleet_quarantine", **entry)
+                answer = {"server_time": now, "leases": leases, **self.server.reportedip(payload["feed_version"])}
+            self.respond(200, answer)
+        except Denied:
+            self.respond(403, {"error": "Fleet Guard authorization denied"})
+        except (ValueError, KeyError, RecursionError):
+            self.respond(400, {"error": "invalid Fleet Guard request"})
+        except (sqlite3.Error, OSError):
+            self.respond(503, {"error": "coordinator unavailable"})
+
+
+def serve(path, bind, port, cert, key, on_ready=None):
+    if bool(cert) != bool(key):
+        raise ValueError("provide both --tls-cert and --tls-key")
+    tls = None
+    if cert:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(cert, key)
+    with database(path) as db:
+        url = db.execute("SELECT url FROM metadata").fetchone()[0]
+    with Coordinator(port, path, bind, tls) as server:
+        audit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls))
+        if on_ready:
+            on_ready()
+        server.serve_forever()
+
+
+class RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def request(url, path, payload, secret=None):
+    headers = {"Content-Type": "application/json"}
+    if secret:
+        headers["Authorization"] = "Bearer " + secret
+    message = Request(url + path, data=json.dumps(payload, separators=(",", ":")).encode(), headers=headers)
+    try:
+        with build_opener(RejectRedirects()).open(message, timeout=4) as response:
+            content = response.read(MAX_RESPONSE + 1)
+    except HTTPError as error:
+        error.close()
+        raise ValueError(f"Fleet Guard coordinator returned HTTP {error.code}") from None
+    if len(content) > MAX_RESPONSE:
+        raise ValueError("Fleet Guard response exceeds size limit")
+    return json.loads(content)
+
+
+class Probe:
+    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log):
+        self.url = url
+        self.secret = secret
+        self.mode = mode
+        self.reportedip = reportedip
+        self.parse_feed = parse_feed
+        self.audit = audit_log
+        self.inbox = Queue(maxsize=512)
+        self.outbox = Queue(maxsize=1)
+        self.stopping = Event()
+        self.applied = 0
+        self.thread = Thread(target=self.run, name="fleet-guard", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def close(self):
+        self.stopping.set()
+
+    def signal(self, ip, rule, stamp):
+        try:
+            ip = public_ip(str(ip))
+            self.inbox.put_nowait({"ip": ip, "rule": rule, "stamp": int(stamp)})
+            return True
+        except ValueError:
+            return True
+        except Full:
+            return False
+
+    def run(self):
+        pending = []
+        version = "" if self.reportedip else None
+        feed = {}
+        warning_at = 0
+        while not self.stopping.is_set():
+            try:
+                while len(pending) < MAX_SIGNALS:
+                    pending.append(self.inbox.get_nowait())
+            except Empty:
+                pass
+            now = int(time.time())
+            pending = [entry for entry in pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
+            try:
+                response = request(self.url, "/v1/sync", {"mode": self.mode, "applied": self.applied,
+                                   "signals": pending, "feed_version": version}, self.secret)
+                pending.clear()
+                stamp = response["server_time"]
+                current = int(time.time())
+                rows = response["leases"]
+                if type(stamp) is not int or abs(stamp - current) > 30 or not isinstance(rows, list) or len(rows) > MAX_LEASES:
+                    raise ValueError("invalid Fleet Guard lease response or out-of-sync clocks")
+                leases = {}
+                for row in rows:
+                    expiry = row["expires"]
+                    ip = public_ip(row["ip"])
+                    if type(expiry) is not int or expiry > stamp + 3600:
+                        raise ValueError("invalid Fleet Guard lease expiry")
+                    if expiry > current:
+                        leases[ip] = expiry
+                if self.reportedip:
+                    incoming = response["feed_version"]
+                    if incoming != version:
+                        content = response["reportedip"]
+                        if incoming:
+                            if not isinstance(content, str) or hashlib.sha256(content.encode()).hexdigest() != incoming:
+                                raise ValueError("Fleet Guard ReportedIP snapshot checksum mismatch")
+                            feed = self.parse_feed(content)
+                        else:
+                            feed = {}
+                        version = incoming
+                try:
+                    self.outbox.get_nowait()
+                except Empty:
+                    pass
+                self.outbox.put_nowait((leases, feed))
+                warning_at = 0
+            except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+                if time.monotonic() >= warning_at:
+                    self.audit.emit("fleet_sync_failed", 4, detail=str(error)[:180])
+                    warning_at = time.monotonic() + 60
+            self.stopping.wait(SYNC_INTERVAL)

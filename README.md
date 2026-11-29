@@ -99,6 +99,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Proxy and application logs](docs/logging.md) | Apache HTTP Server, Caddy, Nginx, Docker volumes, and JSON Lines |
 | [Operations](docs/operations.md) | Commands, trial workflow, Graylog, rollback, and troubleshooting |
 | [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
+| [Fleet Guard](docs/fleet.md) | Private fleet quarantines, probe enrollment, HTTPS dashboard, and Wazuh coexistence |
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |
