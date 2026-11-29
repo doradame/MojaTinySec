@@ -1,4 +1,7 @@
+from base64 import b64decode
+import gzip
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import mojatinysec as sec
 
@@ -93,10 +97,65 @@ class ReputationFeedTests(unittest.TestCase):
 
     def test_timer_skips_feeds_absent_from_config(self):
         config = sec.Config(raw={})
-        with patch.object(sec, "fetch_feed") as fetch:
-            for provider in ("reportedip", "spamhaus-drop"):
+        with patch.object(sec, "fetch_feed") as fetch, patch.object(sec, "crowdsec_credentials") as credentials:
+            for provider in ("reportedip", "spamhaus-drop", "crowdsec"):
                 sec.update_reputation(config, provider, Mock(), if_configured=True)
             fetch.assert_not_called()
+            credentials.assert_not_called()
+
+    def test_crowdsec_download_targets_official_endpoint_and_decodes_gzip(self):
+        payload = b"8.8.8.8\n2606:4700:4700::1111\n"
+        compressed = io.BytesIO(gzip.compress(payload))
+        compressed.status = 200
+        compressed.headers = {"Content-Encoding": "gzip"}
+        with patch.object(sec, "build_opener") as opener:
+            opener.return_value.open.return_value = compressed
+            self.assertEqual(sec.download_crowdsec("test01", "fixture", "test-clé"), payload)
+        opener_handler = opener.call_args.args[0]
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://admin.api.crowdsec.net/v1/integrations/test01/content")
+        self.assertEqual(b64decode(request.get_header("Authorization").split()[1]).decode(), "fixture:test-clé")
+        self.assertIsNone(opener_handler.redirect_request(request, None, 302, "", {}, "https://example.org/"))
+
+    def test_crowdsec_provider_error_omits_response_content(self):
+        error = HTTPError("https://example.org/", 403, "Forbidden", {}, io.BytesIO(b"synthetic-private-data"))
+        with patch.object(sec, "build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaisesRegex(ValueError, r"^CrowdSec request failed \(HTTP 403\)$"):
+                sec.download_crowdsec("test01", "fixture", "fixture")
+
+    def test_crowdsec_updates_exact_hosts_at_most_once_a_day(self):
+        output = self.root / "crowdsec.csv"
+        key = self.root / "crowdsec.json"
+        sec.atomic_json(key, {"integration_id": "test01", "username": "fixture", "password": "fixture"}, mode=0o640)
+        self.config = sec.Config(raw=self.config.raw | {"reputation": {"crowdsec_file": str(output)}})
+        audit = Mock()
+        payload = b"# sample\n8.8.8.8\n8.8.8.8/32\n2606:4700:4700::1111/128\n10.0.0.1\n"
+        with patch.object(sec, "download_crowdsec", return_value=payload) as download, \
+                patch.object(sec.time, "time", return_value=self.now) as clock:
+            with self.assertRaisesRegex(ValueError, "0600"):
+                sec.update_reputation(self.config, "crowdsec", audit, credentials_file=key)
+            download.assert_not_called()
+            key.chmod(0o600)
+            sec.update_reputation(self.config, "crowdsec", audit, credentials_file=key)
+            original = output.read_bytes()
+            data = sec.Data(self.config)
+            self.assertEqual(data.reason(self.config, sec.address("8.8.8.8"), self.now), "crowdsec")
+            self.assertIsNone(data.reason(self.config, sec.address("8.8.8.9"), self.now))
+            self.assertIn("saddr @crowdsec6 counter drop", data.ruleset(self.config))
+            self.assertEqual(len(data.crowdsec), 2)
+            self.assertIsNone(data.reason(self.config, sec.address("8.8.8.8"), self.now + 2 * sec.CROWDSEC_INTERVAL))
+            clock.return_value += sec.CROWDSEC_INTERVAL - 1
+            sec.update_reputation(self.config, "crowdsec", audit, credentials_file=key)
+            download.assert_called_once()
+            self.assertEqual(audit.emit.call_args.kwargs["reason"], "download_interval")
+            clock.return_value += 1
+            download.return_value = b"8.8.8.0/24\n"
+            with self.assertRaisesRegex(ValueError, "Disable IP aggregation"):
+                sec.update_reputation(self.config, "crowdsec", audit, credentials_file=key)
+            self.assertEqual(output.read_bytes(), original)
+            sec.update_reputation(self.config, "crowdsec", audit, credentials_file=key)
+        self.assertEqual(download.call_count, 2)
 
     def test_abuseipdb_seeds_proposal_using_local_key_and_skips_inactive_timer(self):
         updater = Path(__file__).resolve().parents[1] / "examples/update-abuseipdb"

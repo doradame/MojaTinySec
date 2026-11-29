@@ -28,6 +28,8 @@ install -m 0755 examples/update-abuseipdb /usr/local/sbin/mojatinysec-update-abu
 install -m 0644 examples/mojatinysec.service /etc/systemd/system/mojatinysec.service
 install -m 0644 examples/systemd/mojatinysec-abuseipdb-update.service \
     examples/systemd/mojatinysec-abuseipdb-update.timer \
+    examples/systemd/mojatinysec-crowdsec-update.service \
+    examples/systemd/mojatinysec-crowdsec-update.timer \
     examples/systemd/mojatinysec-reputation-update@.service \
     examples/systemd/mojatinysec-reputation-update@.timer /etc/systemd/system/
 install -m 0644 examples/Caddyfile examples/nginx.conf examples/apache2.conf /usr/local/share/mojatinysec/

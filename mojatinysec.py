@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """MojaTinySec service and command-line interface."""
 import argparse
+import base64
 from bisect import bisect_right, insort
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ import fcntl
 from functools import lru_cache
 import gzip
 import hashlib
+from http.client import HTTPException
 import io
 import ipaddress
 from itertools import dropwhile
@@ -33,8 +35,10 @@ from tempfile import NamedTemporaryFile
 from threading import Lock, Thread
 import time
 from urllib.parse import unquote
-from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import zipfile
+import zlib
 
 TABLE = "inet mojatinysec"
 CHAINS = {"ingress": ("prerouting", -110), "publish_lock": ("forward", -10)}
@@ -42,6 +46,10 @@ CONFIG_PATH = Path("/etc/mojatinysec/config.json")
 FEED_DIR = CONFIG_PATH.parent
 REPORTEDIP_FILE = FEED_DIR / "reportedip-reputation.csv"
 SPAMHAUS_DROP_FILE = FEED_DIR / "spamhaus-drop.json"
+CROWDSEC_FILE = FEED_DIR / "crowdsec-reputation.csv"
+CROWDSEC_CREDENTIALS = FEED_DIR / "crowdsec.json"
+CROWDSEC_URL = "https://admin.api.crowdsec.net/v1/integrations/{}/content"
+CROWDSEC_INTERVAL = 24 * 3600
 ABUSEIPDB_FILE = FEED_DIR / "abuseipdb-reputation.csv"
 REPORTEDIP_URL = "https://raw.githubusercontent.com/reportedip/reportedip-blacklist/main/"
 SPAMHAUS_DROP_URL = "https://www.spamhaus.org/drop/drop_v{}.json"
@@ -244,10 +252,11 @@ class Config:
         self.geo_format = choice(geo.get("format", "geolite2"), "geolite2", "dbip")
         if self.geo_path and not self.countries:
             raise ValueError("geo requires at least one country")
-        rep = settings(config.get("reputation", {}), "file min_score reportedip_file spamhaus_drop_file")
+        rep = settings(config.get("reputation", {}), "file min_score reportedip_file spamhaus_drop_file crowdsec_file")
         self.reputation = absolute(rep["file"]) if "file" in rep else None
         self.reportedip = absolute(rep["reportedip_file"]) if "reportedip_file" in rep else None
         self.spamhaus_drop = absolute(rep["spamhaus_drop_file"]) if "spamhaus_drop_file" in rep else None
+        self.crowdsec = absolute(rep["crowdsec_file"]) if "crowdsec_file" in rep else None
         feed_paths = [path for path in self.reputation_paths if path]
         if len(set(feed_paths)) != len(feed_paths) or self.geo_path in feed_paths:
             raise ValueError("reputation feeds require separate files")
@@ -259,7 +268,7 @@ class Config:
 
     @property
     def reputation_paths(self):
-        return (self.reputation, self.reportedip, self.spamhaus_drop)
+        return (self.reputation, self.reportedip, self.spamhaus_drop, self.crowdsec)
 
 
 def by_family(blocks):
@@ -388,6 +397,7 @@ class Data:
         self.allow = by_family(config.allow)
         self.reputation = reputation_entries(config.reputation, config.min_score)
         self.reportedip = reputation_entries(config.reportedip, REPORTEDIP_MIN_SCORE)
+        self.crowdsec = reputation_entries(config.crowdsec, 100)
         self.drop = {}
         if config.spamhaus_drop:
             snapshot = settings(json.loads(config.spamhaus_drop.read_text(encoding="utf-8")), "ipv4 ipv6")
@@ -398,7 +408,8 @@ class Data:
 
     def feed_counts(self):
         return {"reputation_ips": len(self.reputation), "reportedip_ips": len(self.reportedip),
-                "spamhaus_drop_prefixes": sum(len(blocks) for blocks, _ in self.drop.values())}
+                "spamhaus_drop_prefixes": sum(len(blocks) for blocks, _ in self.drop.values()),
+                "crowdsec_ips": len(self.crowdsec)}
 
     def feed_entries(self, config, family):
         yield f"rep{family}", ((str(ip), expiry) for ip, expiry in self.reputation.items() if ip.version == family)
@@ -408,6 +419,8 @@ class Data:
         if config.spamhaus_drop:
             blocks, expiry = self.drop[family]
             yield f"drop{family}", ((str(block), expiry) for block in blocks)
+        if config.crowdsec:
+            yield f"crowdsec{family}", ((str(ip), expiry) for ip, expiry in self.crowdsec.items() if ip.version == family)
 
     def reason(self, config, ip, now):
         if config.geo_mode != "off":
@@ -420,6 +433,8 @@ class Data:
             return "reportedip"
         if ip.version in self.drop and self.drop[ip.version][1] > now and in_ranges(ip, self.drop_ranges[ip.version]):
             return "spamhaus_drop"
+        if self.crowdsec.get(ip, 0) > now:
+            return "crowdsec"
         return None
 
     def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=()):
@@ -496,6 +511,8 @@ def ingress_rules(config, trial):
                 yield f"{match} @reported{family} counter drop"
             if config.spamhaus_drop:
                 yield f"{match} @drop{family} counter drop"
+            if config.crowdsec:
+                yield f"{match} @crowdsec{family} counter drop"
             for name in ("ban", "trialban") if trial else ("ban",):
                 yield f"{match} @{name}{family} counter drop"
                 if family == 6:
@@ -603,7 +620,7 @@ def firewall_status():
     issues, _ = firewall_drift(snapshot, expected)
     state = "degraded" if issues else "active" if expected is not None else "unverified"
     counters = []
-    labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP",
+    labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
               "ban": "Temporary ban",
               "trialban": "Trial ban", "allow": "Trusted exemption"}
     for item in snapshot:
@@ -1111,13 +1128,130 @@ def reportedip_rows(content, metadata, now):
     return accepted
 
 
-def update_reputation(config, provider, audit, if_configured=False):
-    output = config.reportedip if provider == "reportedip" else config.spamhaus_drop
+def crowdsec_credentials(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        mode = os.fstat(file.fileno()).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise ValueError("CrowdSec credentials require a regular file with mode 0600 or stricter")
+        raw = file.read(4097)
+    try:
+        credentials = json.loads(raw) if len(raw) <= 4096 else None
+    except ValueError:
+        credentials = None
+    if not isinstance(credentials, dict) or credentials.keys() != {"integration_id", "username", "password"}:
+        raise ValueError("CrowdSec credentials require integration_id, username, and password")
+    identifier, user, password = (credentials[key] for key in ("integration_id", "username", "password"))
+    if (not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier)
+            or not all(isinstance(value, str) and 1 <= len(value) <= 512 and value.isprintable()
+                       for value in (user, password))
+            or ":" in user):
+        raise ValueError("invalid CrowdSec integration ID or credentials")
+    return identifier, user, password
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def download_crowdsec(identifier, user, password):
+    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    request = Request(CROWDSEC_URL.format(identifier), headers={"Authorization": "Basic " + token,
+                                                              "Accept": "text/plain", "Accept-Encoding": "gzip"})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=20) as response:
+            if response.status == 204:
+                return b""
+            if response.status != 200:
+                raise ValueError(f"CrowdSec returned unexpected HTTP {response.status}")
+            encoding = response.headers.get("Content-Encoding", "identity").lower()
+            if encoding == "gzip":
+                with gzip.GzipFile(fileobj=response) as stream:
+                    content = stream.read(MAX_FEED_BYTES + 1)
+            elif encoding == "identity":
+                content = response.read(MAX_FEED_BYTES + 1)
+                length = response.headers.get("Content-Length")
+                if length is not None and len(content) <= MAX_FEED_BYTES and len(content) != int(length):
+                    raise ValueError("incomplete CrowdSec response")
+            else:
+                raise ValueError("unexpected CrowdSec response encoding")
+    except HTTPError as error:
+        error.close()
+        raise ValueError(f"CrowdSec request failed (HTTP {error.code})") from None
+    except (URLError, HTTPException, OSError, EOFError, zlib.error):
+        raise ValueError("CrowdSec response could not be downloaded") from None
+    if len(content) > MAX_FEED_BYTES:
+        raise ValueError("CrowdSec response is too large")
+    return content
+
+
+def crowdsec_hosts(content):
+    hosts = set()
+    for line in content.splitlines():
+        try:
+            value = line.decode("ascii").strip()
+            if not value or value.startswith("#"):
+                continue
+            ip, slash, length = value.partition("/")
+            original = ipaddress.ip_address(ip)
+            host = address(ip)
+        except ValueError:
+            raise ValueError("expected one IPv4 or IPv6 host per CrowdSec response line") from None
+        if slash and length != str(original.max_prefixlen):
+            raise ValueError("CrowdSec returned a network. Disable IP aggregation in the Raw IP List integration.")
+        if host.is_global and not host.is_multicast:
+            hosts.add(host)
+            if len(hosts) > 200000:
+                raise ValueError("CrowdSec response exceeds 200000 IPs")
+    return sorted(hosts, key=lambda ip: (ip.version, int(ip)))
+
+
+def update_crowdsec(output, audit, credentials_file):
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    path = credentials_file or (Path(directory) / CROWDSEC_CREDENTIALS.name if directory else CROWDSEC_CREDENTIALS)
+    if output.resolve() == path.resolve():
+        raise ValueError("CrowdSec output and credentials require separate files")
+    identifier, user, password = crowdsec_credentials(path)
+    source = hashlib.sha256(identifier.encode("ascii")).hexdigest()[:24]
+    pull_log = output.parent / f".crowdsec-{source}.last-pull"
+    with os.fdopen(os.open(pull_log, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "r+") as state:
+        try:
+            fcntl.flock(state.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            audit.emit("reputation_update_skipped", provider="crowdsec", reason="download_in_progress")
+            return
+        if not stat.S_ISREG(os.fstat(state.fileno()).st_mode):
+            raise ValueError("CrowdSec download state must be a regular file")
+        now = int(time.time())
+        previous = int(state.read(32).strip() or "0")
+        if previous and now < previous + CROWDSEC_INTERVAL:
+            audit.emit("reputation_update_skipped", provider="crowdsec", reason="download_interval",
+                       next_attempt_at=previous + CROWDSEC_INTERVAL)
+            return
+        state.seek(0)
+        state.write(f"{now}\n")
+        state.truncate()
+        state.flush()
+        os.fsync(state.fileno())
+        hosts = crowdsec_hosts(download_crowdsec(identifier, user, password))
+        expires_at = now + 2 * CROWDSEC_INTERVAL
+        with atomic_writer(output, 0o640) as file:
+            file.write("# CrowdSec Raw IP List snapshot. Entries expire 48 hours after download.\n")
+            writer = csv.writer(file)
+            writer.writerow(("ip", "score", "expires_at"))
+            writer.writerows((str(ip), 100, expires_at) for ip in hosts)
+        audit.emit("reputation_updated", provider="crowdsec", path=str(output), ips=len(hosts), expires_at=expires_at)
+
+
+def update_reputation(config, provider, audit, if_configured=False, credentials_file=None):
+    output = {"reportedip": config.reportedip, "spamhaus-drop": config.spamhaus_drop, "crowdsec": config.crowdsec}[provider]
     if not output:
         if if_configured:
             return
         raise ValueError(f"configure the {provider} reputation file before updating it")
-    if provider == "reportedip":
+    if provider == "crowdsec":
+        update_crowdsec(output, audit, credentials_file)
+    elif provider == "reportedip":
         metadata = json.loads(fetch_feed(REPORTEDIP_URL + "metadata.json"))
         content = fetch_feed(REPORTEDIP_URL + "blacklist-all.csv")
         rows = reportedip_rows(content, metadata, time.time())
@@ -1156,6 +1290,7 @@ def active_report(config, expiry=None):
     return {"mode": config.mode, "scope": scope_report(config), "geo_mode": config.geo_mode,
             "countries": sorted(config.countries), "trial_expires_at": expiry,
             "reportedip": bool(config.reportedip), "spamhaus_drop": bool(config.spamhaus_drop),
+            "crowdsec": bool(config.crowdsec),
             "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None}
 
 
@@ -1837,10 +1972,12 @@ def explain(config, ip):
         if destinations and not any(address(value).version == ip.version for value in destinations):
             report["decision"] = "address_family_out_of_scope"
             return report
-        for name in ("allow", "geo", "rep", "reported", "drop", "ban", "trialban"):
+        for name in ("allow", "geo", "rep", "reported", "drop", "crowdsec", "ban", "trialban"):
             if name == "trialban" and active["trial_expires_at"] is None:
                 continue
             if (name == "reported" and not active.get("reportedip")) or (name == "drop" and not active.get("spamhaus_drop")):
+                continue
+            if name == "crowdsec" and not active.get("crowdsec"):
                 continue
             mode = active["geo_mode"]
             if name == "geo" and mode == "off":
@@ -1850,7 +1987,7 @@ def explain(config, ip):
             if not matches:
                 continue
             report["decision"] = {"allow": "exempt", "geo": "geo_" + mode, "rep": "reputation",
-                                  "reported": "reportedip", "drop": "spamhaus_drop",
+                                  "reported": "reportedip", "drop": "spamhaus_drop", "crowdsec": "crowdsec",
                                   "ban": "banned", "trialban": "trial_banned"}[name]
             if entry:
                 report["kernel_entry"] = entry
@@ -2147,7 +2284,7 @@ def reputation_selection(value):
     selected = set(value.replace(",", " ").split())
     if selected in ({"keep"}, {"none"}):
         return selected
-    if selected - {"reportedip", "spamhaus-drop", "abuseipdb", "custom"} or {"abuseipdb", "custom"} <= selected:
+    if selected - {"reportedip", "spamhaus-drop", "crowdsec", "abuseipdb", "custom"} or {"abuseipdb", "custom"} <= selected:
         raise ValueError("Select one or more listed feeds. Choose either AbuseIPDB or a custom CSV for the local file.")
     return selected
 
@@ -2156,10 +2293,11 @@ def setup_reputation(raw):
     print("\nReputation feeds")
     print("  reportedip     Recent web attackers, no key")
     print("  spamhaus-drop  Listed IPv4 and IPv6 networks, no key")
+    print("  crowdsec       Raw IP List with locally stored integration credentials")
     print("  abuseipdb      Blacklist API with a locally stored key")
     print("  custom         Local IP CSV")
     current = raw.get("reputation", {})
-    for field in ("reportedip_file", "spamhaus_drop_file", "file"):
+    for field in ("reportedip_file", "spamhaus_drop_file", "crowdsec_file", "file"):
         if field in current:
             print(f"  Configured {field}: {current[field]}")
     selected = ask("Choose feeds by name, keep, or none", reputation_selection, "keep")
@@ -2170,6 +2308,8 @@ def setup_reputation(raw):
         result["reportedip_file"] = current.get("reportedip_file", str(REPORTEDIP_FILE))
     if "spamhaus-drop" in selected:
         result["spamhaus_drop_file"] = current.get("spamhaus_drop_file", str(SPAMHAUS_DROP_FILE))
+    if "crowdsec" in selected:
+        result["crowdsec_file"] = current.get("crowdsec_file", str(CROWDSEC_FILE))
     if "abuseipdb" in selected:
         result["file"] = str(ABUSEIPDB_FILE)
     if "custom" in selected:
@@ -2190,6 +2330,11 @@ def print_feed_setup(config, output):
         timers.append(f"mojatinysec-reputation-update@{provider}.timer")
         if not path.is_file():
             print(f"Seed {provider}: sudo mojatinysec -c {config_arg} update-reputation {provider}")
+    if config.crowdsec:
+        timers.append("mojatinysec-crowdsec-update.timer")
+        if not config.crowdsec.is_file():
+            print("For CrowdSec, save the Raw IP List credentials locally in /etc/mojatinysec/crowdsec.json with mode 0600.")
+            print(f"Seed CrowdSec: sudo mojatinysec -c {config_arg} update-reputation crowdsec")
     if config.reputation == ABUSEIPDB_FILE:
         timers.append("mojatinysec-abuseipdb-update.timer")
         if not ABUSEIPDB_FILE.is_file():
@@ -2317,8 +2462,9 @@ def main():
     commands.add_parser("check", help="validate configuration and local data")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
-    update_cmd.add_argument("provider", choices=("reportedip", "spamhaus-drop"))
+    update_cmd.add_argument("provider", choices=("reportedip", "spamhaus-drop", "crowdsec"))
     update_cmd.add_argument("--if-configured", action="store_true", help="skip a feed absent from the configuration")
+    update_cmd.add_argument("--credentials-file", type=absolute, help="use a protected CrowdSec credentials file")
     commands.add_parser("ruleset", help="print the generated nftables transaction")
     commands.add_parser("run", help="start the service")
     status_cmd = commands.add_parser("status", help="show live firewall counters")
@@ -2405,8 +2551,10 @@ def main():
         if args.command == "update-reputation":
             if any(path and path.resolve() == Path(args.config).resolve() for path in config.reputation_paths):
                 raise ValueError("a reputation file cannot be the configuration file")
+            if args.credentials_file and args.provider != "crowdsec":
+                raise ValueError("--credentials-file is only used by the CrowdSec updater")
             audit = Audit(config.graylog)
-            update_reputation(config, args.provider, audit, args.if_configured)
+            update_reputation(config, args.provider, audit, args.if_configured, args.credentials_file)
         elif args.command == "publications":
             print(json.dumps(publication_inventory(config, args.docker_socket), indent=2))
         elif args.command == "replay":

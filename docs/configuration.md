@@ -16,7 +16,7 @@ mojatinysec -c ./examples/config.json check
 | `sources` | `[]` | Define access logs to follow. |
 | `allow` | `[]` | Exempt trusted IPv4 and IPv6 CIDRs from MojaTinySec blocks. |
 | `geo` | Off | Allow or deny selected countries using a local database. |
-| `reputation` | Omitted | Use ReportedIP, Spamhaus DROP, and an optional local IP CSV. |
+| `reputation` | Omitted | Use ReportedIP, Spamhaus DROP, CrowdSec, and an optional local IP CSV. |
 | `rules` | `[]` | Match access-log events and issue temporary bans. |
 | `graylog` | Omitted | Forward audit events to a GELF UDP input. |
 
@@ -103,6 +103,7 @@ Lite CSV and skip the download if that release is already installed.
 | --- | --- | --- |
 | `reportedip` | `reputation.reportedip_file` | None. Uses the public GitHub snapshot. |
 | `spamhaus-drop` | `reputation.spamhaus_drop_file` | None. Uses the public IPv4 and IPv6 DROP snapshots. |
+| `crowdsec` | `reputation.crowdsec_file` | Raw IP List integration ID, username, and password in a protected local file. |
 | `abuseipdb` | `reputation.file` | API key in `/etc/mojatinysec/abuseipdb.key`. |
 | `custom` | `reputation.file` | Depends on your upstream. MojaTinySec reads the local CSV. |
 
@@ -134,6 +135,25 @@ Both timers run daily. ReportedIP selects web attack categories with a score of 
 DROP matches the exact address coverage of the published IPv4 and IPv6 prefixes. Blocking uses explicit addresses and prefixes, independent of their cloud provider or autonomous system. Each address family's snapshot expires 48 hours after its upstream timestamp. Add specific trusted client IPs or CIDRs to `allow` when they need an exemption.
 
 Both feeds apply within the configured ingress scope. Review `would_block` events in `observe` before enforcement. A failed update leaves the previous validated file in place. The daemon checks for replacements about every 30 seconds. For a fleet, distribute the ReportedIP CSV with its attribution and original expiries. When turning off a feed, remove its field and disable its timer after adopting the new configuration.
+
+#### CrowdSec
+
+Create a **Raw IP List** integration in the CrowdSec Console, select the blocklists you want, and turn off IP aggregation. The import accepts individual public IPv4 and IPv6 addresses, including `/32` and `/128` entries. The Community firewall integration allows one download per 24 hours. Use a single scheduled downloader per integration and consult your plan before sharing the resulting data between hosts or using it for customer environments. [Raw IP List](https://docs.crowdsec.net/u/integrations/rawiplist/) · [Refresh intervals](https://docs.crowdsec.net/u/integrations/intro/#refresh-frequency) · [Plans](https://app.crowdsec.net/pricing?product=stack)
+
+Select `crowdsec` in setup, or set `reputation.crowdsec_file` to `/etc/mojatinysec/crowdsec-reputation.csv`. From the integration URL, copy the identifier between `/integrations/` and `/content`. Enter it, the username, and the password in `/etc/mojatinysec/crowdsec.json` using a local editor. The file needs mode `0600` or stricter. The fields are `integration_id`, `username`, and `password`.
+
+```sh
+sudo sh -c 'umask 077; touch /etc/mojatinysec/crowdsec.json'
+sudo chmod 0600 /etc/mojatinysec/crowdsec.json
+sudoedit /etc/mojatinysec/crowdsec.json
+sudo mojatinysec update-reputation crowdsec
+sudo mojatinysec doctor
+sudo systemctl enable --now mojatinysec-crowdsec-update.timer
+```
+
+For a trial configuration, put `-c /etc/mojatinysec/proposed.json` before `update-reputation`. For a local test, pass an absolute `--credentials-file` path. The updater sends Basic Auth over HTTPS to the CrowdSec endpoint and stores the resulting snapshot locally. Keep credentials and downloaded data outside the repository.
+
+The timer checks hourly and the updater records the last attempt in the feed directory, so updates for the same integration in that directory run at least 24 hours apart, including after a restart. A failed request or invalid response preserves the previous snapshot and its original expiry. Entries expire 48 hours after the successful download window starts. The `crowdsec` reason appears in observation, preview, and `explain` output. `status` reports CrowdSec counters separately.
 
 #### Local CSV and AbuseIPDB
 

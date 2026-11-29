@@ -1,0 +1,9 @@
+[Unit]
+Description=Check when the CrowdSec Raw IP List is due to refresh
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

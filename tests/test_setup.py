@@ -118,13 +118,14 @@ class SetupTests(unittest.TestCase):
     def test_reputation_choices_are_independent_and_removable(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"
-            self.run_setup(config, ["web", "", "", "done", "reportedip spamhaus-drop abuseipdb", "y"])
+            self.run_setup(config, ["web", "", "", "done", "reportedip spamhaus-drop crowdsec abuseipdb", "y"])
             chosen = mojatinysec.Config(config)
             self.assertEqual(chosen.reportedip, mojatinysec.REPORTEDIP_FILE)
             self.assertEqual(chosen.spamhaus_drop, mojatinysec.SPAMHAUS_DROP_FILE)
+            self.assertEqual(chosen.crowdsec, mojatinysec.CROWDSEC_FILE)
             self.assertEqual(chosen.reputation, mojatinysec.ABUSEIPDB_FILE)
             self.assertNotIn(".key", config.read_text())
             self.run_setup(config, ["", "", "", "done", "reportedip", "y"])
-            self.assertEqual(mojatinysec.Config(config).reputation_paths, (None, mojatinysec.REPORTEDIP_FILE, None))
+            self.assertEqual(mojatinysec.Config(config).reputation_paths, (None, mojatinysec.REPORTEDIP_FILE, None, None))
             self.run_setup(config, ["", "", "", "done", "none", "y"])
             self.assertNotIn("reputation", json.loads(config.read_text()))

@@ -1,0 +1,11 @@
+[Unit]
+Description=Update the CrowdSec Raw IP List for MojaTinySec
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/mojatinysec/crowdsec.json
+
+[Service]
+Type=oneshot
+UMask=0077
+LoadCredential=crowdsec.json:/etc/mojatinysec/crowdsec.json
+ExecStart=/usr/local/sbin/mojatinysec update-reputation crowdsec --if-configured

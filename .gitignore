@@ -14,5 +14,8 @@ __pycache__/
 /abuseipdb-reputation.csv
 /reportedip-reputation.csv
 /spamhaus-drop.json
+/crowdsec-reputation.csv
+/crowdsec.json
+/.crowdsec-*.last-pull
 /dbip-country-lite*.csv
 /dbip-country-lite*.csv.gz
