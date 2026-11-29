@@ -108,7 +108,7 @@ class ResilienceTests(unittest.TestCase):
         runtime.store.save([(False, sec.address("2001:db8::"), now + 30),
                             (False, sec.address("192.0.2.5"), now - 1),
                             (True, sec.address("192.0.2.7"), now + 30)])
-        with patch.object(sec, "firewall_exists", return_value=False), patch.object(sec, "nft") as nft:
+        with patch.object(sec, "firewall_snapshot", return_value=None), patch.object(sec, "nft") as nft:
             runtime.check_firewall()
         script = nft.call_args.kwargs["script"]
         self.assertIn("ban6net { 2001:db8:: timeout", script)

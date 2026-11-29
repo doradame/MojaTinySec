@@ -1,0 +1,95 @@
+import gzip
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import mojatinysec as sec
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class FeedStatusTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.config = sec.Config(raw={"mode": "enforce", "scope": {"interfaces": ["eth0"], "tcp": [443]}})
+
+    def snapshot(self, with_rules):
+        items = [{"table": {"family": "inet", "name": "mojatinysec"}}]
+        for name, (hook, priority) in sec.CHAINS.items():
+            items.append({"chain": {"name": name, "type": "filter", "hook": hook,
+                                    "prio": priority, "policy": "accept"}})
+        if with_rules:
+            for name, ids in sec.expected_rule_ids(self.config).items():
+                for identifier in ids:
+                    items.append({"rule": {"chain": name, "comment": identifier,
+                                           "expr": [{"counter": {"packets": 0, "bytes": 0}}, {"drop": None}]}})
+        return items
+
+    def test_status_and_recovery_detect_missing_rules_with_existing_chains(self):
+        active = self.directory / "active.json"
+        active.write_text(json.dumps(sec.active_report(self.config)))
+        runtime = sec.Runtime(self.config, Mock())
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(
+                sec, "firewall_snapshot", side_effect=[self.snapshot(False), self.snapshot(False),
+                                                      self.snapshot(True), self.snapshot(True)]), patch.object(
+                sec, "apply_policy") as apply:
+            report = sec.firewall_status()
+            self.assertTrue(report["table_present"])
+            self.assertFalse(report["active"])
+            self.assertEqual(report["state"], "degraded")
+            self.assertIn("ingress rules differ", report["issues"])
+            runtime.check_firewall()
+            apply.assert_called_once()
+            runtime.check_firewall()
+            apply.assert_called_once()
+            self.assertEqual(sec.firewall_status()["state"], "active")
+
+    def test_status_does_not_dump_set_entries(self):
+        fixture = self.snapshot(True)
+        completed = subprocess.CompletedProcess([], 0, json.dumps({"nftables": fixture}), "")
+        with patch.object(sec, "nft", return_value=completed) as nft:
+            self.assertEqual(sec.firewall_snapshot(), fixture)
+        nft.assert_called_once_with("-j", "-t", "list", "table", "inet", "mojatinysec", check=False, timeout=5)
+
+    def test_doctor_in_observation_rejects_missing_feed(self):
+        config = self.directory / "config.json"
+        config.write_text(json.dumps({"mode": "observe", "reputation": {"file": str(self.directory / "missing.csv")}}))
+        result = subprocess.run([sys.executable, str(ROOT / "mojatinysec.py"), "-c", str(config), "doctor"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("missing.csv", json.loads(result.stdout)["detail"])
+
+    def test_dbip_can_seed_before_reputation_and_skips_existing_month(self):
+        config = self.directory / "config.json"
+        current = self.directory / "dbip-country-lite.csv.gz"
+        config.write_text(json.dumps({"mode": "observe", "geo": {"mode": "allow", "format": "dbip",
+                                                                 "countries": ["IT"], "database": str(current)},
+                                      "reputation": {"file": str(self.directory / "missing.csv")}}))
+        archive = self.directory / "fixture.csv.gz"
+        with gzip.open(archive, "wt") as file:
+            file.write("192.0.2.0,192.0.2.255,IT\n")
+        fake_curl = self.directory / "curl"
+        counter = self.directory / "requests"
+        fake_curl.write_text('#!/bin/sh\nfor target do :; done\nprintf "request\\n" >> "$COUNT_FILE"\n'
+                             'cp "$TEST_ARCHIVE" "$target"\n')
+        fake_curl.chmod(0o755)
+        script = (ROOT / "examples/update-dbip-country").read_text().replace(
+            "directory=/etc/mojatinysec", "directory=" + shlex.quote(str(self.directory)))
+        command = shlex.join([sys.executable, str(ROOT / "mojatinysec.py")])
+        script = script.replace("/usr/local/sbin/mojatinysec", command)
+        environment = {**os.environ, "PATH": str(self.directory) + ":" + os.environ["PATH"],
+                       "TEST_ARCHIVE": str(archive), "COUNT_FILE": str(counter)}
+        for _ in range(2):
+            result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(counter.read_text(), "request\n")
+        self.assertEqual(current.read_bytes(), archive.read_bytes())

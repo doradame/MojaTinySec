@@ -28,7 +28,7 @@ class MojaTinySecTests(unittest.TestCase):
         self.assertEqual(len(rules), 8)
         for rule in rules:
             self.assertIn('iifname { "eth0" } ct direction original ct status dnat', rule)
-            self.assertTrue(rule.endswith("counter drop"))
+            self.assertTrue(rule.split(" comment ", 1)[0].endswith("counter drop"))
             if "meta l4proto tcp" in rule:
                 self.assertIn("ct original proto-dst != { 443, 8443 }", rule)
             else:

@@ -81,12 +81,19 @@ See [third-party data terms and attribution](../THIRD_PARTY.md#ip-geolocation-an
 
 For DB-IP on a systemd host, the optional [update script](../examples/update-dbip-country)
 and [systemd units](../examples/systemd/) check daily for the current month's Country
-Lite CSV. Install the script as `/usr/local/sbin/mojatinysec-update-dbip` and the units
-under `/etc/systemd/system/`. Run `systemctl daemon-reload`, then start
-`mojatinysec-dbip-update.service` once to seed the database. Set `geo.database` to
-`/etc/mojatinysec/dbip-country-lite.csv.gz`, restart MojaTinySec to load the new path,
-and enable `mojatinysec-dbip-update.timer` with `systemctl enable --now`.
-The script validates each download before publishing it at that stable path.
+Lite CSV and skip the download if that release is already installed.
+
+1. Install `curl`, the updater as `/usr/local/sbin/mojatinysec-update-dbip` with mode `0755`,
+   and the matching service and timer under `/etc/systemd/system/`.
+2. In `/etc/mojatinysec/config.json`, set `geo.format` to `dbip`, choose `geo.mode`
+   and `geo.countries`, and set `geo.database` to
+   `/etc/mojatinysec/dbip-country-lite.csv.gz`. Keep the current service running
+   while preparing the feed.
+3. Run `sudo systemctl daemon-reload` and
+   `sudo systemctl start mojatinysec-dbip-update.service`. The updater validates the
+   GeoIP download independently of any other feeds before publishing it.
+4. Run `sudo mojatinysec doctor`, then start or restart MojaTinySec. Enable
+   `mojatinysec-dbip-update.timer` with `sudo systemctl enable --now`.
 
 ### Reputation
 
@@ -102,6 +109,17 @@ API key in `/etc/mojatinysec/abuseipdb.key` with root-only access. Run
 setting `reputation.file` to `/etc/mojatinysec/abuseipdb-reputation.csv`. Enable
 `mojatinysec-abuseipdb-update.timer` for daily updates. Entries expire 48 hours after
 the provider generated the list. [AbuseIPDB API](https://docs.abuseipdb.com/)
+
+The daily timer makes one blacklist API request per enabled host on a normal
+day. A manual seed or retry adds a request. Ten hosts running the timer would
+therefore make at least ten requests on a normal day, above the five daily
+blacklist requests advertised for a Standard account. Keep the timer off on
+hosts that receive a feed from another source. If AbuseIPDB authorizes your
+deployment to copy the data between hosts, use one downloader and distribute
+its validated CSV privately through your existing deployment tooling. Preserve
+each row's original expiry. For deployments that need their own downloads,
+choose a plan that covers both the request count and the intended use.
+[API limits](https://docs.abuseipdb.com/#api-daily-rate-limits) · [Terms of use](https://www.abuseipdb.com/legal)
 
 ### Example optional settings
 

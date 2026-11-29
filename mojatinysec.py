@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import fcntl
 from functools import lru_cache
 import gzip
+import hashlib
 import io
 import ipaddress
 import json
@@ -31,6 +32,7 @@ from urllib.parse import unquote
 import zipfile
 
 TABLE = "inet mojatinysec"
+CHAINS = {"ingress": ("prerouting", -110), "publish_lock": ("forward", -10)}
 CONFIG_PATH = Path("/etc/mojatinysec/config.json")
 RUN_DIR = Path("/run/mojatinysec")
 MAX_LINE = 65536
@@ -340,14 +342,14 @@ class Data:
             return "reputation"
         return None
 
-    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True):
-        script = [f"add table {TABLE}",
-                  f"add chain {TABLE} ingress {{ type filter hook prerouting priority -110; policy accept; }}",
-                  f"flush chain {TABLE} ingress",
-                  f"add chain {TABLE} publish_lock {{ type filter hook forward priority -10; policy accept; }}",
-                  f"flush chain {TABLE} publish_lock"]
-        if config.publish_lock:
-            script.extend(publication_rules(config))
+    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=()):
+        script = [f"add table {TABLE}"]
+        for name, (hook, priority) in CHAINS.items():
+            if name in replace_chains:
+                script.append(f"flush chain {TABLE} {name}")
+                script.append(f"delete chain {TABLE} {name}")
+            script.append(f"add chain {TABLE} {name} {{ type filter hook {hook} priority {priority}; policy accept; }}")
+            script.append(f"flush chain {TABLE} {name}")
         for family, nft_family in ((4, "ip"), (6, "ip6")):
             kind = "ipv4_addr" if family == 4 else "ipv6_addr"
             for name, flags in (("allow", "flags interval;"), ("geo", "flags interval;"),
@@ -377,28 +379,49 @@ class Data:
                 if batch:
                     script.append(element("add", f"{name}{family}", batch))
 
-            interface_set = ", ".join(json.dumps(i) for i in sorted(set(config.interfaces)))
-            scope = f"meta nfproto ipv{family} iifname {{ {interface_set} }} fib daddr type local"
-            if config.destinations:
-                destinations = ", ".join(sorted({str(ip) for ip in config.destinations if ip.version == family}))
-                if not destinations:
-                    continue
-                scope += f" {nft_family} daddr {{ {destinations} }}"
-            for proto, ports in config.ports.items():
-                if not ports or not config.interfaces:
-                    continue
-                ports_set = ", ".join(map(str, sorted(set(ports))))
-                match = f"{scope} {proto} dport {{ {ports_set} }} {nft_family} saddr"
-                script.append(f"add rule {TABLE} ingress {match} @allow{family} counter return")
-                if config.geo_mode == "allow":
-                    script.append(f"add rule {TABLE} ingress {match} != @geo{family} counter drop")
-                if config.geo_mode == "deny":
-                    script.append(f"add rule {TABLE} ingress {match} @geo{family} counter drop")
-                for name in ("rep", "ban", "trialban") if trial else ("rep", "ban"):
-                    script.append(f"add rule {TABLE} ingress {match} @{name}{family} counter drop")
-                    if family == 6 and name != "rep":
-                        script.append(f"add rule {TABLE} ingress {match} & {IPV6_BAN_MASK} @{name}6net counter drop")
+        for rules in policy_rules(config, trial).values():
+            script.extend(f'{rule} comment "{rule_id(rule)}"' for rule in rules)
         return "\n".join(script) + "\n"
+
+
+def ingress_rules(config, trial):
+    if not config.interfaces:
+        return
+    interface_set = ", ".join(json.dumps(i) for i in sorted(set(config.interfaces)))
+    for family, nft_family in ((4, "ip"), (6, "ip6")):
+        scope = f"meta nfproto ipv{family} iifname {{ {interface_set} }} fib daddr type local"
+        if config.destinations:
+            destinations = ", ".join(sorted({str(ip) for ip in config.destinations if ip.version == family}))
+            if not destinations:
+                continue
+            scope += f" {nft_family} daddr {{ {destinations} }}"
+        for proto, ports in config.ports.items():
+            if not ports:
+                continue
+            ports_set = ", ".join(map(str, sorted(set(ports))))
+            match = f"add rule {TABLE} ingress {scope} {proto} dport {{ {ports_set} }} {nft_family} saddr"
+            yield f"{match} @allow{family} counter return"
+            if config.geo_mode == "allow":
+                yield f"{match} != @geo{family} counter drop"
+            if config.geo_mode == "deny":
+                yield f"{match} @geo{family} counter drop"
+            for name in ("rep", "ban", "trialban") if trial else ("rep", "ban"):
+                yield f"{match} @{name}{family} counter drop"
+                if family == 6 and name != "rep":
+                    yield f"{match} & {IPV6_BAN_MASK} @{name}6net counter drop"
+
+
+def policy_rules(config, trial=False):
+    return {"ingress": ingress_rules(config, trial),
+            "publish_lock": publication_rules(config) if config.publish_lock else ()}
+
+
+def rule_id(rule):
+    return "mojatinysec:" + hashlib.sha256(rule.encode()).hexdigest()[:16]
+
+
+def expected_rule_ids(config, trial=False):
+    return {name: [rule_id(rule) for rule in rules] for name, rules in policy_rules(config, trial).items()}
 
 
 def publication_rules(config):
@@ -440,20 +463,61 @@ def firewall_exists():
                and entry["table"].get("name") == "mojatinysec" for entry in tables)
 
 
+def firewall_snapshot():
+    # A terse snapshot lists chains and rules without dumping potentially huge set contents.
+    result = nft("-j", "-t", "list", "table", *TABLE.split(), check=False, timeout=5)
+    if result.returncode:
+        if "No such file or directory" in result.stderr and not firewall_exists():
+            return None
+        result.check_returncode()
+    return json.loads(result.stdout)["nftables"]
+
+
+def firewall_drift(snapshot, expected):
+    if snapshot is None:
+        return ["table absent"], []
+    issues = []
+    definitions = {item["chain"]["name"]: item["chain"] for item in snapshot if "chain" in item}
+    observed = {name: [] for name in CHAINS}
+    for item in snapshot:
+        if "rule" in item:
+            rule = item["rule"]
+            if rule["chain"] in observed:
+                observed[rule["chain"]].append(rule.get("comment"))
+    replace = []
+    for name, (hook, priority) in CHAINS.items():
+        definition = definitions.get(name)
+        if definition is None:
+            issues.append(f"{name} chain missing")
+        elif (definition.get("type"), definition.get("hook"), definition.get("prio"),
+              definition.get("policy")) != ("filter", hook, priority, "accept"):
+            issues.append(f"{name} chain definition differs")
+            replace.append(name)
+        elif expected is not None and observed[name] != expected.get(name):
+            issues.append(f"{name} rules differ")
+    if not any(observed.values()):
+        issues.append("no MojaTinySec rules loaded")
+    return issues, replace
+
+
 def firewall_status():
-    chains = ("ingress", "publish_lock")
-    rules = []
-    for chain in chains:
-        result = nft("-j", "list", "chain", *TABLE.split(), chain, check=False)
-        if result.returncode:
-            if "No such file or directory" in result.stderr and not firewall_exists():
-                return None
-            result.check_returncode()
-        rules.extend(item["rule"] for item in json.loads(result.stdout)["nftables"] if "rule" in item)
+    snapshot = firewall_snapshot()
+    if snapshot is None:
+        return {"state": "absent", "active": False, "table_present": False, "issues": [], "counters": []}
+    try:
+        active = json.loads((RUN_DIR / "active.json").read_text())
+        expected = active.get("rule_ids") if isinstance(active, dict) and active.get("mode") == "enforce" else None
+    except (OSError, ValueError):
+        expected = None
+    issues, _ = firewall_drift(snapshot, expected)
+    state = "degraded" if issues else "active" if expected is not None else "unverified"
     counters = []
     labels = {"geo": "GeoIP", "rep": "Reputation", "ban": "Temporary ban",
               "trialban": "Trial ban", "allow": "Trusted exemption"}
-    for rule in rules:
+    for item in snapshot:
+        if "rule" not in item:
+            continue
+        rule = item["rule"]
         chain = rule["chain"]
         expressions = rule["expr"]
         counter = next((entry["counter"] for entry in expressions if "counter" in entry), None)
@@ -476,21 +540,26 @@ def firewall_status():
         counters.append({"reason": reason, "family": family, "protocol": protocol,
                          "action": "drop" if any("drop" in entry for entry in expressions) else "return",
                          "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
-    return counters
+    return {"state": state, "active": state == "active", "table_present": True,
+            "issues": issues, "counters": counters}
 
 
-def print_firewall_status(counters):
-    if counters is None:
+def print_firewall_status(report):
+    state = report["state"]
+    if state == "absent":
         print("MojaTinySec firewall table is absent")
         return
-    print("MojaTinySec firewall table is active")
+    print(f"MojaTinySec firewall state: {state}")
+    for issue in report["issues"]:
+        print(f"- {issue}")
+    counters = report["counters"]
     if not counters:
         print("No active packet counters")
         return
     print(f"{'Reason':<19} {'Traffic':<10} {'Action':<7} {'Packets':>12} {'Bytes':>14}  Set")
     for entry in counters:
         family = f"IPv{entry['family']}" if entry["family"] else ""
-        traffic = " ".join(filter(None, (family, entry["protocol"])))
+        traffic = " ".join(str(value) for value in (family, entry["protocol"]) if value)
         print(f"{entry['reason']:<19} {traffic:<10} {entry['action']:<7} "
               f"{entry['packets']:>12} {entry['bytes']:>14}  {entry['set']}")
 
@@ -902,7 +971,8 @@ def scope_report(config):
 
 def active_report(config, expiry=None):
     return {"mode": config.mode, "scope": scope_report(config), "geo_mode": config.geo_mode,
-            "countries": sorted(config.countries), "trial_expires_at": expiry}
+            "countries": sorted(config.countries), "trial_expires_at": expiry,
+            "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None}
 
 
 def restore_firewall(config, data, restored=()):
@@ -1200,11 +1270,15 @@ class Runtime:
                 self.store = None
 
     def check_firewall(self):
+        if not self.enforce:
+            return
         try:
-            if self.enforce and not firewall_exists():
-                rows = self.saved_bans(bool(self.trial))
-                apply_policy(self.config, self.data, restored=rows, trial=bool(self.trial))
-                self.audit.emit("firewall_restored", 4, bans=len(rows))
+            trial = bool(self.trial)
+            issues, replace = firewall_drift(firewall_snapshot(), expected_rule_ids(self.config, trial))
+            if issues:
+                rows = self.saved_bans(trial)
+                apply_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace)
+                self.audit.emit("firewall_restored", 4, bans=len(rows), detail=", ".join(issues))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.audit.emit("firewall_check_failed", 3, detail=error_text(error))
 
@@ -2041,13 +2115,13 @@ def main():
                 if firewall_exists():
                     print(nft("list", "table", *TABLE.split()).stdout, end="")
                 else:
-                    print_firewall_status(None)
+                    print("MojaTinySec firewall table is absent")
             else:
-                counters = firewall_status()
+                report = firewall_status()
                 if args.json:
-                    print(json.dumps({"active": counters is not None, "counters": counters or []}))
+                    print(json.dumps(report))
                 else:
-                    print_firewall_status(counters)
+                    print_firewall_status(report)
             return 0
         if args.command == "clear":
             with service_lock():
@@ -2093,11 +2167,11 @@ def main():
                              integer(args.limit, 0, 1000))
             print(json.dumps(report, indent=2))
         elif args.command == "doctor":
-            data = None
-            if config.mode == "enforce":
+            if config.geo_path or config.reputation:
                 print("Doctor: loading policy data. Large GeoIP databases may take a while.",
                       file=sys.stderr, flush=True)
-                data = Data(config)
+            data = Data(config)
+            if config.mode == "enforce":
                 print("Doctor: checking log access, interfaces, and nftables.",
                       file=sys.stderr, flush=True)
             return doctor(config, data, audit)

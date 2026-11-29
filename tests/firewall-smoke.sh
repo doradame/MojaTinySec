@@ -233,6 +233,10 @@ request 'http://[2001:db8::1]:18081/probe'
 request http://192.0.2.1:18080/probe
 request 'http://[2001:db8::1]:18082/probe'
 nft list chain inet mojatinysec publish_lock | grep -Eq 'counter packets [1-9][0-9]*'
+nft flush chain inet mojatinysec publish_lock
+wait_event 'publish_lock rules differ'
+must_block http://192.0.2.1:18083/probe
+request http://192.0.2.1:18081/probe
 
 kill "$daemon"
 wait "$daemon"

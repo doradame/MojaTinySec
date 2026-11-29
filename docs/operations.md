@@ -9,9 +9,9 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec setup` | Discover local listeners and Docker ports, then interactively write a config or trial proposal. |
 | `mojatinysec publications` | Compare running containers' host port mappings with the configured approval list. |
 | `mojatinysec check` | Validate configuration and load configured data files. |
-| `mojatinysec doctor` | Check local interfaces and log access. In `enforce`, also validate the nftables transaction without applying it. |
+| `mojatinysec doctor` | Validate configured feed data, local interfaces, and log access. In `enforce`, also validate the nftables transaction without applying it. |
 | `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
-| `mojatinysec status` | Show live packet and byte counters by rule. Use `--json` for scripts or `--full` for the nftables table and set contents. |
+| `mojatinysec status` | Check the loaded policy's rule IDs and show live packet counters. Use `--json` for scripts or `--full` for the nftables table and set contents. |
 | `mojatinysec explain IP` | Show configured scope, recorded active scope, kernel decision, and matching audit history when accessible. |
 | `mojatinysec replay SOURCE < log` | Simulate log-triggered rules for one named source on chronologically ordered input. |
 | `mojatinysec preview CANDIDATE` | Compare the configured policy and the candidate using recent log samples. |
@@ -74,7 +74,9 @@ sudo mojatinysec explain 192.0.2.20
 
 On a live nftables error, `ban_batch_failed` or `ban_set_full` indicates a retry. For each set, `ban_set_full` is logged at most once per minute, with an `attempts` count that includes the suppressed failures. Retries continue while logging is rate limited. The daemon keeps following its current log files while each address family has a separate retry budget. The queues are bounded. `ban_queue_full` counts decisions that could not be queued and `pending_ban_expired` counts decisions that reached their expiry before installation.
 
-The service checks for its nftables table about every two seconds in enforcement mode. If the table disappears, it reloads the policy and the unexpired bans saved under `/run/mojatinysec`. Traffic can pass during the recovery interval. The saved bans survive service restarts within the same boot and are cleared by reboot or `mojatinysec clear`.
+The service checks the table and its managed chains about every two seconds in enforcement mode. It reloads the policy and unexpired bans saved under `/run/mojatinysec` if the table disappears, a managed chain is flushed, or its expected rule IDs differ. Traffic can pass during the recovery interval. The saved bans survive service restarts within the same boot and are cleared by reboot or `mojatinysec clear`.
+
+The `status --json` field `state` is `active` when the expected rules and chain definitions are present, `degraded` for detected drift, `absent` if the table is missing, or `unverified` if the table is present but the expected rule IDs are unavailable. The boolean `table_present` reports existence separately. Packet counters can reset when the chains are rebuilt.
 
 `explain` checks nftables set membership and looks for matching MojaTinySec records in the past seven days of available journal history. Kernel and journal permissions are independent. A missing trigger can mean that the matching audit event is outside retention or that the kernel ban outlived the available journal.
 
