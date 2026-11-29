@@ -58,6 +58,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Configuration reference](docs/configuration.md) | JSON fields, policy precedence, GeoIP archives, and reputation feeds |
 | [Proxy and application logs](docs/logging.md) | Apache HTTP Server, Caddy, Nginx, Docker volumes, and JSON Lines |
 | [Operations](docs/operations.md) | Commands, trial workflow, Graylog, rollback, and troubleshooting |
+| [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |
