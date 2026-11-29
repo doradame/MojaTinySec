@@ -37,6 +37,7 @@ MAX_TRACKED = 50000
 POLL = 0.25
 REFRESH = 30
 FIREWALL_CHECK = 2
+BAN_SET_LOG_INTERVAL = 60
 BAN_BATCH = 128
 MAX_PENDING_BANS = 4096
 IPV6_BAN_MASK = "ffff:ffff:ffff:ffff::"
@@ -254,11 +255,14 @@ def dbip_blocks(path, countries):
     opener = gzip.open if path.suffix == ".gz" else open
     try:
         with opener(path, "rt", encoding="utf-8-sig", newline="") as file:
-            for start, end, country in csv.reader(file):
+            rows = csv.reader(file)
+            for start, end, country in rows:
                 if country in countries:
+                    first, last = ipaddress.ip_address(start), ipaddress.ip_address(end)
+                    if first.version != last.version:
+                        raise ValueError(f"mixed IP address families in DB-IP file {path}, line {rows.line_num}")
                     found.add(country)
-                    blocks.extend(ipaddress.summarize_address_range(
-                        ipaddress.ip_address(start), ipaddress.ip_address(end)))
+                    blocks.extend(ipaddress.summarize_address_range(first, last))
     except EOFError as error:
         raise ValueError(f"incomplete DB-IP file: {path}") from error
     if missing := countries - found:
@@ -929,6 +933,8 @@ class Runtime:
         self.pending_count = Counter()
         self.retry_bans = {}
         self.batch_sizes = {}
+        self.full_log_at = {}
+        self.full_attempts = Counter()
         self.store = None
         self.local_peers = set()
         self.versions = signature(config)
@@ -964,6 +970,8 @@ class Runtime:
         if action == "unban":
             ip = address(request["ip"])
             trial = request["trial"]
+            if type(trial) is not bool:
+                raise ValueError("unban trial must be a boolean")
             target = remove_ban(ip, trial, self.store)
             self.recent.pop(("direct", target), None)
             if (trial, target) in self.pending:
@@ -1162,8 +1170,15 @@ class Runtime:
                 self.batch_sizes[group] = max(1, len(rows) // 2)
                 detail = error_text(error)
                 capacity = any(value in detail.lower() for value in ("no space left", "numerical result out of range"))
-                self.audit.emit("ban_set_full" if capacity else "ban_batch_failed", 3,
-                                family=group[1], trial=group[0], count=len(rows), detail=detail)
+                if capacity:
+                    self.full_attempts[group] += 1
+                    if monotonic >= self.full_log_at.get(group, 0):
+                        self.audit.emit("ban_set_full", 3, family=group[1], trial=group[0],
+                                        count=len(rows), attempts=self.full_attempts.pop(group), detail=detail)
+                        self.full_log_at[group] = monotonic + BAN_SET_LOG_INTERVAL
+                else:
+                    self.audit.emit("ban_batch_failed", 3, family=group[1], trial=group[0],
+                                    count=len(rows), detail=detail)
                 continue
             self.batch_sizes.pop(group, None)
             if self.store:

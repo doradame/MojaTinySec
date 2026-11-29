@@ -85,6 +85,21 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(events, ["ban_batch_failed", "ban"])
         self.assertFalse(runtime.pending)
 
+    def test_capacity_retries_continue_between_rate_limited_audit_events(self):
+        runtime = self.runtime()
+        full = subprocess.CalledProcessError(1, "nft", stderr="No space left on device")
+        with patch.object(sec, "nft", side_effect=full) as nft, patch.object(sec.time, "monotonic") as clock:
+            clock.return_value = 100
+            runtime.process()
+            self.write("2001:db8::9")
+            for instant in (100, 102, 104, 158, 160):
+                clock.return_value = instant
+                runtime.process()
+        self.assertEqual(nft.call_count, 5)
+        events = [call for call in runtime.audit.emit.call_args_list if call.args[0] == "ban_set_full"]
+        self.assertEqual([event.kwargs["attempts"] for event in events], [1, 4])
+        self.assertEqual(len(runtime.pending), 1)
+
     def test_table_recovery_restores_only_unexpired_bans(self):
         runtime = self.runtime()
         runtime.store = sec.BanStore()
@@ -149,3 +164,26 @@ class ResilienceTests(unittest.TestCase):
         config = sec.Config(raw={"geo": {"mode": "allow", "countries": ["IT"],
                                         "database": str(dbip), "format": "dbip"}})
         self.assertEqual(sec.Data(config).geo, {4: ("192.0.2.0/24",), 6: ("2001:db8::/112",)})
+
+    def test_mixed_family_dbip_reload_keeps_last_good_policy(self):
+        feed = self.root / "countries.csv"
+        feed.write_text("192.0.2.0,192.0.2.255,IT\n")
+        runtime = self.runtime(geo={"mode": "allow", "format": "dbip", "countries": ["IT"],
+                                    "database": str(feed)})
+        original = runtime.data
+        feed.write_text("192.0.2.0,2001:db8::ffff,IT\n")
+        with patch.object(sec, "nft") as nft, patch.object(sec, "local_addresses", return_value=set()):
+            runtime.refresh()
+            nft.assert_not_called()
+        self.assertIs(runtime.data, original)
+        self.assertEqual(runtime.audit.emit.call_args.args[0], "data_reload_failed")
+        self.assertIn("mixed IP address families", runtime.audit.emit.call_args.kwargs["detail"])
+        self.assertIn("line 1", runtime.audit.emit.call_args.kwargs["detail"])
+
+    def test_unban_rejects_non_boolean_trial_without_touching_bans(self):
+        runtime = self.runtime()
+        with patch.object(sec, "remove_ban") as remove:
+            for value in ("false", 0, 1, None):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "must be a boolean"):
+                    runtime.command({"action": "unban", "ip": "192.0.2.4", "trial": value})
+            remove.assert_not_called()
