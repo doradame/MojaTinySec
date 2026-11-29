@@ -97,3 +97,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |
+
+## License
+
+MojaTinySec is available under the [MIT License](LICENSE). See [third-party software and data](THIRD_PARTY.md) for system dependencies, integrations, and GeoIP attribution.

@@ -40,7 +40,7 @@ Approval follows the host protocol and port. Replacing a container on an approve
 
 ## Sources and event rules
 
-Each source supplies a unique `name`, an absolute file `path`, and a `format` of `apache`, `caddy`, or `json`. File paths must also be unique. Set `ingress` to `direct` (the default) when the client's IP is visible on the incoming connection. Use `proxied` for reporting on visitors behind a trusted upstream proxy. Follow the [logging guide](logging.md) before enabling enforcement.
+Each source supplies a unique `name`, an absolute file `path`, and a `format` of `apache`, `caddy`, or `json`. File paths must also be unique. Set `ingress` to `direct` (the default) when the client's IP is visible on the incoming connection. Use `proxied` for reporting on visitors behind a trusted upstream proxy. Set `allow_private_clients` to `true` on a direct source only when its private or shared-address clients are known to be real connection sources. Its default is `false`. Follow the [logging guide](logging.md) before enabling enforcement.
 
 | Rule field | Behavior |
 | --- | --- |
@@ -54,7 +54,9 @@ Each source supplies a unique `name`, an absolute file `path`, and a `format` of
 | `window_seconds` | Rolling window when a rule requires multiple hits. Default 60, range 1–3600. |
 | `ban_seconds` | Lifetime of a temporary ban. Default 900, range 1–604800. |
 
-A rule needs at least one path, prefix, status, or event selector. Different selector types are combined with AND. Rules are evaluated in configuration order. The first rule to trigger wins for that event. Counts are maintained per rule, source, and IPv4 address or IPv6 `/64`. An IPv6 trigger bans the entire prefix. This prevents address rotation inside a single subnet from resetting the count, and it can affect other clients that share the subnet. Trusted CIDR exemptions still apply first. Matching sees the path after dropping the query string and decoding percent escapes once.
+A rule needs at least one path, prefix, status, or event selector. Different selector types are combined with AND. Rules are evaluated in configuration order. The first rule to trigger wins for that event. Counts are maintained per rule, source, and IPv4 address or IPv6 `/64`. Out-of-order events count while they are still inside the current window. An IPv6 trigger bans the entire prefix. This prevents address rotation inside a single subnet from resetting the count, and it can affect other clients that share the subnet. Trusted CIDR exemptions still apply first.
+
+Path matching drops the query string, decodes percent escapes once, collapses repeated slashes, and resolves dot segments. An explicit trailing slash is preserved so that a prefix such as `/admin/` stays distinct from `/admin`.
 
 ## Policy precedence
 
@@ -74,6 +76,8 @@ Set `database` to an absolute path. The optional `format` field selects the read
 | `dbip` | [DB-IP Country Lite](https://db-ip.com/db/lite.php) in CSV or gzip-compressed CSV form. IP geolocation data by DB-IP, licensed under CC BY 4.0. |
 
 Publish replacements by atomic rename at the configured path. Geographic data can lag address reassignment and reports the location associated with an IP. A country match alone cannot establish the caller's identity, nationality, or infrastructure provider.
+
+See [third-party data terms and attribution](../THIRD_PARTY.md#ip-geolocation-and-reputation-data) before using or sharing a provider's data.
 
 ### Reputation
 

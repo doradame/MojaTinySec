@@ -1,0 +1,22 @@
+# Third-party software and data
+
+The MojaTinySec source and documentation are distributed under the [MIT License](LICENSE). The repository contains original integration examples and synthetic test fixtures. Runtime packages, proxy servers, Graylog, and IP data are obtained separately under their own terms.
+
+## Host software
+
+| Component | How MojaTinySec uses it | License information |
+| --- | --- | --- |
+| Python and its standard library | Runs the service, installer checks, and tests. | The [Python license stack](https://docs.python.org/3/license.html) includes the Python Software Foundation license and notices for earlier and incorporated components. |
+| SQLite | Stores unexpired bans through Python's `sqlite3` module. | [SQLite is dedicated to the public domain](https://www.sqlite.org/copyright.html). |
+| nftables | Calls `nft` to inspect and update the host firewall. | GNU GPL version 2 is the main license for the [nftables tools](https://netfilter.org/projects/nftables/). Debian records individual exceptions in `/usr/share/doc/nftables/copyright`. |
+| iproute2 | Uses `ip` and `ss` for local discovery and diagnostics. | GNU GPL version 2 is the main license for [iproute2](https://www.kernel.org/pub/linux/utils/net/iproute2/). See `/usr/share/doc/iproute2/copyright` for Debian's package notices. |
+| systemd | Runs the service and provides the journal. | Mainly LGPL-2.1-or-later, with component-specific exceptions. [systemd license summary](https://github.com/systemd/systemd/blob/main/LICENSES/README.md) |
+| Docker CLI | Optionally inspects port mappings on a separate local Docker daemon. | [Apache License 2.0](https://github.com/docker/cli/blob/master/LICENSE). |
+
+Optional integrations consume the access logs of [Apache HTTP Server](https://github.com/apache/httpd/blob/trunk/LICENSE), [Caddy](https://github.com/caddyserver/caddy/blob/master/LICENSE), or [Nginx](https://github.com/nginx/nginx/blob/master/LICENSE). Optional GELF forwarding sends UDP records to a separate receiver, such as Graylog. For Graylog server, see its [SSPL version 1 license](https://github.com/Graylog2/graylog2-server/blob/master/LICENSE).
+
+## IP geolocation and reputation data
+
+- **MaxMind GeoLite2 Country.** IP geolocation data created by [MaxMind](https://www.maxmind.com/). Your use of the data is subject to the [GeoLite End User License Agreement](https://www.maxmind.com/en/geolite/eula), which incorporates CC BY-SA 4.0 and includes additional terms.
+- **DB-IP Country Lite.** IP geolocation data by [DB-IP](https://db-ip.com/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See the provider's [Country Lite download and attribution terms](https://db-ip.com/db/download/ip-to-country-lite).
+- **Reputation feeds.** Bring your own feed. The source provider's license and attribution requirements apply to its data.

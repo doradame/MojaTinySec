@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -15,12 +16,17 @@ command -v nft >/dev/null || {
     printf '%s\n' 'Install nftables with apt before continuing.' >&2
     exit 1
 }
+if ! command -v ip >/dev/null || ! command -v ss >/dev/null; then
+    printf '%s\n' 'Install iproute2 with apt before continuing.' >&2
+    exit 1
+fi
 
 install -d -m 0755 /usr/local/sbin /etc/systemd/system
 install -d -m 0750 /etc/mojatinysec /usr/local/share/mojatinysec
 install -m 0755 mojatinysec.py /usr/local/sbin/mojatinysec
 install -m 0644 examples/mojatinysec.service /etc/systemd/system/mojatinysec.service
 install -m 0644 examples/Caddyfile examples/nginx.conf examples/apache2.conf /usr/local/share/mojatinysec/
+install -m 0644 LICENSE THIRD_PARTY.md /usr/local/share/mojatinysec/
 if [ ! -e /etc/mojatinysec/config.json ]; then
     install -m 0640 examples/config.json /etc/mojatinysec/config.json
 fi

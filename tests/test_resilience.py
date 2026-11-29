@@ -149,6 +149,99 @@ class ResilienceTests(unittest.TestCase):
             self.assertEqual(sec.doctor(runtime.config, runtime.data, audit), 0)
         audit.emit.assert_any_call("direct_local_peer", 4, source="edge", count=1)
 
+    def test_private_peers_require_opt_in_per_source(self):
+        source = self.raw["sources"][0]
+        for allow in (False, True):
+            with self.subTest(allow=allow):
+                runtime = self.runtime(sources=[{**source, "allow_private_clients": allow}])
+                with patch.object(sec, "nft") as nft:
+                    runtime.process()
+                    self.write("10.20.0.5", "100.64.0.2", "fd00::12")
+                    runtime.process()
+                self.assertEqual(runtime.counts[("edge", "direct_private_peer")], 3)
+                self.assertEqual(nft.call_count, 2 if allow else 0)
+
+    def test_backlogged_follower_drains_before_next_sleep(self):
+        runtime = self.runtime(mode="observe", rules=[])
+        sleeps = []
+
+        def sleep(_):
+            sleeps.append(True)
+            if len(sleeps) == 1:
+                self.write(*(["192.0.2.41"] * 100))
+            else:
+                runtime.running = False
+
+        with patch.object(sec, "FOLLOW_CHUNK", 256), patch.dict(sec.os.environ, {"NOTIFY_SOCKET": ""}), \
+             patch.object(sec.signal, "signal"), patch.object(sec.time, "sleep", side_effect=sleep), \
+             patch.object(sec, "local_addresses", return_value=set()), \
+             patch.object(sec, "parse_event", wraps=sec.parse_event) as parse, \
+             patch.object(runtime, "expire_trial", wraps=runtime.expire_trial) as tick:
+            runtime.run()
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(parse.call_count, 100)
+        self.assertGreater(tick.call_count, 2)
+
+    def test_rotation_rejects_a_symlink_even_to_the_original_inode(self):
+        follower = sec.Follower(self.runtime().config.sources[0])
+        self.addCleanup(follower.close)
+        audit = Mock()
+        self.assertEqual(list(follower.read(audit)), [])
+        renamed = self.path.with_suffix(".old")
+        self.path.rename(renamed)
+        self.path.symlink_to(renamed)
+        self.assertEqual(list(follower.read(audit)), [])
+        self.assertFalse(follower.more)
+        audit.emit.assert_called_once()
+        self.assertEqual(audit.emit.call_args.args[0], "source_unavailable")
+
+    def test_window_includes_jitter_but_excludes_old_events(self):
+        runtime = self.runtime(rules=[{"name": "probe", "paths": ["/test"], "hits": 3, "window_seconds": 10}])
+        source = runtime.config.sources[0]
+        for stamp in (100.002, 100.001, 90.002, 50):
+            record = {"ts": stamp, "ip": "192.0.2.5", "peer_ip": "192.0.2.5", "path": "/test", "status": 404}
+            self.assertIsNone(runtime.policy.match(source, sec.parse_line(source, json.dumps(record))))
+        record["ts"] = 100
+        self.assertEqual(runtime.policy.match(source, sec.parse_line(source, json.dumps(record))).name, "probe")
+
+    def test_path_aliases_and_malformed_apache_utf8_reach_policy(self):
+        runtime = self.runtime(rules=[
+            {"name": "probe", "paths": ["/wp-login.php"]},
+            {"name": "admin", "prefixes": ["/admin/"]},
+        ])
+        source = runtime.config.sources[0]
+        for path, expected in (("//wp-login.php", "probe"), ("/./wp-login.php?drop", "probe"),
+                               ("/tmp/%2e%2e/admin//users", "admin")):
+            record = {"ts": 100, "ip": "192.0.2.5", "peer_ip": "192.0.2.5", "path": path, "status": 404}
+            self.assertEqual(runtime.policy.match(source, sec.parse_line(source, json.dumps(record))).name,
+                             expected)
+        apache = sec.Source("edge", self.path, "apache", "direct")
+        line = b"1700000000123\t192.0.2.5\t192.0.2.5\tedge.example\tGET\t/\xff/../wp-login.php\t404\n"
+        event = sec.parse_line(apache, line)
+        self.assertEqual(runtime.policy.match(apache, event).name, "probe")
+
+    def test_graylog_reresolves_without_losing_the_last_address_on_dns_error(self):
+        audit = sec.Audit({})
+        audit.graylog = {"host": "graylog.example", "port": 12201}
+        audit.outbox = sec.Queue()
+        audit.local = Mock()
+        for item in ({"event": 1}, {"event": 2}, {"event": 3}, {"event": 4}, None):
+            audit.outbox.put(item)
+        first, second = ("192.0.2.1", 12201), ("192.0.2.2", 12201)
+        remote = Mock(family=sec.socket.AF_INET)
+        responses = [[(sec.socket.AF_INET, sec.socket.SOCK_DGRAM, 17, "", first)],
+                     OSError("DNS unavailable"),
+                     [(sec.socket.AF_INET, sec.socket.SOCK_DGRAM, 17, "", second)]]
+        with patch.object(sec.time, "monotonic", side_effect=[0, 300, 310, 330]), \
+             patch.object(sec.socket, "getaddrinfo", side_effect=responses) as resolve, \
+             patch.object(sec.socket, "socket", return_value=remote):
+            audit.forward()
+        self.assertEqual(resolve.call_count, 3)
+        self.assertEqual([call.args[1] for call in remote.sendto.call_args_list],
+                         [first, first, first, second])
+        audit.local.assert_called_once_with("graylog_dns_refresh_failed", 4, {})
+        remote.close.assert_called_once()
+
     def test_country_fallback_and_dbip_gzip(self):
         geolite = self.root / "geolite.zip"
         with ZipFile(geolite, "w") as archive:

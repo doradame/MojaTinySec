@@ -19,7 +19,7 @@ Create the log directory and grant the HTTP server permission to write there. Ve
 
 If the proxy runs in Docker, bind-mount the **directory** holding the access log. For example, mount `/var/log/mojatinysec/site-a` on the host at `/var/log/mojatinysec` in the container, then configure the host source path as `/var/log/mojatinysec/site-a/access.jsonl`. Configure file ownership for the UID used by the container.
 
-For Apache and Nginx, use rotation that renames the old file and asks the proxy to reopen its logs. MojaTinySec follows the old file to EOF and then opens its replacement. On startup it follows new entries in existing files. Use `replay` or `preview` to inspect historical records. Live processing skips events over five minutes old or over 30 seconds ahead of the host clock. Keep producer and agent clocks synchronized.
+For Apache and Nginx, use rotation that renames the old file and asks the proxy to reopen its logs. MojaTinySec follows the old file to EOF and then opens its replacement. On startup it follows new entries in existing files. Use `replay` or `preview` to inspect historical records. Backlogged files are drained in bounded rounds, with each source and the control loop receiving time between rounds. Live processing counts and skips events over five minutes old or over 30 seconds ahead of the host clock. Keep producer and agent clocks synchronized.
 
 ## Set the client IP trust boundary
 
@@ -28,7 +28,7 @@ For Apache and Nginx, use rotation that renames the old file and asks the proxy 
 
 Never map an unvalidated forwarding header directly to the client IP field. See the proxy's guidance on trusted peers. [Caddy](https://caddyserver.com/docs/caddyfile/options#trusted_proxies) · [Nginx](https://nginx.org/en/docs/http/ngx_http_realip_module.html) · [Apache](https://httpd.apache.org/docs/2.4/mod/mod_remoteip.html)
 
-`doctor` samples recent direct log entries. It warns about private client addresses and about clients that appear to have a host-local address. Host-local clients are skipped for log-based bans because a Docker bridge gateway can appear as the client when Docker proxies IPv6 connections into an IPv4-only network. Check the ingress topology and the trusted proxy log before enabling direct bans. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+`doctor` samples recent direct log entries. It warns about private or shared-address clients and about clients that appear to have a host-local address. A Docker bridge gateway can appear as the client when Docker proxies IPv6 connections into an IPv4-only network. Host-local clients are skipped for log-based bans. Private or shared-address clients are also skipped by default, including RFC 1918, shared carrier-grade NAT, and IPv6 unique-local ranges. For a trusted direct source, set `allow_private_clients` to `true` to opt back in after verifying the actual connection source. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 ## JSON Lines contract
 

@@ -1,5 +1,6 @@
 ---
 name: mojatinysec-install
+license: MIT
 description: Install, configure, or diagnose MojaTinySec on a Debian or Ubuntu host. Use when the user wants to discover Docker or native listeners, prepare an observation configuration, connect proxy logs, or preview and trial an ingress policy.
 ---
 

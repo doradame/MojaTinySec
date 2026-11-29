@@ -78,7 +78,7 @@ The service checks for its nftables table about every two seconds in enforcement
 
 `explain` checks nftables set membership and looks for matching MojaTinySec records in the past seven days of available journal history. Kernel and journal permissions are independent. A missing trigger can mean that the matching audit event is outside retention or that the kernel ban outlived the available journal.
 
-For Graylog, create a GELF UDP input and set `graylog.host` and optionally `graylog.port` (default 12201). The local log remains available independently of the UDP destination. GELF UDP is best effort. When you need TLS or durable forwarding, send the journal through your existing log shipper. [Graylog GELF documentation](https://go2docs.graylog.org/1380099/getting_in_log_data/gelf.html)
+For Graylog, create a GELF UDP input and set `graylog.host` and optionally `graylog.port` (default 12201). While sending events, MojaTinySec refreshes the hostname resolution every five minutes. If a refresh fails, it retries after 30 seconds and keeps using the last known address while that socket is usable. The local log remains available independently of the UDP destination. GELF UDP is best effort. When you need TLS or durable forwarding, send the journal through your existing log shipper. [Graylog GELF documentation](https://go2docs.graylog.org/1380099/getting_in_log_data/gelf.html)
 
 ## Troubleshoot
 

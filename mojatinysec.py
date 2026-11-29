@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """MojaTinySec service and command-line interface."""
 import argparse
-from bisect import bisect_right
-from collections import Counter, OrderedDict, deque
+from bisect import bisect_right, insort
+from collections import Counter, OrderedDict
 import csv
 from dataclasses import dataclass
 import fcntl
@@ -14,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 from queue import Full, Queue
 import re
 import signal
@@ -35,13 +37,18 @@ MAX_LINE = 65536
 MAX_CONTROL = 1048576
 MAX_TRACKED = 50000
 POLL = 0.25
+FOLLOW_CHUNK = 256 * 1024
 REFRESH = 30
+GRAYLOG_DNS_REFRESH = 300
+GRAYLOG_RETRY = 30
 FIREWALL_CHECK = 2
 BAN_SET_LOG_INTERVAL = 60
 BAN_BATCH = 128
 MAX_PENDING_BANS = 4096
 IPV6_BAN_MASK = "ffff:ffff:ffff:ffff::"
-PRIVATE_RANGES = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+PRIVATE_RANGES = tuple(map(ipaddress.ip_network, (
+    "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+)))
 COUNTRY = re.compile(r"[A-Z]{2}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
@@ -118,12 +125,23 @@ def absolute(value):
     return Path(value)
 
 
+def normalized_path(value):
+    path = unquote(value.split("?", 1)[0])
+    if not path.startswith("/"):
+        return path
+    normalized = posixpath.normpath("/" + path.lstrip("/"))
+    if normalized != "/" and path.endswith(("/", "/.", "/..")):
+        return normalized + "/"
+    return normalized
+
+
 @dataclass(frozen=True)
 class Source:
     name: str
     path: Path
     format: str
     ingress: str
+    allow_private_clients: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,11 +185,15 @@ class Config:
         self.allow = tuple(network(block) for block in strings(config.get("allow", [])))
         self.sources = []
         for item in items(config.get("sources", [])):
-            source = settings(item, "name path format ingress")
+            source = settings(item, "name path format ingress allow_private_clients")
             name = strings([source["name"]], IDENTIFIER)[0]
+            private = source.get("allow_private_clients", False)
+            if type(private) is not bool:
+                raise ValueError("allow_private_clients must be a boolean")
             self.sources.append(Source(name, absolute(source["path"]),
                                        choice(source["format"], "apache", "caddy", "json"),
-                                       choice(source.get("ingress", "direct"), "direct", "proxied")))
+                                       choice(source.get("ingress", "direct"), "direct", "proxied"),
+                                       private))
         names = {source.name for source in self.sources}
         if len(names) != len(self.sources) or len({source.path for source in self.sources}) != len(names):
             raise ValueError("source names and paths must be unique")
@@ -191,7 +213,8 @@ class Config:
             event = strings([rule["event"]], IDENTIFIER)[0] if "event" in rule else None
             if not (paths or prefixes or statuses or event):
                 raise ValueError(f"rule {name} needs paths, prefixes, statuses or event")
-            self.rules.append(Rule(name, sources, paths, prefixes, methods, statuses, event,
+            self.rules.append(Rule(name, sources, tuple(map(normalized_path, paths)),
+                                   tuple(map(normalized_path, prefixes)), methods, statuses, event,
                                    integer(rule.get("hits", 1), 1, 100),
                                    integer(rule.get("window_seconds", 60), 1, 3600),
                                    integer(rule.get("ban_seconds", 900), 1, 604800)))
@@ -446,27 +469,42 @@ class Audit:
 
     def forward(self):
         remote = None
-        retry_after = 0
+        resolve_at = 0
         while True:
             payload = self.outbox.get()
             if payload is None:
                 if remote:
                     remote.close()
                 return
-            if time.monotonic() < retry_after:
+            now = time.monotonic()
+            if now >= resolve_at:
+                try:
+                    family, kind, protocol, _, candidate = socket.getaddrinfo(
+                        self.graylog["host"], self.graylog.get("port", 12201), type=socket.SOCK_DGRAM)[0]
+                    if remote is None or remote.family != family:
+                        replacement = socket.socket(family, kind, protocol)
+                        try:
+                            replacement.setblocking(False)
+                        except OSError:
+                            replacement.close()
+                            raise
+                        if remote:
+                            remote.close()
+                        remote = replacement
+                    target = candidate
+                    resolve_at = now + GRAYLOG_DNS_REFRESH
+                except OSError:
+                    resolve_at = now + GRAYLOG_RETRY
+                    self.local("graylog_dns_refresh_failed" if remote else "graylog_unavailable", 4, {})
+            if remote is None:
                 continue
             try:
-                if remote is None:
-                    family, kind, protocol, _, target = socket.getaddrinfo(
-                        self.graylog["host"], self.graylog.get("port", 12201), type=socket.SOCK_DGRAM)[0]
-                    remote = socket.socket(family, kind, protocol)
-                    remote.setblocking(False)
                 remote.sendto(json.dumps(payload).encode(), target)
             except OSError:
                 if remote:
                     remote.close()
                     remote = None
-                retry_after = time.monotonic() + 30
+                resolve_at = now + GRAYLOG_RETRY
                 self.local("graylog_unavailable", 4, {})
 
     def close(self):
@@ -498,7 +536,8 @@ class Event:
 
 def parse_line(source, line):
     if source.format == "apache":
-        stamp, ip, peer, host, method, path, status = line.decode().rstrip("\r\n").split("\t")
+        fields = line.decode("utf-8", errors="replace").rstrip("\r\n").split("\t")
+        stamp, ip, peer, host, method, path, status = fields
         record = dict(ts=int(stamp) / 1000, ip=ip, peer_ip=peer,
                       host=host, method=method, path=path, status=status)
     else:
@@ -523,7 +562,7 @@ def parse_line(source, line):
                                 (("host", ""), ("method", ""), ("path", ""), ("event", "access")))
     if not all(isinstance(value, str) for value in (host, method, path, kind)):
         raise ValueError("invalid event fields")
-    path = unquote(path.split("?", 1)[0])
+    path = normalized_path(path)
     return Event(stamp, client, peer, host[:253], method, path,
                  integer(int(record["status"]), 100, 599), kind)
 
@@ -565,13 +604,14 @@ class Policy:
             if key not in self.history and len(self.history) >= MAX_TRACKED:
                 self.history.popitem(last=False)
                 self.saturated += 1
-            stamps = self.history.setdefault(key, deque())
+            stamps = self.history.setdefault(key, [])
             self.history.move_to_end(key)
-            if stamps and event.stamp < stamps[-1]:
+            newest = max(stamps[-1], event.stamp) if stamps else event.stamp
+            cutoff = newest - rule.window
+            if event.stamp <= cutoff:
                 continue
-            while stamps and stamps[0] <= event.stamp - rule.window:
-                stamps.popleft()
-            stamps.append(event.stamp)
+            del stamps[:bisect_right(stamps, cutoff)]
+            insort(stamps, event.stamp)
             if len(stamps) >= rule.hits:
                 del self.history[key]
                 return rule
@@ -597,6 +637,7 @@ class Follower:
         self.discard = False
         self.starting = True
         self.previous_error = None
+        self.more = False
 
     def close(self):
         if self.file:
@@ -620,18 +661,22 @@ class Follower:
         self.starting = False
 
     def chunks(self):
+        self.more = False
         if not self.file:
             self.open()
-        data = self.file.read(256 * 1024)
+        data = self.file.read(FOLLOW_CHUNK)
+        self.more = len(data) == FOLLOW_CHUNK
         if not data:
-            info = self.source.path.stat()
+            info = self.source.path.lstat()
             if (info.st_dev, info.st_ino) != self.identity:
                 self.close()
                 self.open()
+                self.more = info.st_size > 0
             elif info.st_size < self.file.tell():
                 self.pending = b""
                 self.discard = False
                 self.file.seek(0)
+                self.more = info.st_size > 0
         return data
 
     def read(self, audit):
@@ -758,6 +803,10 @@ def direct_problem(event, local_peers):
     if any(event.client in block for block in PRIVATE_RANGES):
         return "direct_private_peer"
     return None
+
+
+def may_use_direct_peer(source, problem):
+    return problem == "direct_private_peer" and source.allow_private_clients
 
 
 def local_addresses():
@@ -1111,11 +1160,15 @@ class Runtime:
             source = follower.source
             for line in follower.read(self.audit):
                 event = parse_event(source, line, self.counts)
-                if event is None or not now - 300 <= event.stamp <= now + 30:
+                if event is None:
+                    continue
+                if not now - 300 <= event.stamp <= now + 30:
+                    reason = "stale_event" if event.stamp < now - 300 else "future_event"
+                    self.counts[(source.name, reason)] += 1
                     continue
                 if source.ingress == "direct" and (problem := direct_problem(event, self.local_peers)):
                     self.counts[(source.name, problem)] += 1
-                    if problem != "direct_private_peer":
+                    if not may_use_direct_peer(source, problem):
                         continue
                 target = ban_target(event.client)
                 key = (source.ingress, target)
@@ -1144,6 +1197,7 @@ class Runtime:
                                       ingress=source.ingress, expires_at=now + rule.duration, trial=trial)
                         self.remember(key, monotonic + rule.duration)
         self.apply_pending()
+        return any(follower.more for follower in self.followers)
 
     def apply_pending(self):
         if not self.pending:
@@ -1249,8 +1303,9 @@ class Runtime:
                         self.audit.emit("tracking_limit", 4, evicted=self.policy.saturated)
                         self.policy.saturated = 0
                     refresh_at = start + REFRESH
-                self.process()
-                time.sleep(max(0, POLL - (time.monotonic() - start)))
+                # Under backlog, start another bounded round with control and timers before reading.
+                if not self.process():
+                    time.sleep(max(0, POLL - (time.monotonic() - start)))
         finally:
             if self.control:
                 self.control.close()
@@ -1266,14 +1321,18 @@ def replay(config, source, audit):
     policy = Policy(config)
     counts = Counter()
     previous = 0
+    peers = local_addresses()
     for line in limited_lines(sys.stdin.buffer):
         event = parse_event(source, line, counts)
         if event is None:
             continue
         if event.stamp < previous:
             counts[(source.name, "out_of_order_event")] += 1
-            continue
-        previous = event.stamp
+        previous = max(previous, event.stamp)
+        if source.ingress == "direct" and (problem := direct_problem(event, peers)):
+            counts[(source.name, problem)] += 1
+            if not may_use_direct_peer(source, problem):
+                continue
         if rule := policy.match(source, event):
             emit_decision(audit, "would_ban", source, event, rule, ingress=source.ingress)
     for (name, event), count in counts.items():
@@ -1296,7 +1355,7 @@ class Simulation:
         key = (source.ingress, ban_label(ban_target(event.client)))
         if source.ingress == "direct" and (problem := direct_problem(event, self.local_peers)):
             self.activity[problem] += 1
-            if problem != "direct_private_peer":
+            if not may_use_direct_peer(source, problem):
                 return
         if source.ingress == "direct" and event.host:
             self.sites.add(event.host)
@@ -1763,7 +1822,7 @@ def setup_sources(raw):
         if any(other != name and source["path"] == path for other, source in sources.items()):
             print("This log path is already assigned to another source.")
             continue
-        sources[name] = {"name": name, "path": path, "format": format_name, "ingress": ingress}
+        sources[name] = {**previous, "name": name, "path": path, "format": format_name, "ingress": ingress}
         if not Path(path).is_file():
             print("Log file is not present yet. Configure the proxy and run doctor before enforcement.")
 
