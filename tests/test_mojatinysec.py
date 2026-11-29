@@ -15,6 +15,40 @@ import mojatinysec
 
 
 class MojaTinySecTests(unittest.TestCase):
+    def test_publish_lock_checks_original_port_on_forwarded_nat(self):
+        config = mojatinysec.Config(raw={
+            "mode": "enforce",
+            "scope": {"interfaces": ["eth0"], "tcp": [443, 8443],
+                      "destinations": ["192.0.2.1", "2001:db8::1"]},
+            "publish_lock": {"enabled": True},
+        })
+        script = mojatinysec.Data(config).ruleset(config, trial=True)
+        rules = [line for line in script.splitlines() if line.startswith(
+            "add rule inet mojatinysec publish_lock")]
+        self.assertEqual(len(rules), 8)
+        for rule in rules:
+            self.assertIn('iifname { "eth0" } ct direction original ct status dnat', rule)
+            self.assertTrue(rule.endswith("counter drop"))
+            if "meta l4proto tcp" in rule:
+                self.assertIn("ct original proto-dst != { 443, 8443 }", rule)
+            else:
+                self.assertNotIn("proto-dst", rule)
+        self.assertIn('ct original ip6 daddr { 2001:db8::1 } oifname "br-*"', script)
+        self.assertIn("type filter hook forward priority -10", script)
+        rollback = mojatinysec.Config(raw={**config.raw, "publish_lock": {"enabled": False}})
+        restored = mojatinysec.Data(rollback).ruleset(rollback)
+        self.assertIn("flush chain inet mojatinysec publish_lock", restored)
+        self.assertNotIn("add rule inet mojatinysec publish_lock", restored)
+
+    def test_publish_lock_allows_empty_approval_list_but_requires_explicit_scope(self):
+        raw = {"mode": "enforce", "publish_lock": {"enabled": True}, "scope": {"interfaces": ["eth0"]}}
+        config = mojatinysec.Config(raw=raw)
+        self.assertTrue(all("proto-dst" not in rule for rule in mojatinysec.publication_rules(config)))
+        with self.assertRaises(ValueError):
+            mojatinysec.Config(raw={**raw, "scope": {}})
+        with self.assertRaises(ValueError):
+            mojatinysec.Config(raw={**raw, "publish_lock": {"enabled": True, "bridges": ["*"]}})
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

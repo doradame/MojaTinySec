@@ -37,6 +37,8 @@ REFRESH = 30
 COUNTRY = re.compile(r"[A-Z]{2}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
+BRIDGE_SELECTOR = re.compile(r"[A-Za-z0-9_.:-]{1,15}\*?")
+DEFAULT_BRIDGES = ("docker0", "br-*")
 
 
 def settings(obj, keys):
@@ -123,7 +125,7 @@ class Config:
         if path is not None:
             with open(path, encoding="utf-8") as file:
                 raw = json.load(file)
-        config = settings(raw, "mode scope sources allow geo reputation rules graylog")
+        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock")
         self.raw = config
         self.mode = choice(config.get("mode", "observe"), "observe", "enforce")
         scope = settings(config.get("scope", {}), "interfaces tcp udp destinations")
@@ -133,7 +135,14 @@ class Config:
             for proto in ("tcp", "udp")
         }
         self.destinations = tuple(address(ip) for ip in strings(scope.get("destinations", [])))
-        if self.mode == "enforce" and (not self.interfaces or not any(self.ports.values())):
+        lock = settings(config.get("publish_lock", {}), "enabled bridges")
+        self.publish_lock = lock.get("enabled", False)
+        if type(self.publish_lock) is not bool:
+            raise ValueError("publish_lock.enabled must be a boolean")
+        self.publish_bridges = strings(lock.get("bridges", list(DEFAULT_BRIDGES)), BRIDGE_SELECTOR)
+        if self.publish_lock and (not self.interfaces or not self.publish_bridges):
+            raise ValueError("publish_lock requires ingress interfaces and at least one bridge selector")
+        if self.mode == "enforce" and not self.publish_lock and (not self.interfaces or not any(self.ports.values())):
             raise ValueError("enforce requires interfaces and TCP or UDP ports")
         self.allow = tuple(network(block) for block in strings(config.get("allow", [])))
         self.sources = []
@@ -268,7 +277,11 @@ class Data:
     def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True):
         script = [f"add table {TABLE}",
                   f"add chain {TABLE} ingress {{ type filter hook prerouting priority -110; policy accept; }}",
-                  f"flush chain {TABLE} ingress"]
+                  f"flush chain {TABLE} ingress",
+                  f"add chain {TABLE} publish_lock {{ type filter hook forward priority -10; policy accept; }}",
+                  f"flush chain {TABLE} publish_lock"]
+        if config.publish_lock:
+            script.extend(publication_rules(config))
         for family, nft_family in ((4, "ip"), (6, "ip6")):
             kind = "ipv4_addr" if family == 4 else "ipv6_addr"
             for name, flags in (("allow", "flags interval;"), ("geo", "flags interval;"),
@@ -313,6 +326,28 @@ class Data:
                 for name in ("rep", "ban", "trialban") if trial else ("rep", "ban"):
                     script.append(f"add rule {TABLE} ingress {match} @{name}{family} counter drop")
         return "\n".join(script) + "\n"
+
+
+def publication_rules(config):
+    interfaces = ", ".join(json.dumps(name) for name in sorted(set(config.interfaces)))
+    ingress = f"iifname {{ {interfaces} }} ct direction original ct status dnat"
+    scopes = [ingress]
+    if config.destinations:
+        scopes = []
+        for family, nft_family in ((4, "ip"), (6, "ip6")):
+            destinations = ", ".join(sorted({str(ip) for ip in config.destinations if ip.version == family}))
+            if destinations:
+                scopes.append(f"meta nfproto ipv{family} {ingress} "
+                              f"ct original {nft_family} daddr {{ {destinations} }}")
+
+    for scope in scopes:
+        for bridge in sorted(set(config.publish_bridges)):
+            for protocol, ports in config.ports.items():
+                match = f"{scope} oifname {json.dumps(bridge)} meta l4proto {protocol}"
+                if ports:
+                    approved = ", ".join(map(str, sorted(set(ports))))
+                    match += f" ct original proto-dst != {{ {approved} }}"
+                yield f"add rule {TABLE} publish_lock {match} counter drop"
 
 
 def element(verb, name, entries):
@@ -624,8 +659,11 @@ def atomic_json(path, value, mode=0o600):
 
 
 def scope_report(config):
-    return {"interfaces": config.interfaces, "destinations": list(map(str, config.destinations)),
-            "ports": config.ports}
+    report = {"interfaces": config.interfaces, "destinations": list(map(str, config.destinations)),
+              "ports": config.ports}
+    if config.publish_lock:
+        report["publish_lock"] = {"enabled": True, "bridges": config.publish_bridges}
+    return report
 
 
 def active_report(config, expiry=None):
@@ -935,6 +973,7 @@ class Runtime:
                 notify_systemd(b"READY=1")
             self.audit.emit("started", mode=self.config.mode, sources=len(self.followers),
                             geo_mode=self.config.geo_mode,
+                            publish_lock=self.config.publish_lock,
                             geo_ranges=sum(map(len, self.data.geo.values())),
                             reputation_ips=len(self.data.reputation))
             refresh_at = time.monotonic() + REFRESH
@@ -1132,6 +1171,8 @@ def explain(config, ip):
         if not active or active["mode"] != "enforce":
             report["decision"] = "kernel_scope_unknown"
             return report
+        if active["scope"].get("publish_lock"):
+            report["decision_scope"] = "source_ip_only"
         destinations = active["scope"]["destinations"]
         if destinations and not any(address(value).version == ip.version for value in destinations):
             report["decision"] = "address_family_out_of_scope"
@@ -1272,6 +1313,25 @@ def docker_listeners(containers):
                                container["name"].lstrip("/"), int(port))
 
 
+def publication_inventory(config, docker_socket):
+    _, _, _, containers, errors = discover(docker_socket)
+    rows = []
+    for item in sorted(set(docker_listeners(containers)), key=lambda row: (row.key, row.describe())):
+        bind = address(item.bind.split("%", 1)[0]) if item.bind not in ("", "*") else None
+        if item.loopback:
+            approval = "loopback"
+        elif config.destinations and bind and not any(
+                bind == ip or (bind.is_unspecified and bind.version == ip.version) for ip in config.destinations):
+            approval = "out_of_scope"
+        else:
+            approval = "approved" if item.port in config.ports[item.protocol] else "unapproved"
+        rows.append({"container": item.owner, "host_ip": item.bind, "host_port": item.port,
+                     "container_port": item.container_port, "protocol": item.protocol, "approval": approval})
+    return {"mode": config.mode, "publish_lock": config.publish_lock, "scope": scope_report(config),
+            "publications": rows, "docker_error": errors.get("docker"),
+            "coverage": "Configured approval. Enforcement requires forwarded DNAT to a matching bridge."}
+
+
 def discover(docker_socket):
     errors = {}
 
@@ -1403,7 +1463,7 @@ def setup_sources(raw):
             print("Log file is not present yet. Configure the proxy and run doctor before enforcement.")
 
 
-def setup(config_path, output, inventory_only, docker_socket, proposal=False):
+def setup(config_path, output, inventory_only, docker_socket, proposal=False, publish_lock=False):
     groups, interfaces, defaults, containers, errors = discover(docker_socket)
     suggested = suggested_ports(groups)
     if inventory_only:
@@ -1482,10 +1542,14 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False):
     if destinations or "destinations" in scope:
         scope["destinations"] = destinations
     raw.update(mode="enforce" if proposal else "observe", scope=scope, sources=setup_sources(raw))
+    if publish_lock:
+        raw["publish_lock"] = {**raw.get("publish_lock", {}), "enabled": True}
     config = Config(raw=raw)
     print("\nResulting scope")
     print(json.dumps(scope_report(config), indent=2))
     print("Each selected port applies across the chosen interfaces and destination addresses.")
+    if config.publish_lock:
+        print("Publish Lock covers forwarded Docker bridge DNAT. Check userspace proxy and routed paths separately.")
     if original_output == raw:
         print(f"Configuration is unchanged at {output}.")
         return 0
@@ -1537,14 +1601,19 @@ def main():
     setup_cmd = commands.add_parser("setup", help="discover listeners and build a configuration interactively")
     setup_cmd.add_argument("--inventory", action="store_true", help="print the local inventory as JSON")
     setup_cmd.add_argument("--proposal", action="store_true", help="prepare an enforce candidate for trial")
+    setup_cmd.add_argument("--publish-lock", action="store_true", help="turn selected ports into a Docker DNAT allowlist")
     setup_cmd.add_argument("--output", type=Path, help="write the proposed JSON to this path")
     setup_cmd.add_argument("--docker-socket", type=absolute, default=Path("/var/run/docker.sock"),
                            help="local Docker Unix socket")
+    publications_cmd = commands.add_parser("publications", help="compare Docker mappings with the configured allowlist")
+    publications_cmd.add_argument("--docker-socket", type=absolute, default=Path("/var/run/docker.sock"),
+                                  help="local Docker Unix socket")
     args = parser.parse_args()
     audit = Audit({})
     try:
         if args.command == "setup":
-            return setup(Path(args.config), args.output, args.inventory, args.docker_socket, args.proposal)
+            return setup(Path(args.config), args.output, args.inventory, args.docker_socket,
+                         args.proposal, args.publish_lock)
         if args.command == "status":
             if firewall_exists():
                 print(nft("list", "table", *TABLE.split()).stdout, end="")
@@ -1577,7 +1646,9 @@ def main():
                 control_request(action=args.command)
             return 0
         config = Config(args.config)
-        if args.command == "replay":
+        if args.command == "publications":
+            print(json.dumps(publication_inventory(config, args.docker_socket), indent=2))
+        elif args.command == "replay":
             source = next((source for source in config.sources if source.name == args.source), None)
             if not source:
                 raise ValueError(f"unknown source: {args.source}")

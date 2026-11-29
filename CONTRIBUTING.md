@@ -32,6 +32,7 @@ For a release candidate, also verify the following on a disposable host. Record 
 3. Verify expiry rollback, explicit rollback, and service interruption on separate trials, then confirm a trial and check that it survives a service restart. Check that the installed JSON changes only on confirmation.
 4. Verify IPv6 where exposed. Verify against the intended Docker firewall backend. Collect packet-counter and audit evidence for both allowed and blocked requests.
 5. With a Graylog GELF UDP input, compare a ban decision in Graylog with the local journal. Use the local audit record to diagnose delivery failures.
+6. With Publish Lock active, publish a new TCP or UDP port on a real Docker bridge. Verify from an external test client that the new mapping is blocked and the approved mapping remains reachable. Exercise both address families in use and test a native host listener outside the approval list.
 
 ## Reports and pull requests
 

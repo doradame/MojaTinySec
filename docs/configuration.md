@@ -12,6 +12,7 @@ mojatinysec -c ./examples/config.json check
 | --- | --- | --- |
 | `mode` | `"observe"` | Choose `observe` for audit-only behavior or `enforce` to install firewall rules. |
 | `scope` | Empty | Select ingress interfaces, protocols, ports, and optionally destination IPs. |
+| `publish_lock` | Disabled | Deny unapproved TCP and UDP ports forwarded through DNAT to selected Docker bridges. |
 | `sources` | `[]` | Define access logs to follow. |
 | `allow` | `[]` | Exempt trusted IPv4 and IPv6 CIDRs from MojaTinySec blocks. |
 | `geo` | Off | Allow or deny selected countries using a local database. |
@@ -27,7 +28,15 @@ mojatinysec -c ./examples/config.json check
 | `tcp`, `udp` | Arrays of port numbers from 1 to 65535. For Docker, use the published host port. Add UDP 443 only if you want the policy to cover HTTP/3. |
 | `destinations` | Optional local destination IP addresses. When omitted, all local destinations on the selected interfaces and ports are in scope. When supplied, include each IPv4 or IPv6 destination you want covered. |
 
-Enforcement requires at least one interface and one TCP or UDP port. The scope is shared by all policy types and log sources. A ban triggered by one site affects that IP across all in-scope listeners, including other virtual hosts on the same address and port. TLS server names and HTTP hosts are available in logs for diagnosis. The firewall scope uses network addresses and ports.
+Enforcement requires at least one interface and one TCP or UDP port. Publish Lock is the exception for ports: it accepts an empty approval list to deny all forwarded TCP and UDP publications in scope. The scope is shared by all policy types and log sources. A ban triggered by one site affects that IP across all in-scope listeners, including other virtual hosts on the same address and port. TLS server names and HTTP hosts are available in logs for diagnosis. The firewall scope uses network addresses and ports.
+
+## Publish Lock
+
+Set `publish_lock.enabled` to `true` to use `scope.tcp` and `scope.udp` as approved host ports for incoming forwarded DNAT. Choose the external ingress interfaces in `scope.interfaces`. Optional `scope.destinations` restricts matching to the original host IPs. An empty protocol list approves zero ports for that protocol.
+
+`publish_lock.bridges` defaults to `["docker0", "br-*"]`. Add custom Docker bridge interface names here. Each entry is an exact name or a name prefix ending in `*`. The policy applies to DNAT forwarded to interfaces that match those selectors. Use selectors that distinguish Docker bridges from unrelated forwarding paths.
+
+Approval follows the host protocol and port. Replacing a container on an approved port keeps that port approved. Source-IP exemptions are independent. An IP in `allow` still cannot reach an unapproved publication, and approved publications remain subject to source-IP policies and the rest of the host firewall.
 
 ## Sources and event rules
 

@@ -63,17 +63,25 @@ ip -n client link set peer up
 # as they do for a Docker bridge published port.
 ip netns add backend
 ip link add inside type veth peer name workload netns backend
-ip addr add 198.51.100.1/24 dev inside
+ip link add br-smoke type bridge
+ip link set inside master br-smoke
+ip addr add 198.51.100.1/24 dev br-smoke
+ip -6 addr add 2001:db8:1::1/64 dev br-smoke nodad
+ip link set br-smoke up
 ip link set inside up
 ip -n backend addr add 198.51.100.2/24 dev workload
+ip -n backend -6 addr add 2001:db8:1::2/64 dev workload nodad
 ip -n backend link set workload up
 ip -n backend route add 192.0.2.0/24 via 198.51.100.1
+ip -n backend -6 route add 2001:db8::/64 via 2001:db8:1::1
 sysctl -qw net.ipv4.ip_forward=1
+sysctl -qw net.ipv6.conf.all.forwarding=1
 
 nft -f - <<'RULES'
-add table ip mojatinysec_test_nat
-add chain ip mojatinysec_test_nat pre { type nat hook prerouting priority dstnat; policy accept; }
-add rule ip mojatinysec_test_nat pre iifname "edge" ip daddr 192.0.2.1 tcp dport 18081 dnat to 198.51.100.2:28081
+add table inet mojatinysec_test_nat
+add chain inet mojatinysec_test_nat pre { type nat hook prerouting priority dstnat; policy accept; }
+add rule inet mojatinysec_test_nat pre iifname "edge" ip daddr 192.0.2.1 tcp dport 18081 dnat ip to 198.51.100.2:28081
+add rule inet mojatinysec_test_nat pre iifname "edge" ip6 daddr 2001:db8::1 tcp dport 18081 dnat ip6 to [2001:db8:1::2]:28081
 RULES
 
 printf 'ok\n' > "$scratch/probe"
@@ -81,7 +89,7 @@ python3 -m http.server 18080 --bind 192.0.2.1 --directory "$scratch" > "$scratch
 server4=$!
 python3 -m http.server 18082 --bind 2001:db8::1 --directory "$scratch" > "$scratch/http6" 2>&1 &
 server6=$!
-ip netns exec backend python3 -m http.server 28081 --bind 198.51.100.2 --directory "$scratch" > "$scratch/http-backend" 2>&1 &
+ip netns exec backend python3 -m http.server 28081 --bind :: --directory "$scratch" > "$scratch/http-backend" 2>&1 &
 backend=$!
 
 touch "$scratch/access.jsonl"
@@ -145,6 +153,7 @@ must_block() {
 request --retry 5 --retry-connrefused --retry-delay 1 http://192.0.2.1:18080/probe
 request --retry 5 --retry-connrefused --retry-delay 1 'http://[2001:db8::1]:18082/probe'
 request --retry 5 --retry-connrefused --retry-delay 1 http://192.0.2.1:18081/probe
+request --retry 5 --retry-connrefused --retry-delay 1 'http://[2001:db8::1]:18081/probe'
 for address in 192.0.2.2 192.0.2.3 192.0.2.4 192.0.2.5 192.0.2.6; do
     request --interface "$address" http://192.0.2.1:18081/probe
 done
@@ -194,3 +203,35 @@ must_block --interface 192.0.2.5 http://192.0.2.1:18081/probe
 must_block --interface 192.0.2.6 http://192.0.2.1:18081/probe
 must_block --interface 2001:db8::5 'http://[2001:db8::1]:18082/probe'
 echo 'PASS: IPv4, IPv6, pre-DNAT, countries, reputation, allow override, temporary ban, unban and expiry'
+
+kill "$daemon"
+wait "$daemon"
+daemon=
+cat > "$scratch/lock.json" <<'CONFIG'
+{"mode":"enforce","scope":{"interfaces":["edge"],"tcp":[18081],"destinations":["192.0.2.1","2001:db8::1"]},"publish_lock":{"enabled":true}}
+CONFIG
+python3 mojatinysec.py -c "$scratch/lock.json" doctor
+python3 mojatinysec.py -c "$scratch/lock.json" run > "$scratch/audit" &
+daemon=$!
+wait_event '"event": "started"'
+
+nft -f - <<'RULES'
+add rule inet mojatinysec_test_nat pre iifname "edge" ip daddr 192.0.2.1 tcp dport 18083 dnat ip to 198.51.100.2:28081
+add rule inet mojatinysec_test_nat pre iifname "edge" ip6 daddr 2001:db8::1 tcp dport 18083 dnat ip6 to [2001:db8:1::2]:28081
+RULES
+must_block http://192.0.2.1:18083/probe
+must_block 'http://[2001:db8::1]:18083/probe'
+request http://192.0.2.1:18081/probe
+request 'http://[2001:db8::1]:18081/probe'
+request http://192.0.2.1:18080/probe
+request 'http://[2001:db8::1]:18082/probe'
+nft list chain inet mojatinysec publish_lock | grep -Eq 'counter packets [1-9][0-9]*'
+
+kill "$daemon"
+wait "$daemon"
+daemon=
+sed 's/"enabled":true/"enabled":false/' "$scratch/lock.json" > "$scratch/unlocked.json"
+python3 mojatinysec.py -c "$scratch/unlocked.json" ruleset | nft -f -
+request http://192.0.2.1:18083/probe
+request 'http://[2001:db8::1]:18083/probe'
+echo 'PASS: Publish Lock blocks late IPv4 and IPv6 DNAT while approved and native ports keep working'

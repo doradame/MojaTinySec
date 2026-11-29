@@ -7,6 +7,7 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | Command | Behavior |
 | --- | --- |
 | `mojatinysec setup` | Discover local listeners and Docker ports, then interactively write a config or trial proposal. |
+| `mojatinysec publications` | Compare running containers' host port mappings with the configured approval list. |
 | `mojatinysec check` | Validate configuration and load configured data files. |
 | `mojatinysec doctor` | Check local interfaces and log access. In `enforce`, also validate the nftables transaction without applying it. |
 | `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
@@ -35,6 +36,23 @@ sudo mojatinysec preview /etc/mojatinysec/proposed.json
 `--inventory` prints JSON without prompting or writing a file. Local listener and interface discovery uses `ss` and `ip` from `iproute2`. Docker discovery is optional and uses the local Unix socket at `/var/run/docker.sock`. Use `--docker-socket /absolute/path/to/docker.sock` for a different local socket. Without the Docker CLI or a reachable socket, host discovery still works. Host-network containers appear in the inventory, and their listeners are discovered through the host socket table.
 
 Ordinary setup writes the observation config. `--proposal` writes an enforcement candidate to `proposed.json` beside the installed configuration. Setup also uses a proposal automatically when the installed config is already in enforce mode. Use `--output` to choose a different proposal path. The wizard leaves the running service and the firewall untouched. Apply a proposal separately with `trial`.
+
+## Publish Lock
+
+Publish Lock keeps a newly published Docker bridge port closed to external connections until you approve that host port. It applies to forwarded TCP and UDP connections that take a DNAT path to a matching bridge. The guard is already installed when a new port is published, so enforcement does not depend on polling Docker. Native services such as SSH and container-to-container traffic outside the configured ingress remain outside this guard.
+
+Prepare a candidate and compare it with current publications.
+
+```sh
+sudo mojatinysec setup --proposal --publish-lock
+sudo mojatinysec -c /etc/mojatinysec/proposed.json publications
+sudo mojatinysec -c /etc/mojatinysec/proposed.json doctor
+sudo mojatinysec trial /etc/mojatinysec/proposed.json --seconds 300
+```
+
+Select only the host ports that should be externally reachable. For example, select `443/tcp` for the public proxy and leave an accidentally published database port out. Choose the external interfaces and add any custom Docker bridge names to the candidate. `publications` reports approval from the selected config, which may be a draft. Use `status` to see the kernel counter in the `publish_lock` chain.
+
+From an external test client, check an approved mapping, an unapproved mapping, and a native service before confirming. Test IPv4 and IPv6 separately if both are exposed. Docker's userspace proxy can accept a connection on the host instead of using forwarded DNAT, including IPv6-to-IPv4 proxying. Direct routing to a container IP, host networking, and Swarm are outside this guard. Keep those paths restricted separately and verify the actual packet path on the target. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 ## Compare, trial, confirm
 

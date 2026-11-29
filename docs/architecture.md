@@ -17,6 +17,8 @@ The base chain uses the `prerouting` hook at priority -110, ahead of destination
 
 This layout targets direct ingress to host listeners and rootful Docker bridge published ports. A container listening on port 443 behind `8443:443` is scoped at host port 8443. MojaTinySec's table does not depend on Docker's internal chain names. Rootless networking, Swarm routing mesh, traffic generated locally on the host, and other packet paths require separate validation. [Docker firewall documentation](https://docs.docker.com/engine/network/firewall-nftables/) · [Netfilter hook priorities](https://wiki.netfilter.org/wiki-nftables/index.php/Netfilter_hooks)
 
+Publish Lock uses a separate `forward` base chain at priority -10. It checks the ingress interface, the destination bridge, and conntrack's original direction and DNAT state. It then compares the original host port and optional original destination IP. This keeps the approval list independent of container port numbers and Docker's current inventory. Host-input traffic takes a different path. [nftables conntrack expressions](https://wiki.nftables.org/wiki-nftables/index.php/Matching_connection_tracking_stateful_metainformation)
+
 ## Ownership and state
 
 - **Installed configuration** lives in `/etc/mojatinysec/config.json`. The optional GeoIP database and reputation CSV are operator-owned inputs.

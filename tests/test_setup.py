@@ -100,3 +100,17 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(containers[0]["mode"], "host")
         self.assertEqual(groups, {})
         self.assertEqual(errors, {})
+
+    def test_publish_lock_proposal_and_inventory_distinguish_loopback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            config.write_text('{"mode":"observe"}\n')
+            self.run_setup(config, ["tcp:9443", "", "", "done", "y"], proposal=True, publish_lock=True)
+            candidate = mojatinysec.Config(config.with_name("proposed.json"))
+            self.assertTrue(candidate.publish_lock)
+            with patch("mojatinysec.discover", return_value=self.inventory()):
+                report = mojatinysec.publication_inventory(candidate, Path("/var/run/docker.sock"))
+            approvals = {(row["protocol"], row["host_port"]): row["approval"]
+                         for row in report["publications"]}
+            self.assertEqual(approvals, {("tcp", 9443): "approved", ("tcp", 8080): "loopback",
+                                         ("udp", 9443): "unapproved"})

@@ -6,6 +6,8 @@ MojaTinySec is a host-side service for Debian and Ubuntu. It reads access logs f
 
 Start by observing your traffic. Preview a proposed policy against recent logs, try it for a limited time, and check why an IP was blocked before keeping the change.
 
+**Publish Lock** is an opt-in default-deny policy for Docker bridge publications that use forwarded DNAT. Keep the host ports you approve and block new TCP or UDP publications in scope from their first packet. [Set up Publish Lock](docs/operations.md#publish-lock)
+
 > **Status:** Early development. Local tests cover log parsing, policy decisions, GELF output, and trial recovery with a simulated firewall. End-to-end enforcement with nftables, systemd, and real Docker networking still needs verification on a VPS. Start in observation mode on a test host.
 
 ## Quick start
