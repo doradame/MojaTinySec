@@ -31,6 +31,39 @@ sudo journalctl -fu mojatinysec
 
 Look for `would_ban` and `would_block` events. The starter config ships with geography disabled and includes example rules for repeated authentication failures and a probe for a path your site is unlikely to serve. Review the sample rules against your application before enforcing them.
 
+## Agent-assisted installation
+
+1. **Clone the repository.** Work on the Debian or Ubuntu target, or give your agent an authorized SSH session to that host so it can inspect the actual listeners, Docker mappings, and proxy logs.
+
+   ```sh
+   git clone https://github.com/doradame/MojaTinySec.git
+   cd MojaTinySec
+   ```
+
+2. **Open your agent from the checkout and invoke the bundled skill.** Start `codex`, `claude`, or `agy` as your normal user, then enter the corresponding invocation in the agent prompt.
+
+   | Agent | Skill invocation |
+   | --- | --- |
+   | Codex | `$mojatinysec-install` or select it from `/skills` |
+   | Claude Code | `/mojatinysec-install` |
+   | Antigravity CLI | `/mojatinysec-install` |
+
+3. **Tell the agent what to install and which services to cover.** Give it the proxy or container name if you know it, the intended host ports, and any services to leave outside the scope. For example:
+
+   > Inspect this VPS, identify the host ports published by my Caddy container, and install MojaTinySec in observation mode for those ports. Keep SSH outside the scope and verify that MojaTinySec can read the access log.
+
+4. **Review the proposed configuration.** Check the interfaces, host ports, and log paths the agent found. If your site is behind a CDN or load balancer, tell the agent so it can configure the source as proxied. Approve package installation and systemd changes through the host's normal administrative prompts.
+
+5. **Verify observation on the target.** Ask the agent to run the following checks, then send a normal request to the protected site and confirm that the configured access log receives it.
+
+   ```sh
+   sudo mojatinysec doctor
+   systemctl is-active mojatinysec
+   sudo journalctl -u mojatinysec.service -n 30 --no-pager
+   ```
+
+Ask the agent to prepare a separate policy candidate when you want to test enforcement. Review the [preview and trial workflow](#preview-and-apply-a-policy) before doing so. See the [agent setup guide](docs/agent-install.md) for skill discovery, additional prompts, and compatibility details.
+
 ## Preview and apply a policy
 
 Copy the installed configuration. Edit the copy and set its `mode` to `enforce` when you are ready for a live trial.
