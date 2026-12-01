@@ -8,6 +8,14 @@ An enrolled probe can report its locally configured [temporary HTTP guards](http
 
 Heartbeat history keeps one sample per probe per five-minute interval, with the most recently reported mode and applied count in that interval. Blank intervals indicate that the coordinator received no heartbeat. The history includes expired quarantines, manual releases, and withdrawals after a probe is revoked. During probe sync, SQLite prunes samples and quarantines older than seven days and caps the quarantine history at 8,192 records. The dashboard displays the latest 100 ended quarantines for the selected range. On upgrade, the coordinator adds the history tables to the existing database and imports the leases still stored there. Heartbeat history starts with the first sync after upgrade.
 
+## Versions and monitoring inventory
+
+The dashboard identifies the running coordinator and each reporting probe by MojaTinySec version and build fingerprint. Use `mojatinysec --version` on a host to identify the installed executable. The build suffix comes from the packaged Python files and changes when their contents change. Fleet protocol versions identify the wire format independently of the software build.
+
+Open **Monitoring** on a probe to see the capabilities shared with the coordinator, the active log policy mode, log source names and ingress types, configured local rules, eligible fleet vote rules, and the settings for ReportedIP and HTTP guard reporting. The inventory reflects the probe's configuration. File access and live firewall state can be checked locally with `doctor` and `status`. A trial pauses outgoing fleet votes. Each displayed inventory list contains up to 24 entries, with the full totals shown. Absolute log paths and credentials stay on the probe.
+
+Upgrades can be rolled out one node at a time. The first sync uses the original v1 payload. The coordinator advertises its capabilities on the authenticated response, and the probe sends compatible inventory and guard details in later syncs. A probe that uses the original payload displays **Unreported** in the version column and continues to exchange votes and quarantines. Older coordinators continue to handle the original payload. A historical coordinator that already accepts HTTP guard reports can still receive them.
+
 For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).
 
 ## Standalone coordinator with Docker Compose

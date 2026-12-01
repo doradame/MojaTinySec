@@ -44,8 +44,76 @@ ONLINE_AGE = 30
 HEARTBEAT_BUCKET = 300
 HISTORY_SECONDS = 7 * 86400
 MAX_QUARANTINE_HISTORY = 8192
+PROTOCOL = 1
+PROBE_INFO = "probe-info-v1"
+HTTP_GUARDS = "http-guards-v1"
+CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO)
+CAPABILITY_LABELS = {
+    "quarantines-v1": "Fleet quarantines",
+    "signals-v1": "Rule votes",
+    "reportedip-v1": "ReportedIP snapshots",
+    HTTP_GUARDS: "HTTP guard reports",
+    PROBE_INFO: "Monitoring inventory",
+}
+MAX_INVENTORY = 24
+VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
+CAPABILITY = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 ADMIN_PROXY_HEADER = "X-MojaTinySec-Admin"
 ADMIN_IDENTITY = re.compile(r"[A-Za-z0-9_.@+:-]{1,128}")
+
+
+def build_version():
+    folder = Path(__file__).resolve().parent
+    entry = folder / "mojatinysec.py"
+    if not entry.is_file():
+        entry = folder / "mojatinysec"
+    build = hashlib.sha256()
+    for path in (entry, Path(__file__), Path(http_guard.__file__)):
+        build.update(hashlib.sha256(path.read_bytes()).digest())
+    return "0.1.0-dev+" + build.hexdigest()[:12]
+
+
+VERSION = build_version()
+
+
+def identity():
+    return {"version": VERSION, "protocol": PROTOCOL, "capabilities": list(CAPABILITIES)}
+
+
+def peer_identity(raw):
+    if (not isinstance(raw, dict) or set(raw) != {"version", "protocol", "capabilities"}
+            or not isinstance(raw["version"], str) or not VERSION_PATTERN.fullmatch(raw["version"])
+            or type(raw["protocol"]) is not int or not 1 <= raw["protocol"] <= 999
+            or not isinstance(raw["capabilities"], list) or len(raw["capabilities"]) > 16
+            or any(not isinstance(value, str) or not CAPABILITY.fullmatch(value) for value in raw["capabilities"])):
+        raise ValueError("invalid Fleet Guard peer identity")
+    return raw
+
+
+def probe_info(raw):
+    if not isinstance(raw, dict) or set(raw) != {"identity", "inventory"}:
+        raise ValueError("invalid Fleet Guard probe information")
+    peer_identity(raw["identity"])
+    inv = raw["inventory"]
+    if (not isinstance(inv, dict)
+            or set(inv) != {"policy_mode", "trial", "sources", "source_count", "vote_rules",
+                            "vote_rule_count", "local_rules", "local_rule_count", "reportedip", "http_guard_sources"}
+            or inv["policy_mode"] not in ("observe", "enforce")
+            or type(inv["trial"]) is not bool or type(inv["reportedip"]) is not bool
+            or type(inv["http_guard_sources"]) is not int or not 0 <= inv["http_guard_sources"] <= http_guard.MAX_GUARDS):
+        raise ValueError("invalid Fleet Guard probe inventory")
+    for key, count in (("sources", "source_count"), ("local_rules", "local_rule_count"), ("vote_rules", "vote_rule_count")):
+        if (not isinstance(inv[key], list) or len(inv[key]) > MAX_INVENTORY
+                or type(inv[count]) is not int or inv[count] < len(inv[key])):
+            raise ValueError("invalid Fleet Guard inventory list")
+    for source in inv["sources"]:
+        if (not isinstance(source, dict) or set(source) != {"name", "format", "ingress"}
+                or source["format"] not in ("apache", "caddy", "json") or source["ingress"] not in ("direct", "proxied")):
+            raise ValueError("invalid Fleet Guard inventory source")
+        name(source["name"])
+    for rule in inv["local_rules"] + inv["vote_rules"]:
+        name(rule)
+    return raw
 
 
 def hash_token(value):
@@ -139,6 +207,7 @@ HISTORY_SCHEMA = (
 
 def ensure_history(db):
     db.execute("CREATE TABLE IF NOT EXISTS http_guard_reports (probe TEXT PRIMARY KEY, guards TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS probe_info_reports (probe TEXT PRIMARY KEY, info TEXT NOT NULL)")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='probe_history'").fetchone():
         return
     for statement in HISTORY_SCHEMA:
@@ -248,6 +317,7 @@ def revoke(path, probe, now=None):
         db.execute("DELETE FROM invites WHERE name=?", (probe,))
         db.execute("DELETE FROM signals WHERE probe=?", (probe,))
         db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
+        db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
         leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>?", (now,))
         retract = [(row["ip"], row["created"]) for row in leases
                    if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
@@ -271,7 +341,8 @@ def release(path, ip, now=None):
 
 
 def validated_sync(payload, now):
-    if (not isinstance(payload, dict) or set(payload) - {"http_guards"} != {"signals", "mode", "applied", "feed_version"}
+    if (not isinstance(payload, dict) or set(payload) - {"http_guards", "probe_info"} != {
+            "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
             or not isinstance(payload["signals"], list) or len(payload["signals"]) > MAX_SIGNALS
@@ -285,12 +356,13 @@ def validated_sync(payload, now):
         ip, rule, stamp = public_ip(event["ip"]), name(event["rule"]), event["stamp"]
         if now - SIGNAL_LIFETIME <= stamp <= now + 30:
             events.append((ip, rule, min(now, stamp)))
-    return events, http_guard.validate_report(payload.get("http_guards", []))
+    info = probe_info(payload["probe_info"]) if "probe_info" in payload else None
+    return events, http_guard.validate_report(payload.get("http_guards", [])), info
 
 
 def sync(path, node_token, payload, now):
     digest = hash_token(token(node_token))
-    events, guards = validated_sync(payload, now)
+    events, guards, info = validated_sync(payload, now)
     with database(path) as db:
         db.execute("BEGIN IMMEDIATE")
         probe = db.execute("SELECT name FROM probes WHERE token=? AND revoked=0", (digest,)).fetchone()
@@ -298,6 +370,11 @@ def sync(path, node_token, payload, now):
             raise Denied("probe is not authorized")
         probe = probe["name"]
         db.execute("UPDATE probes SET seen=?, mode=?, applied=? WHERE name=?", (now, payload["mode"], payload["applied"], probe))
+        if info is not None:
+            db.execute("INSERT INTO probe_info_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET info=excluded.info "
+                       "WHERE info!=excluded.info", (probe, json.dumps(info, sort_keys=True)))
+        else:
+            db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
         if guards:
             db.execute("INSERT INTO http_guard_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET guards=excluded.guards "
                        "WHERE guards!=excluded.guards", (probe, json.dumps(guards, sort_keys=True)))
@@ -355,8 +432,11 @@ def dashboard_data(path, now, days=1):
     periods = tuple(range(first, first + columns * interval, interval))
     with database(path) as db:
         db.execute("BEGIN")
-        probes = [dict(row) for row in db.execute("SELECT name,seen,mode,applied,revoked FROM probes "
-                                                 "ORDER BY (revoked!=0),name LIMIT 256")]
+        probes = [dict(row) for row in db.execute(
+            "SELECT name,seen,mode,applied,revoked,info FROM probes LEFT JOIN probe_info_reports ON name=probe "
+            "ORDER BY (revoked!=0),name LIMIT 256")]
+        for probe in probes:
+            probe["info"] = json.loads(probe["info"]) if probe["info"] is not None else None
         active = [dict(row) for row in db.execute(
             "SELECT ip,created,expires,evidence FROM leases WHERE expires>? ORDER BY created DESC,ip LIMIT 100", (now,))]
         signals = [dict(row) for row in db.execute(
@@ -405,6 +485,31 @@ def dashboard(data, now):
     def address_cell(row):
         return f'<code>{esc(row["ip"])}</code>'
 
+    def inventory_cell(info):
+        if info is None:
+            return "—"
+        peer = info["identity"]
+        inv = info["inventory"]
+        common = set(peer["capabilities"]).intersection(CAPABILITIES) if peer["protocol"] == PROTOCOL else set()
+        supported = ", ".join(label for feature, label in CAPABILITY_LABELS.items() if feature in common) or "Basic sync"
+        sources = [f'{esc(source["name"])} · {esc(source["format"])} · {esc(source["ingress"])}'
+                   for source in inv["sources"]]
+        rules = [esc(rule) for rule in inv["local_rules"]]
+        votes = [esc(rule) for rule in inv["vote_rules"]]
+        for values, total in ((sources, inv["source_count"]), (rules, inv["local_rule_count"]), (votes, inv["vote_rule_count"])):
+            if total > len(values):
+                values.append(f"{total - len(values)} more")
+        return (f'<details class=inventory><summary>{inv["source_count"]} log sources · {inv["vote_rule_count"]} vote rules</summary>'
+                f'<p><strong>Fleet v{peer["protocol"]}</strong><br>{esc(supported)}</p>'
+                f'<p><strong>Log policy</strong><br>{esc(inv["policy_mode"])}</p>'
+                f'<p><strong>Log sources</strong><br>{"<br>".join(sources) or "None"}</p>'
+                f'<p><strong>Local rules</strong><br>{"<br>".join(rules) or "None"}</p>'
+                f'<p><strong>Fleet vote rules</strong><br>{"Paused for trial<br>" if inv["trial"] else ""}'
+                f'{"<br>".join(votes) or "None"}</p>'
+                f'<p><strong>ReportedIP</strong><br>{"Requested" if inv["reportedip"] else "Off"}</p>'
+                f'<p><strong>HTTP guard reporting</strong><br>'
+                f'{inv["http_guard_sources"]} configured inputs</p></details>')
+
     probes = []
     online = 0
     active_probes = 0
@@ -417,8 +522,10 @@ def dashboard(data, now):
             state = "Online" if row["seen"] >= now - ONLINE_AGE else "Offline"
         active_probes += not row["revoked"]
         online += state == "Online"
+        info = row.get("info")
+        version = f'<code>{esc(info["identity"]["version"])}</code>' if info else "Unreported"
         probes.append((esc(row["name"]), f'<span class="state {state.lower()}">{state}</span>',
-                       esc(row["mode"]), clock(row["seen"]), esc(row["applied"])))
+                       version, esc(row["mode"]), inventory_cell(info), clock(row["seen"]), esc(row["applied"])))
     leases = [(address_cell(row), evidence(row), clock(row["created"]), clock(row["expires"])) for row in data["leases"]]
     archive = [(address_cell(row), esc(row["reason"].capitalize()), clock(row["created"]), clock(row["finished"]), evidence(row))
                for row in data["archived"]]
@@ -433,7 +540,7 @@ def dashboard(data, now):
                        esc(f'{detail["host"]} · {detail["method"]} {detail["path"]}'), state, clock(expiry)))
     path = "/" if data["days"] == 1 else "/?range=7d"
     content = dashboard_heartbeats(data, now)
-    content += table("Probes", ("Probe", "Status", "Mode", "Last sync UTC", "Fleet bans applied"),
+    content += table("Probes", ("Probe", "Status", "Version", "Fleet mode", "Monitoring", "Last sync UTC", "Fleet bans applied"),
                     probes, "No probes enrolled.")
     content += table("Temporary HTTP guards", ("Probe", "Proxy", "Guard", "Revision", "Request", "Status", "Expires UTC"),
                      guards, "No HTTP guard configuration reported by probes.")
@@ -465,6 +572,7 @@ th,td{{padding:10px 14px 10px 0;border-bottom:1px solid var(--edge);vertical-ali
 tbody tr:last-child>*{{border-bottom:0}}th{{font-size:13px;color:var(--muted);font-weight:600}}
 code{{color:var(--accent)}}.state{{display:inline-block;border:1px solid currentColor;border-radius:99px;
 padding:2px 8px;font-size:12px}}.online{{color:var(--accent)}}.offline,.pending{{color:#f2d394}}.revoked{{color:#ffb5a9}}
+.inventory summary{{cursor:pointer;color:var(--accent)}}.inventory p{{margin:8px 0;white-space:normal}}
 .timeline{{width:100%;border-collapse:separate;border-spacing:3px;letter-spacing:0}}
 .timeline th,.timeline td{{border:0;padding:2px 1px}}.timeline thead th{{text-align:center;font-size:11px}}
 .timeline thead th:first-child{{text-align:left}}
@@ -478,7 +586,7 @@ padding:2px 8px;font-size:12px}}.online{{color:var(--accent)}}.offline,.pending{
 .sr-only{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
 @media(max-width:500px){{dl{{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}}
 dl div{{display:flex;flex-direction:column;justify-content:space-between;padding:10px}}dt{{font-size:12px}}dd{{font-size:24px}}}}
-</style><main><header><div><p>MojaTinySec</p><h1>Fleet Guard</h1></div><a href="{path}">Refresh</a></header>
+</style><main><header><div><p>Coordinator {esc(VERSION)} · Fleet v{PROTOCOL}</p><h1>Fleet Guard</h1></div><a href="{path}">Refresh</a></header>
 <dl><div><dt>Probes online</dt><dd>{online} <small>/ {active_probes}</small></dd></div>
 <div><dt>Active quarantines</dt><dd>{data["total"]}</dd></div>
 <div><dt>Probe quorum</dt><dd>{data["quorum"]}</dd></div></dl>{content}</main></html>"""
@@ -664,7 +772,8 @@ class Handler(BaseHTTPRequestHandler):
                 probe, leases, created = sync(self.server.path, authorization[7:], payload, now)
                 for entry in created:
                     audit("fleet_quarantine", **entry)
-                answer = {"server_time": now, "leases": leases, **self.server.reportedip(payload["feed_version"])}
+                answer = {"server_time": now, "leases": leases, "coordinator": identity(),
+                          **self.server.reportedip(payload["feed_version"])}
             self.respond(200, answer)
         except Denied:
             self.respond(403, {"error": "Fleet Guard authorization denied"})
@@ -687,7 +796,8 @@ def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic"):
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
         ensure_history(db)
     with Coordinator(port, path, bind, tls, dashboard_auth) as server:
-        audit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls), dashboard_auth=dashboard_auth)
+        audit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls), dashboard_auth=dashboard_auth,
+              **identity())
         if on_ready:
             on_ready()
         server.serve_forever()
@@ -696,6 +806,12 @@ def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic"):
 class RejectRedirects(HTTPRedirectHandler):
     def redirect_request(self, *_args, **_kwargs):
         return None
+
+
+class RequestRejected(ValueError):
+    def __init__(self, status):
+        super().__init__(f"Fleet Guard coordinator returned HTTP {status}")
+        self.status = status
 
 
 def request(url, path, payload, secret=None):
@@ -708,14 +824,14 @@ def request(url, path, payload, secret=None):
             content = response.read(MAX_RESPONSE + 1)
     except HTTPError as error:
         error.close()
-        raise ValueError(f"Fleet Guard coordinator returned HTTP {error.code}") from None
+        raise RequestRejected(error.code) from None
     if len(content) > MAX_RESPONSE:
         raise ValueError("Fleet Guard response exceeds size limit")
     return json.loads(content)
 
 
 class Probe:
-    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=()):
+    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -723,6 +839,11 @@ class Probe:
         self.parse_feed = parse_feed
         self.audit = audit_log
         self.http_guards = http_guards
+        self.inventory = inventory
+        self.coordinator = None
+        self.coordinator_seen = False
+        self.retry_extensions_at = 0
+        self.legacy_guards = True
         self.inbox = Queue(maxsize=512)
         self.outbox = Queue(maxsize=1)
         self.stopping = Event()
@@ -745,6 +866,43 @@ class Probe:
         except Full:
             return False
 
+    def exchange(self, base, guards):
+        extensions = {}
+        if self.coordinator and self.coordinator["protocol"] == PROTOCOL and time.monotonic() >= self.retry_extensions_at:
+            capabilities = self.coordinator["capabilities"]
+            if self.inventory is not None and PROBE_INFO in capabilities:
+                extensions["probe_info"] = {"identity": identity(), "inventory": self.inventory}
+            if guards is not None and HTTP_GUARDS in capabilities:
+                extensions["http_guards"] = guards
+        elif self.coordinator_seen and self.coordinator is None and self.legacy_guards and guards is not None:
+            extensions["http_guards"] = guards
+        try:
+            response = request(self.url, "/v1/sync", base | extensions, self.secret)
+        except RequestRejected as error:
+            if error.status != 400 or not extensions:
+                raise
+            response = request(self.url, "/v1/sync", base, self.secret)
+            self.retry_extensions_at = time.monotonic() + 60
+            if self.coordinator is None:
+                self.legacy_guards = False
+            self.audit.emit("fleet_optional_sync_rejected", 4, extensions=sorted(extensions))
+        if not isinstance(response, dict):
+            raise ValueError("invalid Fleet Guard sync response")
+        try:
+            coordinator = peer_identity(response.get("coordinator"))
+        except ValueError:
+            coordinator = None
+        if not self.coordinator_seen or self.coordinator != coordinator:
+            self.coordinator_seen = True
+            self.coordinator = coordinator
+            self.retry_extensions_at = 0
+            if coordinator is not None:
+                self.legacy_guards = True
+            self.audit.emit("fleet_coordinator_identified", version=coordinator["version"] if coordinator else None,
+                            protocol=coordinator["protocol"] if coordinator else None,
+                            capabilities=coordinator["capabilities"] if coordinator else [])
+        return response
+
     def run(self):
         pending = []
         version = "" if self.reportedip else None
@@ -761,12 +919,13 @@ class Probe:
             pending = [entry for entry in pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
             try:
                 payload = {"mode": self.mode, "applied": self.applied, "signals": pending, "feed_version": version}
+                guards = None
                 if self.http_guards:
-                    payload["http_guards"], unavailable = http_guard.report_files(self.http_guards)
+                    guards, unavailable = http_guard.report_files(self.http_guards)
                     for path in unavailable - guard_errors:
                         self.audit.emit("http_guard_status_unavailable", 4, path=str(path))
                     guard_errors = unavailable
-                response = request(self.url, "/v1/sync", payload, self.secret)
+                response = self.exchange(payload, guards)
                 pending.clear()
                 stamp = response["server_time"]
                 current = int(time.time())

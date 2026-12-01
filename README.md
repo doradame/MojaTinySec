@@ -71,6 +71,8 @@ Look for `would_ban` and `would_block` events. The starter config ships with geo
 
 Ask the agent to prepare a separate policy candidate when you want to test enforcement. Review the [preview and trial workflow](#preview-and-apply-a-policy) before doing so. See the [agent setup guide](docs/agent-install.md) for skill discovery, additional prompts, and compatibility details.
 
+On an existing VPS, ask the same skill to check for updates, install them with the current deployment settings, and demonstrate the features available on that host. [Agent-assisted upgrades](docs/agent-install.md#example-prompts)
+
 ## Preview and apply a policy
 
 Copy the installed configuration. Edit the copy and set its `mode` to `enforce` when you are ready for a live trial.

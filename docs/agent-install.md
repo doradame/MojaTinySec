@@ -1,6 +1,6 @@
 # Install with an agent
 
-MojaTinySec includes a repository-scoped [Agent Skill](../.agents/skills/mojatinysec-install/SKILL.md) that guides installation, proxy log configuration, and policy rollout. It uses the existing installer and CLI. The same skill is available to all three supported harnesses through their project discovery paths.
+MojaTinySec includes a repository-scoped [Agent Skill](../.agents/skills/mojatinysec-install/SKILL.md) that guides installation, upgrades, proxy log configuration, and policy rollout. It uses the existing installer and CLI. The same skill is available to all three supported harnesses through their project discovery paths.
 
 Open a local checkout of [doradame/MojaTinySec](https://github.com/doradame/MojaTinySec) in the harness, then invoke the skill from the repository.
 
@@ -19,5 +19,8 @@ If a running session does not show the skill yet, start a new session from the c
 - “Prepare and preview an enforcement candidate for my staging listener. Leave the installed policy running.”
 - “Set up ReportedIP and Spamhaus DROP in observation mode. Check the scheduled updates for both.”
 - “Set up a Fleet Guard coordinator on this VPS with Authelia and Resend for the admin dashboard. Use my chosen bind IP, HTTPS port, and hostnames. Tell me where to enter the Resend key locally.”
+- “Check for MojaTinySec and Fleet Guard updates on this VPS. Install any available updates using my current deployment settings, verify both services where present, and show me how to try the new features.”
+
+Start that update prompt from the deployment checkout. The agent checks what is installed, fetches the configured upstream, compares builds, and follows the [upgrade workflow](../.agents/skills/mojatinysec-install/references/upgrade.md) for the host service and coordinator. For an older checkout, ask the agent to read the updated skill from the fetched revision once it is available.
 
 The agent needs shell access to the target to discover its interfaces, listeners, containers, and logs. With only a local checkout, it can draft a candidate and explain what to verify on the VPS. Package installation and systemd changes use the host's normal administrative permissions. Installing the skill itself does not install or start the service.

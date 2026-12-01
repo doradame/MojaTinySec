@@ -73,7 +73,7 @@ sudo mojatinysec http-guard rollback /etc/mojatinysec/http-api.json
 
 ## Report to Fleet Guard
 
-Upgrade the coordinator first. On an enrolled probe, add the paths of its generated includes to the existing `fleet` object, then restart the probe with the validated configuration.
+Use a coordinator that supports HTTP guard reports. On an enrolled probe, add the paths of its generated includes to the existing `fleet` object, then restart the probe with the validated configuration.
 
 ```json
 {

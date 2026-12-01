@@ -1,12 +1,14 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, temporary HTTP guards, reputation feeds, ingress trials, Fleet Guard HTTPS and probe enrollment, or an admin dashboard with Authelia and Resend.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, and Fleet Guard coordinators or probes, including Authelia and Resend.
 ---
 
 # Install MojaTinySec
 
 Use the MojaTinySec checkout containing `install.sh`, `mojatinysec.py`, and `examples/config.json`. Read the [quick start](../../../README.md) for installation, the [logging guide](../../../docs/logging.md) for the selected proxy, and the [operations guide](../../../docs/operations.md) for a live trial or rollback.
+
+For a request to check for updates, install them, or demonstrate new features, follow [Upgrade an existing deployment](references/upgrade.md). It covers both the host service and Fleet Guard, and links to the workflows for new capabilities.
 
 ## Inspect the target
 
@@ -35,3 +37,4 @@ Use the MojaTinySec checkout containing `install.sh`, `mojatinysec.py`, and `exa
 - For a new coordinator or an SSO migration, read the [step-by-step coordinator workflow](references/fleet-coordinator.md). Gather DNS access, TLS details, and any SSO inputs up front. The host can run Fleet Guard while DNS is managed elsewhere.
 - Verify the FQDN, certificate chain and port from a probe before enrollment. Generate one named invite on the coordinator and have the operator paste it into the probe's local `fleet join` prompt. Pass the validated origin with `--coordinator`. For authorized automation, transfer the invite directly as a private file and remove it after use. Keep invites, probe tokens, dashboard passwords, certificates and the coordinator database outside the public checkout.
 - Keep new probes in `observe`. Select the existing local rule names that should count as fleet signals, verify both the probe heartbeat and reported mode in the dashboard, and use the regular trial for enforcement. Where Wazuh is present, review its Active Response scope and follow the [coexistence instructions](../../../docs/fleet.md#coexist-with-wazuh).
+- Compare the [coordinator and probe versions, shared capabilities, and monitoring inventory](../../../docs/fleet.md#versions-and-monitoring-inventory). Use heartbeat history and quarantine outcomes when diagnosing a recent interruption. Preview [optional web probe rules](../../../docs/fleet.md#select-and-review-probe-rules) before selecting them for fleet votes.

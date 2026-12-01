@@ -1500,6 +1500,20 @@ class Trial:
     expires_at: float
 
 
+def fleet_inventory(config, trial=False):
+    sources = [{"name": source.name, "format": source.format, "ingress": source.ingress}
+               for source in sorted(config.sources, key=lambda source: source.name)]
+    direct = {source["name"] for source in sources if source["ingress"] == "direct"}
+    local_rules = sorted(rule.name for rule in config.rules)
+    rules = sorted(rule.name for rule in config.rules if rule.name in config.fleet_rules and direct
+                   and (not rule.sources or direct.intersection(rule.sources)))
+    limit = fleet.MAX_INVENTORY
+    return {"policy_mode": config.mode, "trial": bool(trial), "source_count": len(sources), "sources": sources[:limit],
+            "local_rule_count": len(local_rules), "local_rules": local_rules[:limit],
+            "vote_rule_count": len(rules), "vote_rules": rules[:limit], "reportedip": config.fleet_reportedip,
+            "http_guard_sources": len(config.fleet_http_guards)}
+
+
 class Runtime:
     def __init__(self, config, audit):
         self.config = config
@@ -1537,7 +1551,8 @@ class Runtime:
             self.audit.emit("fleet_credentials_unavailable", 3, detail=error_text(error))
             return
         self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
-                                       fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards)
+                                       fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
+                                       inventory=fleet_inventory(self.config, self.trial))
         self.fleet_probe.start()
 
     def fleet_options(self, config):
@@ -1619,6 +1634,7 @@ class Runtime:
             self.fleet_probe.mode = config.fleet_mode
             self.fleet_probe.applied = 0
             self.fleet_probe.http_guards = config.fleet_http_guards
+            self.fleet_probe.inventory = fleet_inventory(config, self.trial)
 
     def command(self, request):
         action = request["action"]
@@ -1698,6 +1714,8 @@ class Runtime:
         self.clear_trial_snapshot()
         marker.unlink()
         self.trial = None
+        if self.fleet_probe:
+            self.fleet_probe.inventory = fleet_inventory(self.config)
         self.recent.clear()
         self.pending.clear()
         self.pending_count.clear()
@@ -2731,6 +2749,7 @@ def fleet_command(args, audit):
 
 def fleet_arguments(commands):
     command = commands.add_parser("fleet", help="coordinate private security probes")
+    command.add_argument("--version", action="version", version=f"MojaTinySec {fleet.VERSION}")
     command.add_argument("--state", type=absolute, default=fleet.STATE, help="coordinator database")
     actions = command.add_subparsers(dest="fleet_action", required=True)
     initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
@@ -2865,6 +2884,7 @@ def http_guard_command(args, audit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"MojaTinySec {fleet.VERSION}")
     parser.add_argument("-c", "--config", default=str(CONFIG_PATH))
     commands = parser.add_subparsers(dest="command", required=True)
     fleet_arguments(commands)

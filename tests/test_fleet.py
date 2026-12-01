@@ -109,6 +109,62 @@ class FleetTests(unittest.TestCase):
         fleet.sync(self.state, node, dict(payload, http_guards=[]), self.now + 5)
         self.assertEqual(fleet.dashboard_data(self.state, self.now + 5)["http_guards"], [])
 
+    def test_inventory_lists_log_sources_and_eligible_fleet_rules(self):
+        config = sec.Config(raw={
+            "sources": [
+                {"name": "edge", "path": "/private/edge.json", "format": "caddy"},
+                {"name": "origin", "path": "/private/origin.json", "format": "json", "ingress": "proxied"},
+            ],
+            "fleet": {"credentials": "/private/key", "rules": ["edge-probe", "origin-probe"],
+                      "reportedip": True, "http_guards": ["/private/nginx.conf"]},
+            "rules": [
+                {"name": "edge-probe", "sources": ["edge"], "paths": ["/.git/config"]},
+                {"name": "origin-probe", "sources": ["origin"], "paths": ["/.git/config"]},
+            ],
+        })
+        inventory = sec.fleet_inventory(config, trial=True)
+        self.assertEqual(inventory["vote_rules"], ["edge-probe"])
+        self.assertEqual(inventory["local_rules"], ["edge-probe", "origin-probe"])
+        self.assertEqual(inventory["source_count"], 2)
+        self.assertTrue(inventory["reportedip"])
+        self.assertEqual(inventory["http_guard_sources"], 1)
+        info = {"identity": fleet.identity(), "inventory": inventory}
+        self.assertNotIn("/private", json.dumps(info))
+        _, node = self.enroll("alpha")
+        payload = {"signals": [], "feed_version": None, "mode": "observe", "applied": 0}
+        fleet.sync(self.state, node, dict(payload, probe_info=info), self.now)
+        data = fleet.dashboard_data(self.state, self.now)
+        self.assertEqual(data["probes"][0]["info"], info)
+        page = fleet.dashboard(data, self.now)
+        for label in (fleet.VERSION, "origin · json · proxied", "edge-probe", "Paused for trial"):
+            self.assertIn(label, page)
+        self.assertIn("origin-probe", page)
+        with self.assertRaises(ValueError):
+            fleet.sync(self.state, node, dict(payload, probe_info={"identity": {"version": "<script>"}}), self.now)
+        fleet.sync(self.state, node, payload, self.now + 1)
+        self.assertIsNone(fleet.dashboard_data(self.state, self.now + 1)["probes"][0]["info"])
+
+    def test_optional_extensions_follow_peer_capabilities_and_retry_legacy(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),
+                            inventory=sec.fleet_inventory(sec.Config(raw={})))
+        base = {"signals": [{"rule": "probe", "ip": "8.8.8.8", "stamp": self.now}],
+                "mode": "observe", "applied": 0, "feed_version": None}
+        meta = {"coordinator": dict(fleet.identity(), capabilities=[fleet.PROBE_INFO])}
+        with patch.object(fleet, "request", side_effect=[meta, meta, fleet.RequestRejected(400), {}, fleet.RequestRejected(400), {}, {}]) as request:
+            probe.exchange(base, [])
+            probe.exchange(base, [])
+            probe.exchange(base, [])
+            probe.exchange(base, [])
+            probe.exchange(base, [])
+        bodies = [call.args[2] for call in request.call_args_list]
+        self.assertEqual(bodies[0], base)
+        self.assertEqual(set(bodies[1]) - set(base), {"probe_info"})
+        self.assertEqual(bodies[2], bodies[1])
+        self.assertEqual(bodies[3], base)
+        self.assertEqual(set(bodies[4]) - set(base), {"http_guards"})
+        self.assertEqual(bodies[5:], [base, base])
+        self.assertIsNone(probe.coordinator)
+
     def test_old_database_migrates_and_keeps_quarantine_outcomes(self):
         _, a = self.enroll("alpha")
         _, b = self.enroll("bravo")
@@ -120,6 +176,7 @@ class FleetTests(unittest.TestCase):
             db.execute("DROP TABLE probe_history")
             db.execute("DROP TABLE quarantine_history")
             db.execute("DROP TABLE http_guard_reports")
+            db.execute("DROP TABLE probe_info_reports")
         self.assertTrue(fleet.release(self.state, released["ip"], self.now + 2))
         revoked = dict(released, ip="2606:4700:4700::1111", stamp=self.now + 122)
         self.send(a, revoked, offset=122)
