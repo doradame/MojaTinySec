@@ -95,6 +95,20 @@ class FleetTests(unittest.TestCase):
         with fleet.database(self.state) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM probe_history").fetchone()[0], 1)
 
+    def test_http_guard_report_is_read_only_and_clears_on_rollback(self):
+        _, node = self.enroll("alpha")
+        guard = {"id": "pause-upload", "host": "api.example.net", "method": "POST",
+                 "path": "/upload", "expires_at": "2027-01-02T03:04:05Z", "proxy": "apache2"}
+        payload = {"signals": [], "feed_version": None, "mode": "observe", "applied": 0}
+        _, leases, decisions = fleet.sync(self.state, node, dict(payload, http_guards=[guard]), self.now)
+        self.assertEqual((leases, decisions), ([], []))
+        page = fleet.dashboard(fleet.dashboard_data(self.state, self.now), self.now)
+        self.assertIn("api.example.net · POST /upload", page)
+        with self.assertRaises(ValueError):
+            fleet.sync(self.state, node, dict(payload, http_guards=[dict(guard, path="/?x=1")]), self.now)
+        fleet.sync(self.state, node, dict(payload, http_guards=[]), self.now + 5)
+        self.assertEqual(fleet.dashboard_data(self.state, self.now + 5)["http_guards"], [])
+
     def test_old_database_migrates_and_keeps_quarantine_outcomes(self):
         _, a = self.enroll("alpha")
         _, b = self.enroll("bravo")
@@ -105,6 +119,7 @@ class FleetTests(unittest.TestCase):
         with fleet.database(self.state) as db:
             db.execute("DROP TABLE probe_history")
             db.execute("DROP TABLE quarantine_history")
+            db.execute("DROP TABLE http_guard_reports")
         self.assertTrue(fleet.release(self.state, released["ip"], self.now + 2))
         revoked = dict(released, ip="2606:4700:4700::1111", stamp=self.now + 122)
         self.send(a, revoked, offset=122)

@@ -23,7 +23,7 @@ fi
 
 install -d -m 0755 /usr/local/sbin /etc/systemd/system
 install -d -m 0750 /etc/mojatinysec /usr/local/share/mojatinysec
-install -m 0644 mojatinysec_fleet.py /usr/local/sbin/mojatinysec_fleet.py
+install -m 0644 mojatinysec_fleet.py mojatinysec_http.py /usr/local/sbin/
 install -m 0755 mojatinysec.py /usr/local/sbin/mojatinysec
 install -m 0755 examples/update-abuseipdb /usr/local/sbin/mojatinysec-update-abuseipdb
 install -m 0644 examples/mojatinysec.service /etc/systemd/system/mojatinysec.service

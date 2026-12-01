@@ -101,6 +101,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
 | [Fleet Guard](docs/fleet.md) | Private fleet quarantines, probe enrollment, HTTPS dashboard, and Wazuh coexistence |
 | [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor admin sign-in and email verification for authenticator enrollment |
+| [Temporary HTTP guards](docs/http-guard.md) | Preview and pause one HTTP operation on Caddy, Nginx, or Apache until a UTC expiry |
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |

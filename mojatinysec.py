@@ -42,6 +42,7 @@ import zipfile
 import zlib
 
 import mojatinysec_fleet as fleet
+import mojatinysec_http as http_guard
 
 TABLE = "inet mojatinysec"
 CHAINS = {"ingress": ("prerouting", -110), "publish_lock": ("forward", -10)}
@@ -280,11 +281,14 @@ class Config:
         if self.graylog:
             strings([self.graylog["host"]])
             integer(self.graylog.get("port", 12201), 1, 65535)
-        options = settings(config.get("fleet", {}), "credentials mode rules reportedip")
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
         self.fleet_reportedip = options.get("reportedip", False)
+        self.fleet_http_guards = tuple(map(absolute, strings(options.get("http_guards", []))))
+        if len(set(self.fleet_http_guards)) != len(self.fleet_http_guards) or len(self.fleet_http_guards) > http_guard.MAX_GUARDS:
+            raise ValueError("fleet.http_guards must list up to eight distinct snippet paths")
         if type(self.fleet_reportedip) is not bool or self.fleet_rules - {rule.name for rule in self.rules}:
             raise ValueError("fleet.reportedip must be boolean and fleet.rules must name existing rules")
         if self.fleet_mode == "enforce" and (self.mode != "enforce" or not self.interfaces or not any(self.ports.values())):
@@ -1533,7 +1537,7 @@ class Runtime:
             self.audit.emit("fleet_credentials_unavailable", 3, detail=error_text(error))
             return
         self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
-                                       fleet_reportedip, self.audit)
+                                       fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards)
         self.fleet_probe.start()
 
     def fleet_options(self, config):
@@ -1614,6 +1618,7 @@ class Runtime:
         elif self.fleet_probe:
             self.fleet_probe.mode = config.fleet_mode
             self.fleet_probe.applied = 0
+            self.fleet_probe.http_guards = config.fleet_http_guards
 
     def command(self, request):
         action = request["action"]
@@ -2000,6 +2005,29 @@ class Simulation:
                 "rule_hits": self.activity, "unique_client_ingresses": len(self.decisions)}
 
 
+def preview_log(source, now, minutes, budget):
+    counts = Counter()
+    fd = os.open(source.path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("source is not a regular file")
+        size = file.seek(0, os.SEEK_END)
+        file.seek(max(0, size - budget))
+        snapshot = io.BytesIO(file.read(budget))
+    if size > budget:
+        snapshot.readline()
+    events = []
+    for line in limited_lines(snapshot):
+        if not line.endswith(b"\n") and snapshot.tell() == snapshot.getbuffer().nbytes:
+            counts[(source.name, "partial_line")] += 1
+            continue
+        event = parse_event(source, line, counts)
+        if event and now - minutes * 60 <= event.stamp <= now:
+            events.append(event)
+    return events, {"events": len(events), "tail_limited": size > budget,
+                    "input_issues": {name: count for (_, name), count in counts.items()}}
+
+
 def preview(current, candidate, minutes, limit):
     now = time.time()
     peers = local_addresses()
@@ -2013,30 +2041,10 @@ def preview(current, candidate, minutes, limit):
     for (path, format_name, ingress), consumers in sources.items():
         source = consumers[0][1]
         label = f"{path} ({format_name}, {ingress})"
-        counts = Counter()
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            with os.fdopen(fd, "rb") as file:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise ValueError("source is not a regular file")
-                size = file.seek(0, os.SEEK_END)
-                # Bound the total snapshot and drop the first partial line.
-                budget = min(4 << 20, (32 << 20) // len(sources))
-                file.seek(max(0, size - budget))
-                snapshot = io.BytesIO(file.read(budget))
-                if size > budget:
-                    snapshot.readline()
-                rows = []
-                for line in limited_lines(snapshot):
-                    if not line.endswith(b"\n") and snapshot.tell() == snapshot.getbuffer().nbytes:
-                        counts[(source.name, "partial_line")] += 1
-                        continue
-                    event = parse_event(source, line, counts)
-                    if event and now - minutes * 60 <= event.stamp <= now:
-                        rows.append((event, consumers))
-                stats[label] = {"events": len(rows), "tail_limited": size > budget,
-                                "input_issues": {name: count for (_, name), count in counts.items()}}
-                events.extend(rows)
+            budget = min(4 << 20, (32 << 20) // len(sources))
+            rows, stats[label] = preview_log(source, now, minutes, budget)
+            events.extend((event, consumers) for event in rows)
         except (OSError, ValueError) as error:
             stats[label] = {"error": error_text(error)}
     for event, consumers in sorted(events, key=lambda row: row[0].stamp):
@@ -2752,11 +2760,115 @@ def fleet_arguments(commands):
     join.add_argument("--coordinator", help="check the invitation against this HTTPS origin before joining")
 
 
+def http_guard_arguments(commands):
+    command = commands.add_parser("http-guard", help="review and apply a temporary HTTP request guard")
+    actions = command.add_subparsers(dest="guard_action", required=True)
+    preview = actions.add_parser("preview", help="count matching requests in recent access logs")
+    preview.add_argument("policy", type=Path)
+    preview.add_argument("--source", action="append", default=[], help="select a configured log source")
+    preview.add_argument("--minutes", type=int, default=60)
+    for action, help_text in (("init", "create the inactive proxy include"), ("status", "inspect the proxy include"),
+                              ("apply", "validate and reload with an approved guard"),
+                              ("rollback", "validate and reload without the guard")):
+        parser = actions.add_parser(action, help=help_text)
+        parser.add_argument("target", type=Path)
+        if action == "apply":
+            parser.add_argument("policy", type=Path)
+
+
+def http_guard_preview(config, guard, sources, minutes):
+    selected = [source for source in config.sources if not sources or source.name in sources]
+    if not selected or set(sources) - {source.name for source in selected}:
+        raise ValueError("select at least one configured HTTP access log source")
+    report = {}
+    now = time.time()
+    budget = min(4 << 20, (32 << 20) // len(selected))
+    for source in selected:
+        try:
+            events, summary = preview_log(source, now, minutes, budget)
+            statuses = Counter(event.status for event in events if guard.matches(event.host, event.method, event.path))
+            report[source.name] = {**summary, "matches": sum(statuses.values()), "matched_statuses": dict(sorted(statuses.items()))}
+        except (OSError, ValueError) as error:
+            report[source.name] = {"error": error_text(error)}
+    return {"guard": guard.id, "host": guard.host, "method": guard.method, "path": guard.path,
+            "window_minutes": minutes, "sources": report}
+
+
+def write_guard_file(path, content):
+    with atomic_writer(path, 0o644) as file:
+        file.write(content)
+
+
+def reload_http_guard(target, previous, content, audit):
+    reload_started = False
+    try:
+        write_guard_file(target.snippet, content)
+        local_command(*target.check)
+        reload_started = True
+        local_command(*target.reload)
+    except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+        write_guard_file(target.snippet, previous)
+        if reload_started:
+            try:
+                local_command(*target.check)
+                local_command(*target.reload)
+            except (OSError, subprocess.SubprocessError) as error:
+                audit.emit("http_guard_restore_reload_failed", 3, proxy=target.proxy, host=target.host,
+                           detail=error_text(error))
+                raise ValueError("guard include restored on disk; verify the running proxy and reload it") from error
+        audit.emit("http_guard_include_restored", 4, proxy=target.proxy, host=target.host)
+        raise
+
+
+def http_guard_command(args, audit):
+    guard = None
+    if args.guard_action in ("preview", "apply"):
+        guard = http_guard.Guard.parse(json.loads(http_guard.read_file(args.policy)))
+    if args.guard_action == "preview":
+        print(json.dumps(http_guard_preview(Config(args.config), guard, args.source,
+                                           integer(args.minutes, 1, 1440)), indent=2))
+        return 0
+    target = http_guard.Target.load(args.target)
+    lock_path = target.directory / ".http-guard.lock"
+    with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.guard_action == "init" and not target.snippet.exists():
+            content, _ = http_guard.render(None, target.proxy)
+            write_guard_file(target.snippet, content)
+        previous = http_guard.read_file(target.snippet)
+        current = http_guard.snippet_report(previous)
+        if current and (current[0]["host"], current[0]["proxy"]) != (target.host, target.proxy):
+            raise ValueError("the existing guard include belongs to a different target")
+        if args.guard_action in ("status", "init"):
+            state = "inactive"
+            if current:
+                state = "expired" if http_guard.expiry_epoch(current[0]["expires_at"]) <= time.time() else "configured"
+            print(json.dumps({"proxy": target.proxy, "host": target.host, "snippet": str(target.snippet),
+                              "state": state, "configured": current}, indent=2))
+            return 0
+        if guard:
+            remaining = http_guard.expiry_epoch(guard.expires_at) - time.time()
+            if guard.host != target.host or not 0 < remaining <= http_guard.MAX_LIFETIME:
+                raise ValueError("guard must match the target hostname and expire within the next 24 hours")
+        content, assets = http_guard.render(guard, target.proxy, target.proxy_directory)
+        for name, script in assets.items():
+            path = target.directory / name
+            if not path.exists():
+                write_guard_file(path, script)
+            elif http_guard.read_file(path) != script:
+                raise ValueError(f"generated guard asset differs from the existing {name}")
+        reload_http_guard(target, previous, content, audit)
+        audit.emit("http_guard_reloaded", proxy=target.proxy, host=target.host,
+                   configured=http_guard.snippet_report(content))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-c", "--config", default=str(CONFIG_PATH))
     commands = parser.add_subparsers(dest="command", required=True)
     fleet_arguments(commands)
+    http_guard_arguments(commands)
     commands.add_parser("check", help="validate configuration and local data")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
@@ -2802,6 +2914,8 @@ def main():
     try:
         if args.command == "fleet":
             return fleet_command(args, audit)
+        if args.command == "http-guard":
+            return http_guard_command(args, audit)
         if args.command == "setup":
             return setup(Path(args.config), args.output, args.inventory, args.docker_socket,
                          args.proposal, args.publish_lock)

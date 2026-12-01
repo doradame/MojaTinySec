@@ -4,6 +4,8 @@ Fleet Guard correlates selected log-triggered rules across MojaTinySec probes. T
 
 The read-only coordinator dashboard shows probe health, last sync, mode, applied quarantine counts, and the witnesses behind a decision. Switch between the 24-hour and 7-day views for heartbeat and quarantine history. Enrollment, revocation, and release use the coordinator CLI.
 
+An enrolled probe can report its locally configured [temporary HTTP guards](http-guard.md), including the exact request scope, revision, and expiry.
+
 Heartbeat history keeps one sample per probe per five-minute interval, with the most recently reported mode and applied count in that interval. Blank intervals indicate that the coordinator received no heartbeat. The history includes expired quarantines, manual releases, and withdrawals after a probe is revoked. During probe sync, SQLite prunes samples and quarantines older than seven days and caps the quarantine history at 8,192 records. The dashboard displays the latest 100 ended quarantines for the selected range. On upgrade, the coordinator adds the history tables to the existing database and imports the leases still stored there. Heartbeat history starts with the first sync after upgrade.
 
 For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).

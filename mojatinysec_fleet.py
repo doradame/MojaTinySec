@@ -25,6 +25,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import mojatinysec_http as http_guard
+
 
 STATE = Path("/var/lib/mojatinysec-fleet/fleet.sqlite3")
 REPORTEDIP_NAME = "reportedip-reputation.csv"
@@ -136,6 +138,7 @@ HISTORY_SCHEMA = (
 
 
 def ensure_history(db):
+    db.execute("CREATE TABLE IF NOT EXISTS http_guard_reports (probe TEXT PRIMARY KEY, guards TEXT NOT NULL)")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='probe_history'").fetchone():
         return
     for statement in HISTORY_SCHEMA:
@@ -244,6 +247,7 @@ def revoke(path, probe, now=None):
         ensure_history(db)
         db.execute("DELETE FROM invites WHERE name=?", (probe,))
         db.execute("DELETE FROM signals WHERE probe=?", (probe,))
+        db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>?", (now,))
         retract = [(row["ip"], row["created"]) for row in leases
                    if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
@@ -267,7 +271,7 @@ def release(path, ip, now=None):
 
 
 def validated_sync(payload, now):
-    if (not isinstance(payload, dict) or set(payload) != {"signals", "mode", "applied", "feed_version"}
+    if (not isinstance(payload, dict) or set(payload) - {"http_guards"} != {"signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
             or not isinstance(payload["signals"], list) or len(payload["signals"]) > MAX_SIGNALS
@@ -281,12 +285,12 @@ def validated_sync(payload, now):
         ip, rule, stamp = public_ip(event["ip"]), name(event["rule"]), event["stamp"]
         if now - SIGNAL_LIFETIME <= stamp <= now + 30:
             events.append((ip, rule, min(now, stamp)))
-    return events
+    return events, http_guard.validate_report(payload.get("http_guards", []))
 
 
 def sync(path, node_token, payload, now):
     digest = hash_token(token(node_token))
-    events = validated_sync(payload, now)
+    events, guards = validated_sync(payload, now)
     with database(path) as db:
         db.execute("BEGIN IMMEDIATE")
         probe = db.execute("SELECT name FROM probes WHERE token=? AND revoked=0", (digest,)).fetchone()
@@ -294,6 +298,11 @@ def sync(path, node_token, payload, now):
             raise Denied("probe is not authorized")
         probe = probe["name"]
         db.execute("UPDATE probes SET seen=?, mode=?, applied=? WHERE name=?", (now, payload["mode"], payload["applied"], probe))
+        if guards:
+            db.execute("INSERT INTO http_guard_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET guards=excluded.guards "
+                       "WHERE guards!=excluded.guards", (probe, json.dumps(guards, sort_keys=True)))
+        else:
+            db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         db.execute("INSERT INTO probe_history (bucket,probe,mode,applied) VALUES (?,?,?,?) "
                    "ON CONFLICT(bucket,probe) DO UPDATE SET mode=excluded.mode, applied=excluded.applied "
                    "WHERE mode!=excluded.mode OR applied!=excluded.applied",
@@ -365,8 +374,12 @@ def dashboard_data(path, now, days=1):
             "FROM quarantine_history WHERE (ended IS NOT NULL OR expires<=?) AND expires>=? AND "
             "COALESCE(ended,expires)>=? ORDER BY finished DESC,id DESC LIMIT 100",
             (now, now - HISTORY_SECONDS, first))]
+        guards = [(row["probe"], row["seen"], guard) for row in db.execute(
+            "SELECT probe,seen,guards FROM http_guard_reports JOIN probes ON probe=name "
+            "WHERE revoked=0 ORDER BY probe") for guard in json.loads(row["guards"])]
     return {"probes": probes, "leases": active, "signals": signals, "total": total, "days": days,
-            "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived, **meta}
+            "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived,
+            "http_guards": guards, **meta}
 
 
 def dashboard(data, now):
@@ -411,10 +424,19 @@ def dashboard(data, now):
                for row in data["archived"]]
     signals = [(clock(row["seen"]), esc(row["probe"]), address_cell(row), esc(row["rule"]))
                for row in data["signals"]]
+    guards = []
+    for probe, seen, detail in data["http_guards"]:
+        expiry = http_guard.expiry_epoch(detail["expires_at"])
+        state = "Expired" if expiry <= now else "Last report stale" if seen < now - ONLINE_AGE else "Configured"
+        revision = hashlib.sha256(json.dumps(detail, sort_keys=True).encode()).hexdigest()[:10]
+        guards.append((esc(probe), esc(detail["proxy"]), esc(detail["id"]), f"<code>{revision}</code>",
+                       esc(f'{detail["host"]} · {detail["method"]} {detail["path"]}'), state, clock(expiry)))
     path = "/" if data["days"] == 1 else "/?range=7d"
     content = dashboard_heartbeats(data, now)
     content += table("Probes", ("Probe", "Status", "Mode", "Last sync UTC", "Fleet bans applied"),
                     probes, "No probes enrolled.")
+    content += table("Temporary HTTP guards", ("Probe", "Proxy", "Guard", "Revision", "Request", "Status", "Expires UTC"),
+                     guards, "No HTTP guard configuration reported by probes.")
     content += table("Active quarantines", ("Address", "Confirmed by", "Started UTC", "Expires UTC"),
                      leases, "No active quarantines.")
     content += table("Recent probe signals", ("Time UTC", "Probe", "Address", "Local rule"),
@@ -693,13 +715,14 @@ def request(url, path, payload, secret=None):
 
 
 class Probe:
-    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log):
+    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=()):
         self.url = url
         self.secret = secret
         self.mode = mode
         self.reportedip = reportedip
         self.parse_feed = parse_feed
         self.audit = audit_log
+        self.http_guards = http_guards
         self.inbox = Queue(maxsize=512)
         self.outbox = Queue(maxsize=1)
         self.stopping = Event()
@@ -727,6 +750,7 @@ class Probe:
         version = "" if self.reportedip else None
         feed = {}
         warning_at = 0
+        guard_errors = set()
         while not self.stopping.is_set():
             try:
                 while len(pending) < MAX_SIGNALS:
@@ -736,8 +760,13 @@ class Probe:
             now = int(time.time())
             pending = [entry for entry in pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
             try:
-                response = request(self.url, "/v1/sync", {"mode": self.mode, "applied": self.applied,
-                                   "signals": pending, "feed_version": version}, self.secret)
+                payload = {"mode": self.mode, "applied": self.applied, "signals": pending, "feed_version": version}
+                if self.http_guards:
+                    payload["http_guards"], unavailable = http_guard.report_files(self.http_guards)
+                    for path in unavailable - guard_errors:
+                        self.audit.emit("http_guard_status_unavailable", 4, path=str(path))
+                    guard_errors = unavailable
+                response = request(self.url, "/v1/sync", payload, self.secret)
                 pending.clear()
                 stamp = response["server_time"]
                 current = int(time.time())

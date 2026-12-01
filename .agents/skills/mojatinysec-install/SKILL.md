@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, reputation feeds, ingress trials, Fleet Guard HTTPS and probe enrollment, or an admin dashboard with Authelia and Resend.
+description: Install, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, temporary HTTP guards, reputation feeds, ingress trials, Fleet Guard HTTPS and probe enrollment, or an admin dashboard with Authelia and Resend.
 ---
 
 # Install MojaTinySec
@@ -28,6 +28,7 @@ Use the MojaTinySec checkout containing `install.sh`, `mojatinysec.py`, and `exa
 - For an authorized installation, install missing prerequisites using the system package manager, then run the checked-out `sudo ./install.sh` on the target. It preserves an existing config. Put the validated observation config in `/etc/mojatinysec/config.json` for a fresh deployment. If the request includes starting the service, enable it in observation mode and verify systemd status and the journal. An existing enforcement deployment should keep running with its current policy while you prepare the proposal.
 - For a policy review, run `mojatinysec preview` with a separate candidate and explain which ports, addresses, and observed services may be affected. Enter enforcement only when the user has authorized the concrete target and scope. Use `trial` with the validated candidate, verify reachable and blocked cases from an appropriate client, and confirm only after those checks pass. Roll back a failed trial. If the client-side checks are unavailable, leave the candidate and its unverified checks clear, or let an authorized trial roll back.
 - Report the actual state reached and the commands used. Distinguish a saved candidate, a running observation service, a live trial, and confirmed enforcement.
+- For a temporary request guard on Caddy, Nginx, or Apache, use the [HTTP guard guide](../../../docs/http-guard.md). Verify the intended virtual host, proxy check and reload commands, exact operation, and UTC expiry. Review matching log counts before activation. Test the selected operation and an unaffected operation on the first proxy.
 
 ## Fleet Guard
 
