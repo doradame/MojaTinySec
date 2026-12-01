@@ -51,12 +51,15 @@ Each source supplies a unique `name`, an absolute file `path`, and a `format` of
 | `statuses` | HTTP status codes to match, such as `401` or `403`. |
 | `event` | Exact application event name, such as `login_failed`. |
 | `hits` | Matches needed to trigger the rule. Default 1, range 1–100. |
+| `distinct_paths` | Count different normalized paths toward `hits`. Default `false`. When `true`, configure exact `paths`, omit `prefixes`, and set `hits` between 2 and the number of unique paths. |
 | `window_seconds` | Rolling window when a rule requires multiple hits. Default 60, range 1–3600. |
 | `ban_seconds` | Lifetime of a temporary ban. Default 900, range 1–604800. |
 
 A rule needs at least one path, prefix, status, or event selector. Different selector types are combined with AND. Rules are evaluated in configuration order. The first rule to trigger wins for that event. Counts are maintained per rule, source, and IPv4 address or IPv6 `/64`. Out-of-order events count while they are still inside the current window. An IPv6 trigger bans the entire prefix. This prevents address rotation inside a single subnet from resetting the count, and it can affect other clients that share the subnet. Trusted CIDR exemptions still apply first.
 
 Path matching drops the query string, decodes percent escapes once, collapses repeated slashes, and resolves dot segments. An explicit trailing slash is preserved so that a prefix such as `/admin/` stays distinct from `/admin`.
+
+The [optional web probe rules](../examples/fleet-probe-rules.json) combine distinct paths with specific methods, response codes, and time windows. See the [Fleet Guard rule rollout](fleet.md#select-and-review-probe-rules) for selecting suitable sources and reviewing matches before deployment.
 
 ## Policy precedence
 

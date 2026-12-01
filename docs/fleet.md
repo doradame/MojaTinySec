@@ -2,7 +2,9 @@
 
 Fleet Guard correlates selected log-triggered rules across MojaTinySec probes. The default quorum is two distinct probes in ten minutes. A confirmed public IP is quarantined for 15 minutes and can be dropped on the receiving nodes' configured ingress ports. Each decision applies to one IPv4 or IPv6 address. Existing local allow rules retain precedence.
 
-The coordinator dashboard shows probe health, last sync, observation or enforcement mode, applied quarantine counts, active quarantines with witnesses and expiry, and recent rule matches. The dashboard is read-only. Enrollment, revocation, and release use the coordinator CLI.
+The read-only coordinator dashboard shows probe health, last sync, mode, applied quarantine counts, and the witnesses behind a decision. Switch between the 24-hour and 7-day views for heartbeat and quarantine history. Enrollment, revocation, and release use the coordinator CLI.
+
+Heartbeat history keeps one sample per probe per five-minute interval, with the most recently reported mode and applied count in that interval. Blank intervals indicate that the coordinator received no heartbeat. The history includes expired quarantines, manual releases, and withdrawals after a probe is revoked. During probe sync, SQLite prunes samples and quarantines older than seven days and caps the quarantine history at 8,192 records. The dashboard displays the latest 100 ended quarantines for the selected range. On upgrade, the coordinator adds the history tables to the existing database and imports the leases still stored there. Heartbeat history starts with the first sync after upgrade.
 
 For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).
 
@@ -82,6 +84,14 @@ For a persistent deployment, use a fixed private state directory and supervise t
 Fleet settings live in the same policy JSON. The coordinator receives the IP, rule name, and observation time from explicitly selected rules on direct-ingress logs. Feed matches, Wazuh alerts, proxied sources, and trial events stay out of fleet votes. A probe in `observe` can still vote when its operator has selected fleet rules. On the receiver, `fleet.mode: "observe"` logs matches without adding fleet firewall rules. Use a normal policy trial with `fleet.mode` and the main `mode` both set to `enforce` to test activation. The nftables timeouts still expire when the coordinator is unreachable.
 
 Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token and retract its active quarantines. Use `fleet release IP` to end a specific quarantine and clear its recorded votes. Connected probes reconcile with the coordinator on their next sync. Keep abandoned local probe credentials protected until removed.
+
+## Select and review probe rules
+
+The [optional web probe rules](../examples/fleet-probe-rules.json) cover secret files, repository metadata, database admin tools, WordPress files, and management endpoints. A rule requires two or three different exact paths in 90 seconds from the same IPv4 address or IPv6 /64, on the same log source. It counts only GET or HEAD requests that returned 403 or 404. One mistyped URL, repeated requests to a single path, and generic login failures alone do not satisfy these rules.
+
+Copy the relevant entries into the `rules` array of a candidate configuration and add `sources` with the names of the access logs you reviewed. Select families for endpoints that should be absent on those sites. For example, use the WordPress rule on a site without WordPress. If one log covers sites with different applications, use separate logs or choose families absent on all those sites. Exempt the addresses of authorized security scanners when appropriate.
+
+Run `mojatinysec -c /etc/mojatinysec/proposed.json check` and `mojatinysec preview /etc/mojatinysec/proposed.json` against representative access logs. Review the matching client addresses, sources, and rules before putting the candidate into enforcement or adding its names to `fleet.rules`. A probe in observation mode can still vote on rules named in `fleet.rules`, so leave the new names out of that list during review. A vote from one probe still has to meet the coordinator's quorum with other probes before a quarantine is issued.
 
 ## Reputation data
 

@@ -184,6 +184,7 @@ class Rule:
     hits: int
     window: int
     duration: int
+    distinct_paths: bool = False
 
 
 class Config:
@@ -227,7 +228,7 @@ class Config:
             raise ValueError("source names and paths must be unique")
         self.rules = []
         for item in items(config.get("rules", [])):
-            rule = settings(item, "name sources paths prefixes methods statuses event hits window_seconds ban_seconds")
+            rule = settings(item, "name sources paths prefixes methods statuses event hits window_seconds ban_seconds distinct_paths")
             name = strings([rule["name"]], IDENTIFIER)[0]
             sources = strings(rule.get("sources", []), IDENTIFIER)
             if set(sources) - names:
@@ -241,11 +242,18 @@ class Config:
             event = strings([rule["event"]], IDENTIFIER)[0] if "event" in rule else None
             if not (paths or prefixes or statuses or event):
                 raise ValueError(f"rule {name} needs paths, prefixes, statuses or event")
-            self.rules.append(Rule(name, sources, tuple(map(normalized_path, paths)),
+            hits = integer(rule.get("hits", 1), 1, 100)
+            distinct_paths = rule.get("distinct_paths", False)
+            paths = tuple(map(normalized_path, paths))
+            if type(distinct_paths) is not bool:
+                raise ValueError(f"distinct_paths must be boolean in rule {name}")
+            if distinct_paths and (prefixes or not 2 <= hits <= len(set(paths))):
+                raise ValueError(f"rule {name} needs at least hits distinct exact paths and no prefixes")
+            self.rules.append(Rule(name, sources, paths,
                                    tuple(map(normalized_path, prefixes)), methods, statuses, event,
-                                   integer(rule.get("hits", 1), 1, 100),
+                                   hits,
                                    integer(rule.get("window_seconds", 60), 1, 3600),
-                                   integer(rule.get("ban_seconds", 900), 1, 604800)))
+                                   integer(rule.get("ban_seconds", 900), 1, 604800), distinct_paths))
         if len({rule.name for rule in self.rules}) != len(self.rules):
             raise ValueError("rule names must be unique")
         geo = settings(config.get("geo", {}), "mode countries database format")
@@ -894,8 +902,13 @@ class Policy:
             if key not in self.history and len(self.history) >= MAX_TRACKED:
                 self.history.popitem(last=False)
                 self.saturated += 1
-            stamps = self.history.setdefault(key, [])
+            stamps = self.history.setdefault(key, {} if rule.distinct_paths else [])
             self.history.move_to_end(key)
+            if rule.distinct_paths:
+                if self.count_distinct_paths(rule, stamps, event):
+                    del self.history[key]
+                    return rule
+                continue
             newest = max(stamps[-1], event.stamp) if stamps else event.stamp
             cutoff = newest - rule.window
             if event.stamp <= cutoff:
@@ -906,6 +919,18 @@ class Policy:
                 del self.history[key]
                 return rule
         return None
+
+    @staticmethod
+    def count_distinct_paths(rule, stamps, event):
+        newest = max(event.stamp, max(stamps.values(), default=0))
+        cutoff = newest - rule.window
+        if event.stamp <= cutoff:
+            return False
+        for path, stamp in list(stamps.items()):
+            if stamp <= cutoff:
+                del stamps[path]
+        stamps[event.path] = max(event.stamp, stamps.get(event.path, 0))
+        return len(stamps) >= rule.hits
 
 
 def limited_lines(file):

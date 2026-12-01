@@ -1,0 +1,52 @@
+[
+  {
+    "name": "secret-file-survey",
+    "paths": ["/.env", "/.env.local", "/.env.production", "/.env.backup"],
+    "methods": ["GET", "HEAD"],
+    "statuses": [403, 404],
+    "hits": 2,
+    "distinct_paths": true,
+    "window_seconds": 90,
+    "ban_seconds": 900
+  },
+  {
+    "name": "repository-metadata-survey",
+    "paths": ["/.git/HEAD", "/.git/index", "/.git/packed-refs", "/.svn/entries", "/.hg/hgrc"],
+    "methods": ["GET", "HEAD"],
+    "statuses": [403, 404],
+    "hits": 2,
+    "distinct_paths": true,
+    "window_seconds": 90,
+    "ban_seconds": 900
+  },
+  {
+    "name": "database-ui-survey",
+    "paths": ["/phpmyadmin/index.php", "/pma/index.php", "/adminer.php"],
+    "methods": ["GET", "HEAD"],
+    "statuses": [403, 404],
+    "hits": 2,
+    "distinct_paths": true,
+    "window_seconds": 90,
+    "ban_seconds": 900
+  },
+  {
+    "name": "wordpress-survey",
+    "paths": ["/wp-login.php", "/xmlrpc.php", "/wp-admin/install.php", "/wp-config.php", "/wp-includes/wlwmanifest.xml"],
+    "methods": ["GET", "HEAD"],
+    "statuses": [403, 404],
+    "hits": 3,
+    "distinct_paths": true,
+    "window_seconds": 90,
+    "ban_seconds": 900
+  },
+  {
+    "name": "management-endpoint-survey",
+    "paths": ["/actuator/env", "/actuator/heapdump", "/actuator/configprops", "/debug/pprof/heap", "/server-status"],
+    "methods": ["GET", "HEAD"],
+    "statuses": [403, 404],
+    "hits": 3,
+    "distinct_paths": true,
+    "window_seconds": 90,
+    "ban_seconds": 900
+  }
+]

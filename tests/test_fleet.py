@@ -77,6 +77,45 @@ class FleetTests(unittest.TestCase):
         _, leases, _ = self.send(b, dict(original, stamp=self.now + 601), offset=601)
         self.assertFalse(leases)
 
+    def test_heartbeat_history_coalesces_retains_mode_and_prunes(self):
+        _, probe = self.enroll("alpha")
+        start = (self.now // 3600 + 1) * 3600
+        payload = {"signals": [], "feed_version": None, "mode": "observe", "applied": 0}
+        fleet.sync(self.state, probe, payload, start)
+        fleet.sync(self.state, probe, dict(payload, mode="enforce", applied=3), start + 5)
+        fleet.sync(self.state, probe, payload, start + 300)
+        data = fleet.dashboard_data(self.state, start + 300)
+        self.assertEqual(data["heartbeats"], {("alpha", start): (2, 1, 3)})
+        self.assertIn("2 of 2 intervals reported", fleet.dashboard(data, start + 300))
+        following_day = start + 86400
+        self.assertNotIn(("alpha", start), fleet.dashboard_data(self.state, following_day)["heartbeats"])
+        self.assertIn(("alpha", start // 86400 * 86400),
+                      fleet.dashboard_data(self.state, following_day, days=7)["heartbeats"])
+        fleet.sync(self.state, probe, payload, start + fleet.HISTORY_SECONDS + 305)
+        with fleet.database(self.state) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM probe_history").fetchone()[0], 1)
+
+    def test_old_database_migrates_and_keeps_quarantine_outcomes(self):
+        _, a = self.enroll("alpha")
+        _, b = self.enroll("bravo")
+        released = {"ip": "8.8.8.8", "rule": "probe", "stamp": self.now}
+        expired = dict(released, ip="8.8.4.4")
+        self.send(a, released, expired)
+        self.send(b, released, expired, offset=1)
+        with fleet.database(self.state) as db:
+            db.execute("DROP TABLE probe_history")
+            db.execute("DROP TABLE quarantine_history")
+        self.assertTrue(fleet.release(self.state, released["ip"], self.now + 2))
+        revoked = dict(released, ip="2606:4700:4700::1111", stamp=self.now + 122)
+        self.send(a, revoked, offset=122)
+        self.send(b, revoked, offset=123)
+        self.assertEqual(fleet.revoke(self.state, "alpha", self.now + 124), 1)
+        data = fleet.dashboard_data(self.state, self.now + 124, days=7)
+        self.assertFalse(data["leases"])
+        self.assertEqual({row["ip"]: row["reason"] for row in data["archived"]},
+                         {released["ip"]: "released", expired["ip"]: "expired", revoked["ip"]: "probe revoked"})
+        self.assertIn("bravo", fleet.dashboard(data, self.now + 124))
+
     def test_join_writes_observe_policy_and_secret_without_exposing_token(self):
         config = self.path / "config.json"
         config.write_text(json.dumps({"rules": [{"name": "probe", "paths": ["/never"]}]}))
@@ -148,8 +187,8 @@ class FleetTests(unittest.TestCase):
                 with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
                     basic = base64.b64encode(f"admin:{self.admin}".encode()).decode()
 
-                    def dashboard_status(*headers):
-                        client.putrequest("GET", "/")
+                    def dashboard_status(*headers, path="/"):
+                        client.putrequest("GET", path)
                         for name, value in headers:
                             client.putheader(name, value)
                         client.endheaders()
@@ -161,6 +200,8 @@ class FleetTests(unittest.TestCase):
                     self.assertEqual(dashboard_status(("Authorization", f"Basic {basic}")), 403)
                     self.assertEqual(dashboard_status(identity, identity), 403)
                     self.assertEqual(dashboard_status(identity), 200)
+                    self.assertEqual(dashboard_status(path="/?range=7d"), 403)
+                    self.assertEqual(dashboard_status(identity, path="/?range=7d"), 200)
             finally:
                 server.shutdown()
                 worker.join()

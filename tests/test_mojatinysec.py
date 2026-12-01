@@ -113,6 +113,30 @@ class MojaTinySecTests(unittest.TestCase):
             rule = policy.match(source, mojatinysec.parse_line(source, line))
             self.assertEqual(rule.name if rule else None, expected)
 
+    def test_optional_probe_rules_require_distinct_denied_paths_in_window(self):
+        pack = Path(__file__).resolve().parents[1] / "examples/fleet-probe-rules.json"
+        rules = json.loads(pack.read_text())
+        config = self.config(rules=rules, allow=["198.51.100.0/24"])
+        source = config.sources[0]
+        policy = mojatinysec.Policy(config)
+        for stamp, path, status, fields in (
+            (100, "/.env", 404, {}),
+            (105, "/.env?refresh=1", 403, {}),
+            (110, "/%2eenv", 404, {}),
+            (123, "/.env.backup", 200, {}),
+            (125, "/.env.backup", 404, {"method": "POST"}),
+            (130, "/.env.production", 404, {"ip": "198.51.100.2", "peer_ip": "198.51.100.2"}),
+            (205, "/.env.production", 404, {}),
+            (115, "/.env.backup", 404, {}),
+            (201, "/wrong-page", 404, {}),
+        ):
+            event = mojatinysec.parse_line(source, self.line(ts=stamp, path=path, status=status, **fields))
+            self.assertIsNone(policy.match(source, event), path)
+        event = mojatinysec.parse_line(source, self.line(ts=202, path="/.env.local", status=403, method="HEAD"))
+        self.assertEqual(policy.match(source, event).name, "secret-file-survey")
+        with self.assertRaisesRegex(ValueError, "distinct exact paths"):
+            self.config(rules=[dict(rules[0], paths=["/.env", "/%2eenv"])])
+
     def test_caddy_legacy_direct_and_current_proxied(self):
         record = {"logger": "http.log.access.edge", "ts": time.time(), "status": 404,
                   "request": {"remote_ip": "::ffff:192.0.2.10", "host": "edge.example",

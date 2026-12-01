@@ -39,6 +39,9 @@ SIGNAL_LIFETIME = 3600
 INVITE_LIFETIME = 600
 SYNC_INTERVAL = 5
 ONLINE_AGE = 30
+HEARTBEAT_BUCKET = 300
+HISTORY_SECONDS = 7 * 86400
+MAX_QUARANTINE_HISTORY = 8192
 ADMIN_PROXY_HEADER = "X-MojaTinySec-Admin"
 ADMIN_IDENTITY = re.compile(r"[A-Za-z0-9_.@+:-]{1,128}")
 
@@ -120,6 +123,26 @@ CREATE TABLE leases (ip TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTE
                      evidence TEXT NOT NULL);
 """
 
+HISTORY_SCHEMA = (
+    """CREATE TABLE probe_history (bucket INTEGER NOT NULL, probe TEXT NOT NULL,
+                                   mode TEXT NOT NULL, applied INTEGER NOT NULL,
+                                   PRIMARY KEY (bucket, probe)) WITHOUT ROWID""",
+    """CREATE TABLE quarantine_history (id INTEGER PRIMARY KEY, ip TEXT NOT NULL,
+                                        created INTEGER NOT NULL, expires INTEGER NOT NULL,
+                                        evidence TEXT NOT NULL, ended INTEGER, reason TEXT)""",
+    "CREATE INDEX quarantine_history_expires ON quarantine_history (expires)",
+    "CREATE INDEX quarantine_history_open ON quarantine_history (ip,created) WHERE ended IS NULL",
+)
+
+
+def ensure_history(db):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='probe_history'").fetchone():
+        return
+    for statement in HISTORY_SCHEMA:
+        db.execute(statement)
+    db.execute("INSERT INTO quarantine_history (ip,created,expires,evidence) "
+               "SELECT ip,created,expires,evidence FROM leases")
+
 
 @contextmanager
 def database(path, *, create=False):
@@ -148,7 +171,9 @@ def initialize(path, url, quorum, window, ttl):
     password = secrets.token_urlsafe(32)
     with database(path, create=True) as db:
         db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
         db.execute("INSERT INTO metadata VALUES (?, ?, ?, ?, ?)", (url, hash_token(password), quorum, window, ttl))
+        ensure_history(db)
     return password
 
 
@@ -216,19 +241,28 @@ def revoke(path, probe, now=None):
         db.execute("BEGIN IMMEDIATE")
         if db.execute("UPDATE probes SET revoked=? WHERE name=? AND revoked=0", (now, name(probe))).rowcount != 1:
             raise ValueError("unknown or already revoked probe")
+        ensure_history(db)
         db.execute("DELETE FROM invites WHERE name=?", (probe,))
         db.execute("DELETE FROM signals WHERE probe=?", (probe,))
-        retract = [(row["ip"],) for row in db.execute("SELECT ip,evidence FROM leases")
+        leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>?", (now,))
+        retract = [(row["ip"], row["created"]) for row in leases
                    if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
-        db.executemany("DELETE FROM leases WHERE ip=?", retract)
+        db.executemany("UPDATE quarantine_history SET ended=?, reason='probe revoked' "
+                       "WHERE ip=? AND created=? AND ended IS NULL",
+                       ((now, ip, created) for ip, created in retract))
+        db.executemany("DELETE FROM leases WHERE ip=? AND created=?", retract)
     return len(retract)
 
 
-def release(path, ip):
+def release(path, ip, now=None):
     ip = public_ip(ip)
+    now = int(time.time()) if now is None else now
     with database(path) as db:
         db.execute("BEGIN IMMEDIATE")
+        ensure_history(db)
         db.execute("DELETE FROM signals WHERE ip=?", (ip,))
+        db.execute("UPDATE quarantine_history SET ended=?, reason='released' WHERE ip=? AND ended IS NULL AND created=("
+                   "SELECT created FROM leases WHERE ip=? AND expires>?)", (now, ip, ip, now))
         return db.execute("DELETE FROM leases WHERE ip=?", (ip,)).rowcount > 0
 
 
@@ -260,6 +294,12 @@ def sync(path, node_token, payload, now):
             raise Denied("probe is not authorized")
         probe = probe["name"]
         db.execute("UPDATE probes SET seen=?, mode=?, applied=? WHERE name=?", (now, payload["mode"], payload["applied"], probe))
+        db.execute("INSERT INTO probe_history (bucket,probe,mode,applied) VALUES (?,?,?,?) "
+                   "ON CONFLICT(bucket,probe) DO UPDATE SET mode=excluded.mode, applied=excluded.applied "
+                   "WHERE mode!=excluded.mode OR applied!=excluded.applied",
+                   (now // HEARTBEAT_BUCKET * HEARTBEAT_BUCKET, probe, payload["mode"], payload["applied"]))
+        db.execute("DELETE FROM probe_history WHERE bucket<?", (now - HISTORY_SECONDS,))
+        db.execute("DELETE FROM quarantine_history WHERE expires<?", (now - HISTORY_SECONDS,))
         db.execute("DELETE FROM signals WHERE seen<?", (now - SIGNAL_LIFETIME,))
         db.execute("DELETE FROM leases WHERE expires<=?", (now,))
         meta = db.execute("SELECT quorum,window,ttl FROM metadata").fetchone()
@@ -281,11 +321,16 @@ def sync(path, node_token, payload, now):
             witnesses = [dict(row) for row in db.execute(
                 "SELECT probe,rule,seen FROM signals WHERE ip=? AND seen>=? ORDER BY seen DESC,probe LIMIT ?",
                 (ip, now - meta["window"], meta["quorum"]))]
-            if len(witnesses) == meta["quorum"] and db.execute(
-                    "INSERT OR IGNORE INTO leases VALUES (?,?,?,?)",
-                    (ip, now, now + meta["ttl"], json.dumps(witnesses))).rowcount:
+            if len(witnesses) != meta["quorum"]:
+                continue
+            lease = (ip, now, now + meta["ttl"], json.dumps(witnesses))
+            if db.execute("INSERT OR IGNORE INTO leases VALUES (?,?,?,?)", lease).rowcount:
                 count += 1
-                created.append({"ip": ip, "expires": now + meta["ttl"], "evidence": witnesses})
+                db.execute("INSERT INTO quarantine_history (ip,created,expires,evidence) VALUES (?,?,?,?)", lease)
+                created.append({"ip": ip, "expires": lease[2], "evidence": witnesses})
+        if created:
+            db.execute("DELETE FROM quarantine_history WHERE id<=(SELECT id FROM quarantine_history "
+                       "ORDER BY id DESC LIMIT 1 OFFSET ?)", (MAX_QUARANTINE_HISTORY,))
         active = [dict(row) for row in db.execute("SELECT ip,expires FROM leases ORDER BY ip")]
     return probe, active, created
 
@@ -294,16 +339,34 @@ def audit(event, **fields):
     print(json.dumps({"event": event, "timestamp": time.time(), **fields}), flush=True)
 
 
-def dashboard_data(path, now):
+def dashboard_data(path, now, days=1):
+    interval = 3600 if days == 1 else 86400
+    columns = 24 if days == 1 else 7
+    first = now // interval * interval - (columns - 1) * interval
+    periods = tuple(range(first, first + columns * interval, interval))
     with database(path) as db:
-        probes = [dict(row) for row in db.execute("SELECT name,seen,mode,applied,revoked FROM probes ORDER BY name LIMIT 256")]
+        db.execute("BEGIN")
+        probes = [dict(row) for row in db.execute("SELECT name,seen,mode,applied,revoked FROM probes "
+                                                 "ORDER BY (revoked!=0),name LIMIT 256")]
         active = [dict(row) for row in db.execute(
             "SELECT ip,created,expires,evidence FROM leases WHERE expires>? ORDER BY created DESC,ip LIMIT 100", (now,))]
         signals = [dict(row) for row in db.execute(
             "SELECT probe,ip,rule,seen FROM signals WHERE seen>=? ORDER BY seen DESC,probe,ip LIMIT 100", (now - SIGNAL_LIFETIME,))]
         total = db.execute("SELECT COUNT(*) FROM leases WHERE expires>?", (now,)).fetchone()[0]
         meta = dict(db.execute("SELECT quorum,window,ttl FROM metadata").fetchone())
-    return {"probes": probes, "leases": active, "signals": signals, "total": total, **meta}
+        heartbeats = {(row["probe"], row["period"]): (row["samples"], row["enforcing"], row["applied"])
+                      for row in db.execute(
+                          "SELECT probe,bucket / ? * ? AS period,COUNT(*) AS samples,"
+                          "SUM(mode='enforce') AS enforcing,MAX(applied) AS applied "
+                          "FROM probe_history WHERE bucket>=? AND bucket<=? GROUP BY probe,period",
+                          (interval, interval, first, now))}
+        archived = [dict(row) for row in db.execute(
+            "SELECT ip,evidence,created,COALESCE(ended,expires) AS finished,COALESCE(reason,'expired') AS reason "
+            "FROM quarantine_history WHERE (ended IS NOT NULL OR expires<=?) AND expires>=? AND "
+            "COALESCE(ended,expires)>=? ORDER BY finished DESC,id DESC LIMIT 100",
+            (now, now - HISTORY_SECONDS, first))]
+    return {"probes": probes, "leases": active, "signals": signals, "total": total, "days": days,
+            "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived, **meta}
 
 
 def dashboard(data, now):
@@ -311,7 +374,10 @@ def dashboard(data, now):
         return html.escape(str(value), quote=True)
 
     def clock(stamp):
-        return datetime.fromtimestamp(stamp, timezone.utc).strftime("%H:%M:%S") if stamp else "—"
+        if not stamp:
+            return "—"
+        moment = datetime.fromtimestamp(stamp, timezone.utc)
+        return f'<time datetime="{moment.isoformat()}">{moment:%b %d, %H:%M:%S}</time>'
 
     def table(title, headings, rows, empty):
         headers = "".join(f"<th scope=col>{esc(value)}</th>" for value in headings)
@@ -320,43 +386,110 @@ def dashboard(data, now):
             entries = f"<tr><td colspan={len(headings)}>{esc(empty)}</td></tr>"
         return f"<section><h2>{esc(title)}</h2><div class=scroll><table><thead><tr>{headers}</tr></thead><tbody>{entries}</tbody></table></div></section>"
 
+    def evidence(row):
+        return "<br>".join(f'{esc(item["probe"])} · {esc(item["rule"])}' for item in json.loads(row["evidence"]))
+
+    def address_cell(row):
+        return f'<code>{esc(row["ip"])}</code>'
+
     probes = []
     online = 0
+    active_probes = 0
     for row in data["probes"]:
-        state = "Revoked" if row["revoked"] else "Online" if row["seen"] >= now - ONLINE_AGE else "Offline"
+        if row["revoked"]:
+            state = "Revoked"
+        elif not row["seen"]:
+            state = "Pending"
+        else:
+            state = "Online" if row["seen"] >= now - ONLINE_AGE else "Offline"
+        active_probes += not row["revoked"]
         online += state == "Online"
         probes.append((esc(row["name"]), f'<span class="state {state.lower()}">{state}</span>',
                        esc(row["mode"]), clock(row["seen"]), esc(row["applied"])))
-    leases = [("<code>" + esc(row["ip"]) + "</code>",
-               "<br>".join(esc(item["probe"]) + " · " + esc(item["rule"]) for item in json.loads(row["evidence"])),
-               clock(row["created"]), clock(row["expires"])) for row in data["leases"]]
-    signals = [(clock(row["seen"]), esc(row["probe"]), "<code>" + esc(row["ip"]) + "</code>", esc(row["rule"]))
+    leases = [(address_cell(row), evidence(row), clock(row["created"]), clock(row["expires"])) for row in data["leases"]]
+    archive = [(address_cell(row), esc(row["reason"].capitalize()), clock(row["created"]), clock(row["finished"]), evidence(row))
+               for row in data["archived"]]
+    signals = [(clock(row["seen"]), esc(row["probe"]), address_cell(row), esc(row["rule"]))
                for row in data["signals"]]
-    content = table("Probes", ("Probe", "Status", "Mode", "Last sync UTC", "Fleet bans applied"),
+    path = "/" if data["days"] == 1 else "/?range=7d"
+    content = dashboard_heartbeats(data, now)
+    content += table("Probes", ("Probe", "Status", "Mode", "Last sync UTC", "Fleet bans applied"),
                     probes, "No probes enrolled.")
     content += table("Active quarantines", ("Address", "Confirmed by", "Started UTC", "Expires UTC"),
                      leases, "No active quarantines.")
     content += table("Recent probe signals", ("Time UTC", "Probe", "Address", "Local rule"),
                      signals, "No probe signals in the last hour.")
+    content += table("Quarantine history", ("Address", "Outcome", "Started UTC", "Ended UTC", "Confirmed by"),
+                     archive, "No quarantines ended in this period.")
     return f"""<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
 <title>Fleet Guard · MojaTinySec</title><style>
-:root{{color-scheme:dark;background:#111418;color:#e5e9ec;font:15px system-ui}}
-body{{margin:0}}main{{max-width:1120px;margin:auto;padding:36px clamp(16px,4vw,44px)}}
-header{{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}}
-h1{{font-size:34px;margin:0;letter-spacing:-.04em}}h2{{font-size:18px;margin:0 0 14px}}
-a{{color:#a3dad1;text-decoration:none;border:1px solid #435259;padding:8px 14px;border-radius:6px}}
-a:focus-visible{{outline:2px solid #a3dad1;outline-offset:4px}}
-header p{{color:#abb6be;margin:5px 0 0}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1px;background:#34414a;
-border:1px solid #34414a;border-radius:8px;overflow:hidden;margin:28px 0}}
-dl div{{background:#1b2229;padding:14px 16px}}dt{{color:#abb6be}}dd{{font-size:24px;margin:3px 0 0;font-variant-numeric:tabular-nums}}
-section{{border:1px solid #34414a;border-radius:8px;background:#1b2229;padding:18px;margin:16px 0}}
-.scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}}
-th,td{{padding:10px 13px 10px 0;border-bottom:1px solid #34414a;vertical-align:top}}tr:last-child td{{border-bottom:0}}
-th{{font-size:13px;color:#abb6be;font-weight:600}}code{{color:#b2e4dc}}
-.online{{color:#a9e4c3}}.offline{{color:#f3ce88}}.revoked{{color:#ffaaa8}}
-</style><main><header><div><h1>Fleet Guard</h1><p>MojaTinySec</p></div><a href="/">Refresh</a></header>
-<dl><div><dt>Probes online</dt><dd>{online}</dd></div><div><dt>Active quarantines</dt><dd>{data["total"]}</dd></div>
-<div><dt>Required confirmations</dt><dd>{data["quorum"]}</dd></div></dl>{content}</main></html>"""
+:root{{color-scheme:dark;--base:#101716;--surface:#182220;--edge:#354541;--muted:#a9bfba;
+--accent:#a9ebd0;background:var(--base);color:#eaf1ee;font:15px system-ui,sans-serif}}
+body{{margin:0}}main{{max-width:1200px;margin:auto;padding:36px clamp(16px,4vw,52px)}}
+header,.section-title{{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}}
+h1{{font-size:clamp(34px,6vw,49px);margin:0;letter-spacing:-.055em;line-height:1.04}}
+h2{{font-size:18px;margin:0 0 14px;letter-spacing:-.02em}}.section-title h2{{margin:0}}
+header p{{color:var(--muted);margin:0 0 7px;font-size:13px;font-weight:600}}
+a{{display:inline-block;color:var(--accent);text-decoration:none;border:1px solid var(--edge);
+padding:8px 13px;border-radius:7px}}a:hover,a[aria-current]{{background:#294439}}
+a:focus-visible,.scroll:focus-visible{{outline:2px solid var(--accent);outline-offset:4px}}
+dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px;margin:27px 0 18px}}
+dl div,section{{border:1px solid var(--edge);border-radius:11px;background:var(--surface)}}
+dl div{{padding:15px 19px}}dt{{color:var(--muted);font-size:13px}}dd{{font-size:29px;font-weight:600;margin:2px 0 0}}
+dd small{{font-size:16px;color:var(--muted);font-weight:400}}dd,time{{font-variant-numeric:tabular-nums}}
+section{{padding:clamp(13px,3vw,21px);margin:14px 0}}.scroll{{overflow-x:auto}}
+table{{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}}
+th,td{{padding:10px 14px 10px 0;border-bottom:1px solid var(--edge);vertical-align:top}}
+tbody tr:last-child>*{{border-bottom:0}}th{{font-size:13px;color:var(--muted);font-weight:600}}
+code{{color:var(--accent)}}.state{{display:inline-block;border:1px solid currentColor;border-radius:99px;
+padding:2px 8px;font-size:12px}}.online{{color:var(--accent)}}.offline,.pending{{color:#f2d394}}.revoked{{color:#ffb5a9}}
+.timeline{{width:100%;border-collapse:separate;border-spacing:3px;letter-spacing:0}}
+.timeline th,.timeline td{{border:0;padding:2px 1px}}.timeline thead th{{text-align:center;font-size:11px}}
+.timeline thead th:first-child{{text-align:left}}
+.timeline tr>:first-child{{position:sticky;left:0;background:var(--surface);z-index:1}}
+.timeline tbody th{{min-width:100px;max-width:200px;overflow:hidden;text-overflow:ellipsis;padding-right:10px}}
+.sample{{position:relative;display:block;min-width:21px;height:20px;border-radius:4px;background:#283330;border:1px solid #374743}}
+.partial{{background:#677952;border-color:#839b66}}.regular{{background:#34795f;border-color:#4d9b7c}}
+.legend{{margin:8px 0 14px;color:var(--muted);font-size:13px}}.legend span{{white-space:nowrap;margin-right:12px}}
+.legend i{{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:4px}}
+.legend .missing{{background:#384944}}
+.sr-only{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
+@media(max-width:500px){{dl{{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}}
+dl div{{display:flex;flex-direction:column;justify-content:space-between;padding:10px}}dt{{font-size:12px}}dd{{font-size:24px}}}}
+</style><main><header><div><p>MojaTinySec</p><h1>Fleet Guard</h1></div><a href="{path}">Refresh</a></header>
+<dl><div><dt>Probes online</dt><dd>{online} <small>/ {active_probes}</small></dd></div>
+<div><dt>Active quarantines</dt><dd>{data["total"]}</dd></div>
+<div><dt>Probe quorum</dt><dd>{data["quorum"]}</dd></div></dl>{content}</main></html>"""
+
+
+def dashboard_heartbeats(data, now):
+    hourly = data["days"] == 1
+    day_link = ' aria-current="page"' if hourly else ""
+    week_link = "" if hourly else ' aria-current="page"'
+    intro = f"""<section><div class=section-title><h2>Probe heartbeat history</h2>
+<nav aria-label="History range"><a href="/"{day_link}>24 hours</a> <a href="/?range=7d"{week_link}>7 days</a></nav></div>"""
+    if not data["heartbeats"]:
+        return intro + '<p class=legend>No probe heartbeat recorded in this period.</p></section>'
+    legend = """<p class=legend>UTC · Five-minute samples &nbsp; <span><i class=regular></i>Complete</span>
+<span><i class=partial></i>Partial</span><span><i class=missing></i>No heartbeat recorded</span></p>"""
+    labels = [datetime.fromtimestamp(period, timezone.utc) for period in data["periods"]]
+    headings = "".join(f'<th scope=col title="{label:%b %d, %H:%M} UTC">{label.strftime("%H" if hourly else "%b %d")}</th>'
+                       for label in labels)
+    rows = []
+    for probe in data["probes"]:
+        label = html.escape(probe["name"], quote=True)
+        cells = []
+        for period in data["periods"]:
+            samples, enforcing, applied = data["heartbeats"].get((probe["name"], period), (0, 0, 0))
+            expected = (min(now, period + data["interval"] - 1) - period) // HEARTBEAT_BUCKET + 1
+            state = "missing" if not samples else "regular" if samples == expected else "partial"
+            title = (f"{samples} of {expected} intervals reported · {enforcing} in enforce mode · "
+                     f"peak fleet bans applied in samples {applied}") if samples else "No heartbeat recorded"
+            cells.append(f'<td title="{title}"><span class="sample {state}"><span class=sr-only>{title}</span></span></td>')
+        rows.append(f'<tr><th scope=row title="{label}">{label}</th>{"".join(cells)}</tr>')
+    return (intro + legend + '<div class=scroll role=region aria-label="Probe history table" tabindex=0>'
+            '<table class=timeline><thead><tr><th scope=col>Probe</th>'
+            + headings + '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div></section>')
 
 
 class Coordinator(ThreadingHTTPServer):
@@ -441,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def do_GET(self):
-        if self.path != "/":
+        if self.path not in ("/", "/?range=7d"):
             self.respond(404, {"error": "not found"})
             return
         if self.server.dashboard_auth == "authelia":
@@ -454,7 +587,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         now = int(time.time())
         try:
-            content = dashboard(dashboard_data(self.server.path, now), now)
+            content = dashboard(dashboard_data(self.server.path, now, days=7 if self.path.endswith("7d") else 1), now)
         except sqlite3.Error:
             self.respond(503, {"error": "coordinator unavailable"})
             return
@@ -528,7 +661,9 @@ def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic"):
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(cert, key)
     with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
+        ensure_history(db)
     with Coordinator(port, path, bind, tls, dashboard_auth) as server:
         audit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls), dashboard_auth=dashboard_auth)
         if on_ready:
