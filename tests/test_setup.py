@@ -48,6 +48,29 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(groups[("tcp", 2022)][0].management)
         self.assertNotIn(("tcp", 5432), groups)
 
+    def test_inventory_accepts_scoped_listener_addresses(self):
+        listeners = (
+            'udp UNCONN 0 0 [fe80::1234]%ens5:546 [::]:* users:(("dhclient",pid=10,fd=3))\n'
+            'tcp LISTEN 0 128 127.0.0.1%lo:8080 0.0.0.0:*\n'
+            'tcp LISTEN 0 128 [::]:8443 [::]:*\n'
+        )
+
+        def command(*args):
+            return {"ss": listeners, "docker": "", "ip": "[]"}[args[0]]
+
+        with patch("mojatinysec.sys.argv", ["mojatinysec", "setup", "--inventory"]), \
+             patch("mojatinysec.local_command", side_effect=command), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            result = mojatinysec.main()
+        self.assertEqual(result, 0, output.getvalue())
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["discovery_errors"], {})
+        self.assertEqual({(row["protocol"], row["port"]): (row["bindings"][0]["bind"], row["suggested"])
+                          for row in report["listeners"]},
+                         {("udp", 546): ("fe80::1234", False),
+                          ("tcp", 8080): ("127.0.0.1", False),
+                          ("tcp", 8443): ("::", True)})
+
     def test_existing_policy_is_preserved_and_repeated_setup_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"

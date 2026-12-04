@@ -2314,7 +2314,8 @@ def host_listeners(output):
             continue
         names = re.findall(r'\("([A-Za-z0-9_.-]+)",pid=', columns[6]) if len(columns) == 7 else []
         owner = next((name for name in names if name in SSH_PROCESSES), names[0] if names else "host listener")
-        yield Listener(columns[0], int(port), bind.strip("[]"), owner)
+        # ss can put the zone identifier after the closing IPv6 bracket.
+        yield Listener(columns[0], int(port), bind.split("%", 1)[0].strip("[]"), owner)
 
 
 def docker_listeners(containers):
