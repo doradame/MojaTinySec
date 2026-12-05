@@ -3,10 +3,13 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from email import policy
+from email.parser import Parser
 import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -29,7 +32,8 @@ def smoke(images, work):
     fleet_url = f"https://{fleet}:{port}"
     portal_url = f"https://{portal}:{port}"
     tls, state, auth_state, auth_private = (work / name for name in ("tls", "fleet", "auth", "private"))
-    for path in (tls, state, auth_state, auth_private):
+    smtp = work / "smtp"
+    for path in (tls, state, auth_state, auth_private, smtp):
         path.mkdir(mode=0o700)
     local_images = {service: f"{images}-{service}:latest" for service in ("gateway", "authelia", "coordinator")}
     subprocess.run(["docker", "image", "inspect", *local_images.values()],
@@ -45,6 +49,21 @@ def smoke(images, work):
     shutil.copyfile(cert, client_ca)
     for name in ("session-secret", "storage-key", "resend-key"):
         (auth_private / name).write_text(secrets.token_hex(32) + "\n")
+    shutil.copyfile(auth_private / "resend-key", smtp / "password")
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+        "-keyout", str(smtp / "key.pem"), "-out", str(smtp / "cert.pem"),
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    auth_certificates = work / "auth-certificates"
+    auth_certificates.mkdir()
+    shutil.copyfile(smtp / "cert.pem", auth_certificates / "fixture.pem")
+    auth_config = work / "authelia.yml"
+    template = Path("examples/fleet-sso/authelia.yml").read_text()
+    if template.count("smtp.resend.com") != 2 or "submissions://smtp.resend.com:465" not in template:
+        raise RuntimeError("The Authelia SMTP configuration changed and the fixture needs review")
+    fixture_config = template.replace("smtp.resend.com:465", "localhost:8465").replace("smtp.resend.com", "localhost")
+    auth_config.write_text("certificates_directory: /fixture-ca\n" + fixture_config)
     credentials = subprocess.check_output([
         "docker", "run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "/app/authelia",
         local_images["authelia"],
@@ -59,16 +78,31 @@ def smoke(images, work):
         }},
     }))
     subprocess.run(["sudo", "-n", "chown", "10001:10001", str(tls), str(tls / "privkey.pem"), str(state)], check=True)
+    subprocess.run(["sudo", "-n", "chown", "-R", "10001:10001", str(smtp)], check=True)
     subprocess.run(["sudo", "-n", "chown", "-R", "10003:10003", str(auth_private), str(auth_state)], check=True)
 
     override = work / "images.json"
-    override.write_text(json.dumps({"services": {
+    services = {
         service: {"image": image, "pull_policy": "never"} for service, image in local_images.items()
-    }}))
+    }
+    services["authelia"]["volumes"] = [
+        f"{auth_config}:/config/configuration.yml:ro", f"{auth_certificates}:/fixture-ca:ro",
+    ]
+    services["smtp"] = {
+        "image": local_images["coordinator"], "pull_policy": "never",
+        "entrypoint": ["python3", "/fixture.py"], "network_mode": "service:authelia",
+        "read_only": True, "cap_drop": ["ALL"],
+        "volumes": [f"{Path(__file__).with_name('fleet-smtp-fixture.py').resolve()}:/fixture.py:ro", f"{smtp}:/smtp"],
+        "healthcheck": {
+            "test": ["CMD-SHELL", "test -f /smtp/ready"],
+            "interval": "2s", "timeout": "5s", "retries": 15,
+        },
+    }
+    override.write_text(json.dumps({"services": services}))
     env = {
         **os.environ,
         "FLEET_FQDN": fleet, "FLEET_AUTH_FQDN": portal, "FLEET_COOKIE_DOMAIN": fleet,
-        "FLEET_MAIL_FROM": "fixture@example.test", "FLEET_BIND_IP": "127.0.0.1",
+        "FLEET_MAIL_FROM": "fleet-verify@example.test", "FLEET_BIND_IP": "127.0.0.1",
         "FLEET_HTTPS_PORT": str(port), "FLEET_CERT_DIR": str(tls), "FLEET_STATE_DIR": str(state),
         "FLEET_AUTH_STATE_DIR": str(auth_state), "FLEET_AUTH_SECRET_DIR": str(auth_private),
         "FLEET_REPORTEDIP": "0",
@@ -81,7 +115,7 @@ def smoke(images, work):
 
     cookies = work / "browser-cookies"
 
-    def request(host, path, *, body=None, auth_header=None, session=False, save_session=False):
+    def request(host, path, *, method=None, body=None, auth_header=None, session=False, save_session=False):
         command = [
             "curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "12",
             "--cacert", str(client_ca), "--resolve", f"{host}:{port}:127.0.0.1",
@@ -89,6 +123,8 @@ def smoke(images, work):
         ]
         if body is not None:
             command += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
+        if method:
+            command += ["--request", method]
         if auth_header is not None:
             command += ["--header", f"@{auth_header}"]
         if session:
@@ -104,7 +140,7 @@ def smoke(images, work):
         return (status == expected and (expected != 302 or f"location: {portal_url}/" in headers.lower())
                 and (expected != 200 or "Fleet Guard" in content))
 
-    def sign_in(key, previous_counter=None):
+    def password_sign_in():
         cookies.unlink(missing_ok=True)
         cookies.touch(mode=0o600)
         status, _, content = request(portal, "/api/firstfactor", body={
@@ -114,6 +150,7 @@ def smoke(images, work):
         if status != 200 or json.loads(content).get("status") != "OK" or not dashboard_status(302, session=True):
             raise RuntimeError("The password did not establish a session requiring a second factor")
 
+    def totp(key, previous_counter=None):
         now = time.time()
         next_slot = (previous_counter + 1) * 30 + 1 if previous_counter is not None else now
         if now % 30 >= 27:
@@ -123,12 +160,47 @@ def smoke(images, work):
         digest = hmac.digest(key, counter.to_bytes(8, "big"), "sha1")
         offset = digest[-1] & 15
         otp = (int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff) % 1000000
+        return f"{otp:06d}", counter
+
+    def sign_in(key, previous_counter):
+        password_sign_in()
+        otp, counter = totp(key, previous_counter)
         status, _, content = request(portal, "/api/secondfactor/totp", body={
-            "token": f"{otp:06d}", "targetURL": fleet_url + "/",
+            "token": otp, "targetURL": fleet_url + "/",
         }, session=True, save_session=True)
         if status != 200 or json.loads(content).get("status") != "OK":
             raise RuntimeError("The dashboard fixture could not complete its second factor")
         return counter
+
+    def register_totp():
+        password_sign_in()
+        elevation = "/api/user/session/elevation"
+        registration = "/api/secondfactor/totp/register"
+
+        def verify(path, method, body, stage):
+            status, _, content = request(portal, path, method=method, body=body, session=True, save_session=True)
+            if status != 200 or json.loads(content).get("status") != "OK":
+                raise RuntimeError(f"Authelia failed {stage} (HTTP {status})")
+            return json.loads(content).get("data")
+
+        verify(elevation, "POST", None, "to send the verification email")
+        delivery = compose("exec", "-T", "smtp", "cat", "/smtp/received.eml", capture=True)
+        message = Parser(policy=policy.default).parsestr(delivery)
+        if message["Subject"] != "[Fleet Guard] Confirm your identity":
+            raise RuntimeError("Unexpected verification email subject")
+        plain = message.get_body(preferencelist=("plain",))
+        code = re.search(r"(?m)^[A-Z0-9]{6,20}$", plain.get_content()) if plain else None
+        if code is None:
+            raise RuntimeError("No confirmation code in the verification email")
+        verify(elevation, "PUT", {"otc": code[0]}, "to verify the emailed code")
+        device = verify(registration, "PUT", {"algorithm": "SHA1", "length": 6, "period": 30},
+                        "to generate the TOTP configuration")
+        seed = parse_qs(urlsplit(device["otpauth_url"]).query)["secret"][0]
+        key = base64.b32decode(seed + "=" * (-len(seed) % 8))
+        otp, counter = totp(key)
+        verify(registration, "POST", {"token": otp}, "to register the TOTP device")
+        print("Authelia completed TOTP enrollment with a code delivered over authenticated SMTP TLS", flush=True)
+        return key, counter
 
     probes = []
     build = identity()
@@ -184,7 +256,7 @@ def smoke(images, work):
         print(f"{phase}: {len(probes)} probe syncs succeeded, slowest {longest:.3f}s.", flush=True)
 
     try:
-        compose("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "90", "authelia")
+        compose("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "90", "authelia", "smtp")
         auth_id = compose("ps", "-q", "authelia", capture=True).strip()
         read_only = subprocess.check_output(
             ["docker", "inspect", "--format", "{{.HostConfig.ReadonlyRootfs}}", auth_id], text=True,
@@ -206,13 +278,9 @@ def smoke(images, work):
             time.sleep(0.5)
         if request(portal, "/")[0] != 200:
             raise RuntimeError("The Authelia login page did not load")
-        compose("exec", "-T", "authelia", "/app/authelia", "storage", "user", "totp", "generate", "fixture", capture=True)
-        uri_output = compose("exec", "-T", "authelia", "/app/authelia", "storage", "user", "totp", "export", "uri",
-                             capture=True)
-        uri = next(value for value in uri_output.split() if value.startswith("otpauth://"))
-        seed = parse_qs(urlsplit(uri).query)["secret"][0]
-        key = base64.b32decode(seed + "=" * (-len(seed) % 8))
-        previous_counter = sign_in(key)
+        key, registration_counter = register_totp()
+        compose("stop", "smtp")
+        previous_counter = sign_in(key, registration_counter)
         for number in range(1, 6):
             enroll(f"legacy-{number}", modern=False)
             enroll(f"current-{number}", modern=True)
