@@ -122,18 +122,22 @@ With the deployed Compose profile and its usual options, run `docker compose -f 
 
 Fleet settings live in the same policy JSON. The coordinator receives the IP, rule name, and observation time from explicitly selected rules on direct-ingress logs. Feed matches, Wazuh alerts, proxied sources, and trial events stay out of fleet votes. A probe in `observe` can still vote when its operator has selected fleet rules. On the receiver, `fleet.mode: "observe"` logs matches without adding fleet firewall rules. Use a normal policy trial with `fleet.mode` and the main `mode` both set to `enforce` to test activation. The nftables timeouts still expire when the coordinator is unreachable.
 
+### Local snapshot limits
+
 Upgraded probes limit the remote policy they accept, including when a legacy coordinator sends it. Existing configuration files inherit these defaults. Override them under `fleet.limits` on each probe when sizing a deployment.
 
 | Key | Default |
 | --- | ---: |
 | `max_quarantines` | 4,096 addresses |
 | `max_quarantine_ttl` | 3,600 seconds per lease |
-| `max_quarantine_changes_per_minute` | 4,096 additions or expiry extensions in a rolling minute, including the first sync |
-| `max_continuous_quarantine` | 86,400 seconds of consecutive lease coverage within a probe process |
+| `max_quarantine_changes_per_minute` | 4,096 additions or expiry extensions in a rolling minute |
+| `max_continuous_quarantine` | 86,400 seconds of consecutive lease coverage |
 | `max_reportedip_ips` | 200,000 addresses |
 | `max_reportedip_changes` | 20,000 changed addresses when replacing a feed that still has active entries |
 
 The TTL limit uses the earlier of the probe's clock and the coordinator timestamp. If a snapshot exceeds a limit, review the `fleet_snapshot_rejected` audit event. The previous accepted entries keep their original expiries, and the other remote snapshot can still be accepted. Local policy and trusted exemptions continue to apply. Tune limits using the existing fleet's size and turnover before rolling out to enforcing probes.
+
+The systemd profiles retain quarantine renewal history under their existing state directories. The rolling-minute budget survives a service restart within the same boot. A still-valid lease keeps its original continuous coverage limit after a restart. The stored budget is used to validate fresh snapshots, and new enforcement starts with a valid sync. Foreground probes without a systemd state directory keep the budget in memory. An invalid budget file emits `fleet_budget_state_unavailable` and pauses Fleet updates for that component while local policy continues.
 
 Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token and retract its active quarantines. Use `fleet release IP` to end a specific quarantine and clear its recorded votes. Connected probes reconcile with the coordinator on their next sync. Keep abandoned local probe credentials protected until removed.
 

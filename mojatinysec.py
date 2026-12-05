@@ -1766,6 +1766,16 @@ def atomic_json(path, value, mode=0o600):
         file.write("\n")
 
 
+def fleet_snapshot_budget(limits, scope):
+    budget = fleet.SnapshotBudget(limits)
+    if scope and (directory := os.environ.get("STATE_DIRECTORY")):
+        identifier = hashlib.sha256(scope.encode()).hexdigest()
+        state = absolute(directory) / f"fleet-budget-{identifier}.json"
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        budget.restore_state(state, lambda content: atomic_json(state, content), boot)
+    return budget
+
+
 class HTTPSFeedRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urlsplit(newurl).scheme != "https":
@@ -2393,6 +2403,11 @@ class Runtime:
             self.audit.emit("fleet_credentials_unavailable", 3, detail=error_text(error))
             return
         try:
+            budget = fleet_snapshot_budget(self.config.fleet_limits, f"probe:{url}")
+        except (OSError, ValueError, RecursionError) as error:
+            self.audit.emit("fleet_budget_state_unavailable", 3, detail=error_text(error))
+            return
+        try:
             proof = fleet.QuorumProof(self.config.fleet_quorum) if self.config.fleet_quorum is not None else None
             if proof and proof.keys and (directory := os.environ.get("STATE_DIRECTORY")):
                 scope = fleet.hash_token(f"{url}/{proof.realm}")
@@ -2406,8 +2421,7 @@ class Runtime:
                             trusted_keys=len(proof.keys), minimum_votes=proof.minimum_votes)
         self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
                                        fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
-                                       inventory=fleet_inventory(self.config, self.trial), limits=self.config.fleet_limits,
-                                       quorum_proof=proof)
+                                       inventory=fleet_inventory(self.config, self.trial), quorum_proof=proof, budget=budget)
         self.fleet_probe.start()
 
     def fleet_options(self, config):
@@ -2919,7 +2933,7 @@ class FirewallRuntime(Runtime):
         self.engine_report_at = 0
         self.engine_generation = fleet.secrets.token_hex(16)
         self.last_engine_unban = None
-        self.engine_fleet_budget = fleet.SnapshotBudget(config.fleet_limits)
+        self.engine_fleet_budget = self.load_engine_fleet_budget(config)
         self.engine_fleet_after = 0
 
     def run(self):
@@ -2933,13 +2947,21 @@ class FirewallRuntime(Runtime):
         # The unprivileged process holds the credentials and owns all Fleet sessions.
         return
 
+    def load_engine_fleet_budget(self, config):
+        try:
+            scope = f"firewall:{config.fleet_credentials}" if config.fleet_credentials else None
+            return fleet_snapshot_budget(config.fleet_limits, scope)
+        except (OSError, ValueError, RecursionError) as error:
+            self.audit.emit("fleet_budget_state_unavailable", 3, detail=error_text(error))
+            return None
+
     def trial_check(self, candidate, data):
         return doctor(candidate, data, self.audit, inspect_sources=False)
 
     def switch(self, config, data, versions):
         if config.fleet_snapshot_settings != self.config.fleet_snapshot_settings:
             self.fleet_snapshot = ({}, {})
-            self.engine_fleet_budget = fleet.SnapshotBudget(config.fleet_limits)
+            self.engine_fleet_budget = self.load_engine_fleet_budget(config)
         super().switch(config, data, versions)
         self.engine_generation = fleet.secrets.token_hex(16)
         self.last_engine_unban = None
@@ -3061,6 +3083,8 @@ class FirewallRuntime(Runtime):
         self.engine_fleet_after = monotonic + 1
         now = int(time.time())
         budget = self.engine_fleet_budget
+        if budget is None:
+            raise ValueError("the local Fleet quarantine budget state is unavailable")
         limits = budget.limits
         leases = self.engine_addresses(raw_leases, now, "quarantines", limits["max_quarantines"],
                                        limits["max_quarantine_ttl"] + 30)

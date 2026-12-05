@@ -43,6 +43,7 @@ MAX_WITNESSES = 10
 MAX_PROOF_LEASES = 128
 MAX_PROOF_HISTORY = 8192
 MAX_PROOF_STATE_BYTES = 2 * 1024 * 1024
+MAX_BUDGET_STATE_BYTES = 512 * 1024
 SIGNATURE = re.compile(r"[0-9a-f]{128}")
 PUBLIC_KEY = re.compile(r"[0-9a-f]{64}")
 MAX_REQUEST = 32 * 1024
@@ -1266,36 +1267,80 @@ class SnapshotBudget:
     def __init__(self, limits):
         self.limits = {name: bounds[0] for name, bounds in LIMITS.items()} | limits
         self.leases = {}
-        self.first_seen = {}
+        self.accepted = {}
         self.changes = deque()
         self.reportedip = {}
+        self.save_state = None
+        self.saved_state = None
+        self.boot_id = None
+
+    def restore_state(self, path, save, boot_id):
+        try:
+            data = json.loads(read_secret(path, MAX_BUDGET_STATE_BYTES))
+        except FileNotFoundError:
+            data = {"boot_id": boot_id, "leases": {}, "changes": []}
+        if not isinstance(data, dict) or set(data) != {"boot_id", "leases", "changes"}:
+            raise ValueError("invalid Fleet quarantine budget state")
+        leases, changes = data["leases"], data["changes"]
+        if (not isinstance(data["boot_id"], str) or not isinstance(leases, dict) or len(leases) > MAX_LEASES
+                or not isinstance(changes, list) or len(changes) > MAX_LEASES):
+            raise ValueError("invalid Fleet quarantine budget state")
+        for ip, period in leases.items():
+            if (public_ip(ip) != ip or not isinstance(period, list) or len(period) != 2
+                    or any(type(stamp) is not int for stamp in period) or not 0 < period[0] < period[1]):
+                raise ValueError("invalid Fleet quarantine budget lease")
+        now = time.monotonic()
+        previous = -1
+        total = 0
+        for row in changes:
+            if (not isinstance(row, list) or len(row) != 2 or type(row[0]) not in (int, float)
+                    or not 0 <= row[0] < float("inf") or row[0] < previous
+                    or boot_id == data["boot_id"] and row[0] > now
+                    or type(row[1]) is not int or not 1 <= row[1] <= MAX_LEASES):
+                raise ValueError("invalid Fleet quarantine budget changes")
+            previous = row[0]
+            total += row[1]
+        if total > MAX_LEASES:
+            raise ValueError("invalid Fleet quarantine budget changes")
+        self.accepted = {ip: tuple(period) for ip, period in leases.items()}
+        self.changes = deque((stamp, count) for stamp, count in changes
+                             if boot_id == data["boot_id"] and stamp > now - 60)
+        self.boot_id = boot_id
+        self.saved_state = data
+        self.save_state = save
 
     def quarantine(self, leases, server_time, now, monotonic, commit=None):
         limits = self.limits
         if len(leases) > limits["max_quarantines"]:
             raise ValueError("quarantine count exceeds the local limit")
         latest_expiry = min(server_time, now) + limits["max_quarantine_ttl"]
-        first_seen = {}
+        accepted = {}
         changed = 0
         for ip, expires in leases.items():
             if expires > latest_expiry:
                 raise ValueError("quarantine TTL exceeds the local limit")
-            previous = self.leases.get(ip, 0)
-            started = self.first_seen[ip] if previous > now else now
+            previous_start, previous = self.accepted.get(ip, (0, 0))
+            started = previous_start if previous > now else now
             if expires > started + limits["max_continuous_quarantine"]:
                 raise ValueError("continuous quarantine exceeds the local limit")
-            first_seen[ip] = started
+            accepted[ip] = (started, expires)
             changed += expires > previous
-        while self.changes and self.changes[0][0] <= monotonic - 60:
-            self.changes.popleft()
-        if changed and changed + sum(count for _, count in self.changes) > limits["max_quarantine_changes_per_minute"]:
+        changes = deque((stamp, count) for stamp, count in self.changes if stamp > monotonic - 60)
+        if changed and changed + sum(count for _, count in changes) > limits["max_quarantine_changes_per_minute"]:
             raise ValueError("quarantine additions and renewals exceed the local rate limit")
         if commit is not None:
             commit()
         if changed:
-            self.changes.append((monotonic, changed))
+            changes.append((monotonic, changed))
+        if self.save_state is not None:
+            state = {"boot_id": self.boot_id, "leases": {ip: list(period) for ip, period in accepted.items()},
+                     "changes": [list(change) for change in changes]}
+            if state != self.saved_state:
+                self.save_state(state)
+                self.saved_state = state
+        self.changes = changes
         self.leases = leases
-        self.first_seen = first_seen
+        self.accepted = accepted
         return leases
 
     def check_reputation(self, feed, now):
@@ -1313,7 +1358,7 @@ class SnapshotBudget:
 
 class Probe:
     def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None,
-                 limits=None, quorum_proof=None):
+                 limits=None, quorum_proof=None, budget=None):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -1323,7 +1368,7 @@ class Probe:
         self.http_guards = http_guards
         self.inventory = inventory
         self.quorum_proof = quorum_proof
-        self.budget = SnapshotBudget(limits or {})
+        self.budget = budget if budget is not None else SnapshotBudget(limits or {})
         self.rejection_at = {}
         self.coordinator = None
         self.coordinator_seen = False
@@ -1485,7 +1530,10 @@ class Probe:
                     if proof_rows is not None:
                         leases = self.accept_quorum(response, leases, proof_rows, stamp, current)
                     else:
-                        leases = self.budget.quarantine(leases, stamp, current, time.monotonic())
+                        with self.proof_state_lock:
+                            if self.stopping.is_set():
+                                return
+                            leases = self.budget.quarantine(leases, stamp, current, time.monotonic())
                 except (OSError, ValueError) as error:
                     self.warn_snapshot_rejected("quarantines", error)
                     leases = self.budget.leases

@@ -63,6 +63,26 @@ class EngineTests(unittest.TestCase):
                 runtime.engine_command({"action": "policy-install", "generation": runtime.engine_generation})
             nft.assert_not_called()
 
+    def test_split_firewall_keeps_renewal_limit_when_its_service_restarts(self):
+        self.config["fleet"] = {"credentials": str(self.root / "probe.json"), "mode": "enforce",
+                                "limits": {"max_continuous_quarantine": 40, "max_quarantine_ttl": 60}}
+        with patch.dict(os.environ, {"STATE_DIRECTORY": str(self.root)}), patch.object(
+                sec.time, "time", return_value=1000), patch.object(sec.time, "monotonic", return_value=100), patch.object(
+                sec, "nft") as nft:
+            original = self.local_dispatch()
+            original.install_engine_fleet({"8.8.8.8": 1030}, {})
+            nft.assert_called_once()
+            nft.reset_mock()
+
+        with patch.dict(os.environ, {"STATE_DIRECTORY": str(self.root)}), patch.object(
+                sec.time, "time", return_value=1010), patch.object(sec.time, "monotonic", return_value=110), patch.object(
+                sec, "nft") as nft:
+            restarted = self.local_dispatch()
+            self.assertEqual(restarted.fleet_snapshot, ({}, {}))
+            with self.assertRaisesRegex(ValueError, "continuous"):
+                restarted.install_engine_fleet({"8.8.8.8": 1041}, {})
+            nft.assert_not_called()
+
     def test_trial_and_recovery_use_privileged_policy_without_opening_logs(self):
         baseline = dict(self.config, mode="observe")
         installed = self.root / "config.json"

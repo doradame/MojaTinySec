@@ -467,6 +467,47 @@ class FleetTests(unittest.TestCase):
         at_receiver_limit = {"8.8.8.8": 1061}
         self.assertEqual(quota.quarantine(at_receiver_limit, 1030, 1001, 1), at_receiver_limit)
 
+    def test_quarantine_budget_restores_limits_without_reactivating_old_leases(self):
+        path = self.path / "fleet-budget.json"
+        limits = {"max_quarantine_ttl": 60, "max_continuous_quarantine": 90,
+                  "max_quarantine_changes_per_minute": 1}
+        original = {"8.8.8.8": 1060}
+
+        def reopen(boot, monotonic):
+            quota = fleet.SnapshotBudget(limits)
+            with patch.object(fleet.time, "monotonic", return_value=monotonic):
+                quota.restore_state(path, lambda state: sec.atomic_json(path, state), boot)
+            return quota
+
+        reopen("same-boot", 100).quarantine(original, 1000, 1000, 100)
+        quota = reopen("same-boot", 105)
+        self.assertEqual(quota.leases, {})
+        with self.assertRaisesRegex(ValueError, "continuous"):
+            quota.quarantine({"8.8.8.8": 1091}, 1040, 1040, 140)
+        with self.assertRaisesRegex(ValueError, "rate limit"):
+            quota.quarantine({"8.8.4.4": 1061}, 1010, 1010, 110)
+        self.assertEqual(quota.leases, {})
+        self.assertEqual(quota.quarantine(original, 1011, 1011, 111), original)
+
+        rebooted = reopen("new-boot", 10)
+        with self.assertRaisesRegex(ValueError, "continuous"):
+            rebooted.quarantine({"8.8.8.8": 1091}, 1040, 1040, 10)
+        replacement = {"8.8.4.4": 1061}
+        self.assertEqual(rebooted.quarantine(replacement, 1040, 1040, 10), replacement)
+
+    def test_quarantine_state_write_failure_keeps_the_accepted_baseline(self):
+        path = self.path / "fleet-budget.json"
+        quota = fleet.SnapshotBudget({"max_quarantine_ttl": 60})
+        quota.restore_state(path, lambda state: sec.atomic_json(path, state), "fixture")
+        original = {"8.8.8.8": 1060}
+        quota.quarantine(original, 1000, 1000, 100)
+        recorded = path.read_bytes()
+        with patch.object(quota, "save_state", side_effect=OSError("state unavailable")):
+            with self.assertRaisesRegex(OSError, "state unavailable"):
+                quota.quarantine({"8.8.8.8": 1061}, 1001, 1001, 101)
+        self.assertEqual(quota.leases, original)
+        self.assertEqual(path.read_bytes(), recorded)
+
     def test_sources_must_be_public_exact_addresses_within_window(self):
         _, a = self.enroll("alpha")
         _, b = self.enroll("beta")

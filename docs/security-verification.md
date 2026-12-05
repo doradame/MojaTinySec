@@ -65,6 +65,8 @@ On Debian 13.8, a TLS-verified coordinator and an installed systemd probe used t
 
 The coordinator then issued a third signed quarantine. The probe reported that its local count limit of two had been exceeded and kept the previously accepted deadlines. The client associated with the third quarantine remained reachable. After the coordinator stopped, the accepted quarantine remained effective until its original 55-second lease ended. The probe stayed on the same systemd process, and the separately imposed local ban still blocked its client. All test HTTP traffic used a private veth with no default route.
 
+A separate Debian 13.8 run restarted an installed enforcing probe while its original lease and rolling-minute budget were still current. Over locally trusted HTTPS, the probe rejected a renewal beyond its continuous limit and a different address beyond its rolling limit. Neither rejected reply installed a quarantine. A subsequent valid reply reapplied the original lease, and its nftables countdown matched the original deadline. Unit tests cover a restart of the isolated firewall broker, a different boot, and a failed checkpoint write. [Local Fleet limits](fleet.md#local-snapshot-limits)
+
 ## Fleet receipt recovery
 
 The loopback HTTPS test used one origin, one coordinator database and a trusted fixture certificate. After learning the current coordinator's receipt capability, the probe kept a pending vote through a connection failure. The coordinator from `df1811a` then received that vote twice. Its database kept one vote per witness and one quarantine, and the probe accepted the valid lease while waiting for a receipt. The restored current coordinator acknowledged the pending batch, and the probe's next sync sent an empty batch.

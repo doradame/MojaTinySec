@@ -24,6 +24,8 @@ When rolling back to a build without signal or signature receipts, check for `fl
 
 Before upgrading enforcing probes to a build with local Fleet snapshot limits, compare the present lease count and turnover with the documented defaults. During the first upgraded probe's sync, check its journal for `fleet_snapshot_rejected` and verify valid quarantines and ReportedIP independently. Match any override to the deployment's expected traffic.
 
+Keep `fleet-budget-*.json` in the existing systemd state directories when upgrading or restarting a probe. These private files contain renewal and rate metadata. If `fleet_budget_state_unavailable` appears, inspect the state file and its ownership before resuming Fleet enforcement. Check lease behavior after rolling back to a build that predates persistent budgets. [Fleet snapshot limits](../../../../docs/fleet.md#local-snapshot-limits)
+
 Treat signed quorum verification as an explicit opt-in after the mixed-version rollout. Preserve existing signing keys and receiver trust settings on subsequent upgrades. During a rollback, keep verifiers on a build that requires valid signatures and verify coordinator support before relying on Fleet enforcement. [Signed quorum rollout](../../../../docs/fleet.md#require-independently-verified-quarantines)
 
 For a host already using the isolated systemd profile, preserve the drop-in, worker account and selected file access grants. Verify both units, the worker's `engine --check`, a new audit event and, for enrolled probes, a fresh Fleet heartbeat. Follow the profile rollback procedure if restoring a build that predates it. [Process isolation](../../../../docs/privilege-separation.md)
