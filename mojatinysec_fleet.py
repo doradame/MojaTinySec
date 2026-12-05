@@ -1317,6 +1317,7 @@ class Probe:
         self.rejection_at = {}
         self.coordinator = None
         self.coordinator_seen = False
+        self.signal_ack_required = False
         self.retry_extensions_at = 0
         self.legacy_guards = True
         self.inbox = Queue(maxsize=512)
@@ -1375,10 +1376,11 @@ class Probe:
             raise ValueError("invalid Fleet Guard sync response")
         if signatures and response.get("vote_signatures_ack") != signal_receipt(signatures):
             raise ValueError("Fleet Guard did not acknowledge the vote signatures")
-        try:
-            coordinator = peer_identity(response.get("coordinator"))
-        except ValueError:
-            coordinator = None
+        coordinator = peer_identity(response["coordinator"]) if "coordinator" in response else None
+        reports_ack = (coordinator is not None and coordinator["protocol"] == PROTOCOL
+                       and SIGNAL_ACK in coordinator["capabilities"])
+        if reports_ack or "signal_ack" in response:
+            self.signal_ack_required = True
         if not self.coordinator_seen or self.coordinator != coordinator:
             self.coordinator_seen = True
             self.coordinator = coordinator
@@ -1415,6 +1417,7 @@ class Probe:
         version = "" if self.reportedip else None
         feed = {}
         warning_at = 0
+        ack_warning_at = 0
         guard_errors = set()
         while not self.stopping.is_set():
             try:
@@ -1423,7 +1426,10 @@ class Probe:
             except Empty:
                 pass
             now = int(time.time())
+            before_expiry = len(pending)
             pending = [entry for entry in pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
+            if expired := before_expiry - len(pending):
+                self.audit.emit("fleet_signals_expired", 4, count=expired)
             try:
                 discovery_only = self.quorum_proof and self.quorum_proof.signer and not self.coordinator_seen
                 signals = [] if discovery_only else pending
@@ -1435,11 +1441,12 @@ class Probe:
                         self.audit.emit("http_guard_status_unavailable", 4, path=str(path))
                     guard_errors = unavailable
                 response = self.exchange(payload, guards)
-                if (self.coordinator and self.coordinator["protocol"] == PROTOCOL
-                        and SIGNAL_ACK in self.coordinator["capabilities"]):
-                    if response.get("signal_ack") != signal_receipt(signals):
-                        raise ValueError("Fleet Guard did not acknowledge the signal batch")
-                    signals.clear()
+                if self.signal_ack_required and signals:
+                    if response.get("signal_ack") == signal_receipt(signals):
+                        signals.clear()
+                    elif (monotonic := time.monotonic()) >= ack_warning_at:
+                        self.audit.emit("fleet_signal_ack_unconfirmed", 4, count=len(signals))
+                        ack_warning_at = monotonic + 60
                 stamp = response["server_time"]
                 current = int(time.time())
                 rows = response["leases"]
@@ -1460,6 +1467,7 @@ class Probe:
                             if ip in proof_rows:
                                 raise ValueError("duplicate Fleet quorum proof")
                             proof_rows[ip] = row
+                valid_snapshot = True
                 try:
                     if proof_rows is not None:
                         leases = self.accept_quorum(response, leases, proof_rows, stamp, current)
@@ -1468,7 +1476,7 @@ class Probe:
                 except (OSError, ValueError) as error:
                     self.warn_snapshot_rejected("quarantines", error)
                     leases = self.budget.leases
-                valid_snapshot = True
+                    valid_snapshot = False
                 if self.reportedip:
                     try:
                         incoming = response["feed_version"]
@@ -1487,7 +1495,7 @@ class Probe:
                     except (ValueError, KeyError, TypeError, csv.Error) as error:
                         self.warn_snapshot_rejected("reportedip", error)
                         valid_snapshot = False
-                if valid_snapshot:
+                if valid_snapshot and not self.signal_ack_required:
                     signals.clear()
                 try:
                     self.outbox.get_nowait()

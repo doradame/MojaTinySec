@@ -323,6 +323,85 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(batches, [batches[0], batches[0], []])
         self.assertEqual(probe.outbox.get_nowait(), ({}, {}))
 
+    def test_missing_ack_does_not_retire_signals_or_prevent_lease_delivery(self):
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
+        batches = []
+        lease_ip = "1.1.1.1"
+        expiry = self.now + 120
+
+        def exchange(_url, _path, payload, _secret):
+            batch = list(payload["signals"])
+            batches.append(batch)
+            reply = {"server_time": self.now, "leases": [{"ip": lease_ip, "expires": expiry}]}
+            match len(batches):
+                case 1:
+                    probe.signal("8.8.8.8", "probe", self.now)
+                    reply.update(coordinator=fleet.identity(), signal_ack=fleet.signal_receipt(batch), leases=[])
+                case 3:
+                    self.assertEqual(probe.outbox.get_nowait(), ({lease_ip: expiry}, {}))
+                    reply["coordinator"] = None
+                case 4:
+                    reply["signal_ack"] = fleet.signal_receipt(batch)
+                case 5:
+                    probe.close()
+            return reply
+
+        with patch.object(fleet, "request", side_effect=exchange), patch.object(probe.stopping, "wait"):
+            probe.run()
+
+        self.assertEqual(len(batches[1]), 1)
+        self.assertEqual(batches, [[], batches[1], batches[1], batches[1], []])
+        audit.emit.assert_any_call("fleet_signal_ack_unconfirmed", 4, count=1)
+
+    def test_initial_legacy_peer_retires_signals_after_accepting_a_snapshot(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),
+                            limits={"max_quarantines": 1})
+        probe.signal("8.8.8.8", "probe", self.now)
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            batches.append(list(payload["signals"]))
+            if len(batches) == 3:
+                probe.close()
+            leases = []
+            if len(batches) == 1:
+                leases = [{"ip": ip, "expires": self.now + 120} for ip in ("1.1.1.1", "8.8.4.4")]
+            return {"server_time": self.now, "leases": leases}
+
+        with patch.object(fleet, "request", side_effect=exchange), patch.object(probe.stopping, "wait"):
+            probe.run()
+
+        self.assertEqual(len(batches[0]), 1)
+        self.assertEqual(batches, [batches[0], batches[0], []])
+
+    def test_unconfirmed_signals_expire_and_report_the_discard(self):
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
+        probe.signal("8.8.8.8", "probe", self.now)
+        clock = self.now
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            nonlocal clock
+            batches.append(list(payload["signals"]))
+            if len(batches) == 1:
+                clock = self.now + fleet.SIGNAL_LIFETIME + 1
+            else:
+                probe.close()
+            return {"coordinator": fleet.identity(), "server_time": clock, "leases": []}
+
+        with (
+            patch.object(fleet, "request", side_effect=exchange),
+            patch.object(probe.stopping, "wait"),
+            patch.object(fleet.time, "time", side_effect=lambda: clock),
+        ):
+            probe.run()
+
+        self.assertEqual(len(batches[0]), 1)
+        self.assertEqual(batches[1], [])
+        audit.emit.assert_any_call("fleet_signals_expired", 4, count=1)
+
     def test_remote_budgets_limit_new_and_renewed_quarantines_and_feed_changes(self):
         quota = fleet.SnapshotBudget({"max_quarantines": 2, "max_quarantine_ttl": 60,
                                       "max_quarantine_changes_per_minute": 2, "max_continuous_quarantine": 90,

@@ -16,7 +16,9 @@ Open **Monitoring** on a probe to see the capabilities shared with the coordinat
 
 Upgrades can be rolled out one node at a time. The first sync uses the original v1 payload. The coordinator advertises its capabilities on the authenticated response, and the probe sends compatible inventory and guard details in later syncs. A probe that uses the original payload displays **Unreported** in the version column and continues to exchange votes and quarantines. Older coordinators continue to handle the original payload. A historical coordinator that already accepts HTTP guard reports can still receive them.
 
-Coordinators advertising signal acknowledgments confirm the exact batch after processing it. Probes that support acknowledgments can retire confirmed signals even when the lease or feed snapshot needs a retry. Probes talking to an earlier coordinator retire the batch after validating its response. Normal timestamp and event expiry checks apply in both cases.
+Coordinators advertising signal acknowledgments confirm the exact batch after processing it. Once a running probe sees that capability or a receipt, it requires a matching receipt to retire a batch. It can still apply a valid lease or feed snapshot while retrying the pending signals. If the first coordinator replies use the earlier protocol, the probe retires signals after accepting a valid snapshot. Look for `fleet_signal_ack_unconfirmed` while a receipt is missing or incorrect, and `fleet_signals_expired` when pending signals reach their existing lifetime limit.
+
+After an intentional rollback to a coordinator without receipts, a probe restart negotiates legacy behavior from the first sync. Pending signals are held in memory. Confirm that voting probes have synced against the outgoing coordinator before a planned restart.
 
 For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).
 

@@ -20,6 +20,8 @@ The bundled SSO profile now builds patched Caddy and Authelia images. Run `docke
 
 Before a coordinator rollback, compare its supported controls with the active deployment. If observers depend on coordinator-side voting restrictions, use a prior build that supports those permissions or arrange equivalent controls for those probes during rollback. Probe-only upgrades keep the coordinator's permission decisions.
 
+When rolling back to a build without signal receipts, check for `fleet_signal_ack_unconfirmed` on voting probes. A probe that has seen receipts continues retrying pending batches while accepting valid snapshots. Confirm that votes have synced before a planned probe restart, which re-establishes the receipt behavior from the first sync. [Version and receipt negotiation](../../../../docs/fleet.md#versions-and-monitoring-inventory)
+
 Before upgrading enforcing probes to a build with local Fleet snapshot limits, compare the present lease count and turnover with the documented defaults. During the first upgraded probe's sync, check its journal for `fleet_snapshot_rejected` and verify valid quarantines and ReportedIP independently. Match any override to the deployment's expected traffic.
 
 Treat signed quorum verification as an explicit opt-in after the mixed-version rollout. Preserve existing signing keys and receiver trust settings on subsequent upgrades. During a rollback, keep verifiers on a build that requires valid signatures and verify coordinator support before relying on Fleet enforcement. [Signed quorum rollout](../../../../docs/fleet.md#require-independently-verified-quarantines)
