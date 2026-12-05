@@ -47,6 +47,8 @@ A separate run replaced the five original-payload fixtures with active clients f
 
 The Debian 13.8 run with the current Compose smoke test completed TOTP enrollment with the one-time code from an actual Authelia verification email. The test substitutes a loopback SMTP receiver for Resend inside Authelia's network namespace. It verifies authenticated delivery over implicit TLS with a locally trusted certificate and checks the synthetic SMTP sender and recipient. With the receiver stopped, the existing admin could sign in before and after restarting Authelia. All 30 probe syncs succeeded, with a maximum sync time of 2.02 seconds. [Compose smoke test](../tests/fleet-compose-smoke.py)
 
+A loopback native TLS run used ten enrolled probes and a concurrent authenticated seven-day dashboard read in each of eight rounds. All 80 syncs succeeded and returned signal receipts. The longest sync took 0.060 seconds and the longest dashboard request took 0.030 seconds on the development host. Separately, simulated admission counters reached the live coordinator poll loop and were logged after the reporting interval without further input. These timings describe the loopback fixture at its tested population. [Fleet availability tests](../tests/test_fleet.py)
+
 ## Fleet quorum and local limits
 
 On Debian 13.8, a TLS-verified coordinator and an installed systemd probe used two fixture voters with independently provisioned Ed25519 keys. A legacy-format quarantine from those voters stayed out of the signed probe's nftables set. One trusted vote plus an observer's vote did not create a quarantine. Two signed quarantines reached the probe's set, and HTTP requests confirmed the local allowlist took precedence for the exempt address.

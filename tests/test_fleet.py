@@ -172,6 +172,23 @@ class FleetTests(unittest.TestCase):
                 server.shutdown()
                 worker.join(timeout=3)
 
+    def test_admission_report_flushes_counts_after_a_burst_without_more_requests(self):
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, emit=audit) as server, patch.object(fleet.time, "monotonic") as clock:
+            clock.return_value = 100
+            server.report_admission_limits("peer_concurrency")
+            server.report_admission_limits("peer_concurrency")
+            server.report_admission_limits("peer_rate")
+            server.report_admission_limits("global_concurrency")
+            server.service_actions()
+            audit.assert_called_once_with("fleet_admission_limited", peer_concurrency=1)
+
+            audit.reset_mock()
+            clock.return_value += fleet.ADMISSION_LOG_INTERVAL
+            server.service_actions()
+            server.service_actions()
+            audit.assert_called_once_with("fleet_admission_limited", peer_concurrency=1, peer_rate=1, global_concurrency=1)
+
     def test_unknown_probe_is_rejected_before_body_and_without_writer(self):
         handler = object.__new__(fleet.Handler)
         handler.path = "/v1/sync"

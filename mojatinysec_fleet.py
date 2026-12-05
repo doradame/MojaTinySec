@@ -944,16 +944,20 @@ class Coordinator(ThreadingHTTPServer):
         self.admission_log_at = 0
         super().__init__((bind, port), Handler)
 
-    def note_admission_limit(self, reason):
+    def report_admission_limits(self, reason=None):
         now = time.monotonic()
         with self.peer_lock:
-            self.admission_limited[reason] += 1
-            if now < self.admission_log_at:
+            if reason is not None:
+                self.admission_limited[reason] += 1
+            if not self.admission_limited or now < self.admission_log_at:
                 return
             self.admission_log_at = now + ADMISSION_LOG_INTERVAL
             counts = dict(self.admission_limited)
             self.admission_limited.clear()
         self.emit("fleet_admission_limited", **counts)
+
+    def service_actions(self):
+        self.report_admission_limits()
 
     def admit_peer(self, peer, max_connections):
         with self.peer_lock:
@@ -964,7 +968,7 @@ class Coordinator(ThreadingHTTPServer):
             else:
                 self.peers[peer] += 1
                 return True
-        self.note_admission_limit(reason)
+        self.report_admission_limits(reason)
         return False
 
     def release_peer(self, peer):
@@ -976,7 +980,7 @@ class Coordinator(ThreadingHTTPServer):
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
-            self.note_admission_limit("global_concurrency")
+            self.report_admission_limits("global_concurrency")
             return
         if self.tls and not self.admit_peer(peer_network(address[0]), MAX_PEER_CONNECTIONS):
             self.slots.release()
