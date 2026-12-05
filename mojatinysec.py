@@ -1977,7 +1977,7 @@ class Runtime:
             follower.close()
         if config.graylog != self.config.graylog:
             self.audit.close()
-            self.audit = Audit(config.graylog)
+            self.audit = Audit(config.graylog, component="instance")
         self.config = config
         self.enforce = config.mode == "enforce"
         self.policy = Policy(config)
