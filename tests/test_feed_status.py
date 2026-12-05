@@ -199,7 +199,37 @@ class FeedStatusTests(unittest.TestCase):
             report = sec.firewall_status()
         self.assertEqual(report["state"], "degraded")
         self.assertIsNone(report["table_present"])
+        self.assertIsNone(report["rules_loaded"])
         self.assertEqual(report["issues"], ["nftables snapshot unavailable: operation not permitted"])
+
+    def test_observe_status_distinguishes_retained_rules_from_an_absent_table(self):
+        observe = sec.Config(raw={"mode": "observe"})
+        (self.directory / "active.json").write_text(json.dumps(sec.active_report(observe)))
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(
+                sec, "firewall_snapshot", side_effect=[self.snapshot(True), self.snapshot(False), None]):
+            retained = sec.firewall_status()
+            empty = sec.firewall_status()
+            absent = sec.firewall_status()
+
+        self.assertEqual(retained["policy_mode"], "observe")
+        self.assertTrue(retained["rules_loaded"])
+        self.assertEqual(retained["state"], "degraded")
+        self.assertIn("recorded policy is observe and MojaTinySec rules are still loaded in nftables", retained["issues"])
+        self.assertTrue(empty["table_present"])
+        self.assertFalse(empty["rules_loaded"])
+        self.assertEqual(absent["policy_mode"], "observe")
+        self.assertFalse(absent["table_present"])
+        self.assertFalse(absent["rules_loaded"])
+
+    def test_observe_startup_check_only_reports_existing_table_or_query_error(self):
+        runtime = sec.Runtime(sec.Config(raw={}), Mock())
+        with patch.object(sec, "firewall_exists", side_effect=[True, False, PermissionError("denied")]):
+            runtime.report_observation_firewall()
+            runtime.report_observation_firewall()
+            runtime.report_observation_firewall()
+        self.assertEqual([entry.args for entry in runtime.audit.emit.call_args_list], [
+            ("firewall_table_present_in_observe", 4), ("observe_firewall_check_unavailable", 4),
+        ])
 
     def test_unavailable_ban_journal_is_reported_alongside_pending_checks(self):
         runtime = sec.Runtime(self.config, Mock())

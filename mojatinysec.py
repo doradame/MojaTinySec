@@ -1099,23 +1099,28 @@ def firewall_status():
         active = active if isinstance(active, dict) else {}
     except (OSError, ValueError):
         active = {}
-    engine_status = {}
+    mode = active.get("mode")
+    context = {"policy_mode": mode if mode in ("observe", "enforce") else None}
     if isinstance(active.get("policy_engine"), dict):
         last_contact = active["policy_engine"].get("last_contact")
         status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
-        engine_status["policy_engine"] = {"state": status, "last_contact": last_contact}
+        context["policy_engine"] = {"state": status, "last_contact": last_contact}
     try:
         snapshot = firewall_snapshot()
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        return {"state": "degraded", "active": False, "table_present": None,
+        return {"state": "degraded", "active": False, "table_present": None, "rules_loaded": None,
                 "rule_verification": "unverified", "set_checks": {},
-                "issues": [f"nftables snapshot unavailable: {error_text(error)}"], "counters": [], **engine_status}
+                "issues": [f"nftables snapshot unavailable: {error_text(error)}"], "counters": [], **context}
     if snapshot is None:
-        return {"state": "absent", "active": False, "table_present": False, "issues": [], "counters": [], **engine_status}
-    if active.get("mode") != "enforce":
+        return {"state": "absent", "active": False, "table_present": False, "rules_loaded": False,
+                "issues": [], "counters": [], **context}
+    if mode != "enforce":
         active = {}
     expected, fingerprint = active.get("rule_ids"), active.get("rule_fingerprint")
     issues, _ = firewall_drift(snapshot, expected, fingerprint)
+    rules_loaded = any("rule" in item for item in snapshot)
+    if mode == "observe" and rules_loaded:
+        issues.append("recorded policy is observe and MojaTinySec rules are still loaded in nftables")
     if expected is not None and not fingerprint and "rule_fingerprint" in active:
         issues.append("rule expression verification unavailable")
     if detail := active.get("rule_check_error"):
@@ -1161,16 +1166,18 @@ def firewall_status():
         counters.append({"reason": reason, "family": family, "protocol": protocol,
                          "action": "drop" if any("drop" in entry for entry in expressions) else "return",
                          "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
-    return {"state": state, "active": state == "active", "table_present": True,
+    return {"state": state, "active": state == "active", "table_present": True, "rules_loaded": rules_loaded,
             "rule_verification": "expressions" if fingerprint else "identifiers" if expected is not None else "unverified",
             "set_checks": set_checks, "pending_sets": pending_sets,
-            "issues": issues, "counters": counters, **engine_status}
+            "issues": issues, "counters": counters, **context}
 
 
 def print_firewall_status(report):
     state = report["state"]
     if engine_status := report.get("policy_engine"):
         print(f"Policy engine: {engine_status['state']}")
+    if mode := report.get("policy_mode"):
+        print(f"Recorded policy mode: {mode}")
     if state == "absent":
         print("MojaTinySec firewall table is absent")
         return
@@ -2576,6 +2583,13 @@ class Runtime:
     def stop(self, signum, frame):
         self.running = False
 
+    def report_observation_firewall(self):
+        try:
+            if firewall_exists():
+                self.audit.emit("firewall_table_present_in_observe", 4)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            self.audit.emit("observe_firewall_check_unavailable", 4, detail=error_text(error))
+
     def refresh(self):
         config = self.config
         self.local_peers = local_addresses()
@@ -2803,6 +2817,8 @@ class Runtime:
                             publish_lock=self.config.publish_lock,
                             geo_ranges=sum(map(len, self.data.geo.values())),
                             **self.data.feed_counts())
+            if self.control and not self.enforce:
+                self.report_observation_firewall()
             refresh_at = time.monotonic() + REFRESH
             firewall_at = time.monotonic() + FIREWALL_CHECK
             self.set_check_at = time.monotonic() + FIREWALL_SET_CHECK
