@@ -63,6 +63,18 @@ sudo mojatinysec http-guard status /etc/mojatinysec/http-api.json
 
 The preview reports counts and prior HTTP statuses for matching requests in the selected log sample. Check unreadable and truncated sources before interpreting the counts. For Apache's supplied log format, the host column is the canonical virtual-host name. Select the corresponding log when evaluating an exact hostname.
 
+### Request matching at the proxy
+
+| Proxy | Request path used for enforcement |
+| --- | --- |
+| Caddy | The decoded URL path available to the route's `path_regexp` matcher. |
+| Nginx | The current normalized `$uri` at the guard include in the selected server. |
+| Apache | The URI available to the early Lua translate hook in the selected virtual host. Apache's URI and filesystem policies still apply. |
+
+The three implementations have been checked with a local upstream for the exact route, an equivalent percent-encoded letter, query strings, and variants with a different host, method, case, or trailing slash. The checks also covered automatic expiry and manual rollback. The preview uses the path recorded by your access log. Treat it as a count for planning and verify the actual proxy's behavior separately.
+
+Before relying on a guard, map the public routes that can invoke the operation. Check any configured aliases, redirects, rewrite rules, alternate virtual hosts, and method overrides. Test the intended route through the real ingress and verify that a neighboring route still works. If one operation is available through multiple entry points, add coverage at each entry point. Use an application-level control when the operation must be disabled across all routes.
+
 `apply` updates the include atomically, runs the configured check, and asks the selected proxy to reload. It restores the previous include if either command fails and attempts to reload the previous configuration if the original reload was attempted. Verify from a client that the selected operation returns `503` and an unaffected operation still works. Keep the first rollout on one proxy. Keep the proxy clock synchronized.
 
 Use the following command to clear the guard before expiry. One policy can be configured per target. To replace it, apply a new policy for the same host.
