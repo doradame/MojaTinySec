@@ -107,6 +107,8 @@ The installed systemd service sent real ban decisions over mutual TLS. Graylog i
 
 A loopback shutdown fixture held open the TCP connection of each sender during the TLS handshake. An instance left its stop event in the queue, and the coordinator left an event from a successful probe enrollment in the queue. Both processes exited normally within one second of `SIGTERM` and retained those audit events in the local log. Each emitted one `graylog_shutdown_dropped` record with a count of one. [Shutdown test](../tests/test_graylog_tls.py)
 
+A Debian 13.8 VM added a read-only certificate mount to an existing coordinator in each bundled Compose profile. With the new override, the one-off audit command delivered a unique marker and Compose replaced the running coordinator. A GELF fixture verified the expected client certificate, TLS 1.3, source and component on each marker and subsequent `fleet_coordinator_started` event. Docker reported the certificate mount as read-only in both replacement containers. The same receiver verified a marker from a native coordinator command using an explicit `--audit-config` outside its state directory. [Coordinator setup and certificate mount](fleet.md#forward-coordinator-audit-to-graylog)
+
 ## Feed replacement and expiry
 
 On Debian 13.8 the bundled ReportedIP updater downloaded synthetic metadata and CSV data from an isolated HTTPS endpoint with a trusted fixture certificate. With an address-change budget of one, it rejected a replacement that removed one address and added another. The active file retained its original contents. The same updater published a candidate that only added one address, kept the existing entry's absolute expiry, and recorded the incoming snapshot's SHA-256.

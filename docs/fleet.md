@@ -101,7 +101,23 @@ The coordinator writes JSON audit events to its local service log. To enable dir
 
 Use the same [TLS and client certificate settings as for an instance](operations.md#graylog). Certificate paths must be readable inside the coordinator runtime. With Compose, mount certificate material read-only or put it in a protected subdirectory of the state mount. Keep the audit file and credentials outside the source checkout. Without an audit file, the coordinator uses local logging. If the file cannot be loaded, the coordinator logs `fleet_audit_config_invalid` and continues to operate with local logging. The `audit-test` command fails for invalid configuration.
 
-With the deployed Compose profile and its usual options, run `docker compose -f fleet.sso.compose.yml run --rm --no-deps coordinator audit-test fleet-prod-check`. For a native coordinator, use `mojatinysec fleet --state /path/to/fleet.sqlite3 audit-test fleet-prod-check` with the same audit config option as the service, if applicable. Confirm `event:graylog_test AND verification_id:"fleet-prod-check"` in Graylog. Restart the coordinator to load the file and verify `fleet_coordinator_started` and a fresh probe sync. Coordinator messages include `component:fleet_coordinator` and report enrollments, quarantines and witness names, administrative changes, and refresh activity.
+To mount the CA and optional client credentials outside the state directory, add a Compose override like this. Use a private host directory and grant the coordinator UID 10001 read access, including traversal of the mounted directory. A directory owned by UID 10001 with mode `0700` and a client key owned by UID 10001 with mode `0600` are sufficient on a standard Docker host. In `audit.json`, use the corresponding container paths, such as `/run/mojatinysec-graylog/ca.pem` for `ca_file`.
+
+```yaml
+services:
+  coordinator:
+    volumes:
+      - type: bind
+        source: /srv/mojatinysec-fleet/gelf-certs
+        target: /run/mojatinysec-graylog
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+With the deployed Compose profile and its usual options, including the override if used, run `docker compose -f fleet.sso.compose.yml run --rm --no-deps coordinator audit-test fleet-prod-check`. The SSO gateway must already be running. For a native coordinator, use `mojatinysec fleet --state /path/to/fleet.sqlite3 audit-test fleet-prod-check`. If the service uses a custom config, insert its `--audit-config /path/to/audit.json` before `audit-test`. Confirm `event:graylog_test AND verification_id:"fleet-prod-check"` in Graylog.
+
+Recreate the coordinator with `docker compose -f PROFILE up -d --no-deps coordinator` and your deployment options if you added or changed a mount. Restart it if you only updated a file in an existing mount or on a native deployment. Verify `fleet_coordinator_started` in Graylog and a fresh probe sync. Coordinator messages include `component:fleet_coordinator` and report enrollments, quarantines and witness names, administrative changes, and refresh activity.
 
 ## Enroll one probe
 
