@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,34 @@ class FeedStatusTests(unittest.TestCase):
         self.assertEqual([call.args for call in nft.call_args_list], [
             ("-j", "-t", "list", "chain", "inet", "mojatinysec", chain) for chain in sec.CHAINS
         ])
+
+    def test_firewall_check_distinguishes_shutdown_from_an_unexpected_nft_interruption(self):
+        runtime = sec.Runtime(self.config, Mock())
+        error = subprocess.CalledProcessError(-signal.SIGTERM, ["nft", "list", "chain"])
+        with patch.object(sec, "firewall_snapshot", side_effect=error):
+            runtime.check_firewall()
+        runtime.audit.emit.assert_called_once_with("firewall_check_failed", 3, detail=str(error))
+        runtime.audit.emit.reset_mock()
+
+        def interrupted_snapshot():
+            runtime.stop(signal.SIGTERM, None)
+            raise error
+
+        with patch.object(sec, "firewall_snapshot", side_effect=interrupted_snapshot):
+            runtime.check_firewall()
+        runtime.audit.emit.assert_not_called()
+
+    def test_firewall_reconciliation_stops_after_shutdown_is_requested(self):
+        runtime = sec.Runtime(self.config, Mock())
+
+        def finish_snapshot():
+            runtime.stop(signal.SIGTERM, None)
+            return self.snapshot(False)
+
+        with patch.object(sec, "firewall_snapshot", side_effect=finish_snapshot), patch.object(sec, "apply_policy") as apply:
+            runtime.check_firewall()
+
+        apply.assert_not_called()
 
     def test_snapshot_distinguishes_a_missing_table_and_one_without_managed_chains(self):
         missing = subprocess.CompletedProcess([], 1, "", "No such file or directory")

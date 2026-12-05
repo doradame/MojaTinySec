@@ -2551,11 +2551,14 @@ class Runtime:
                 self.store = None
 
     def check_firewall(self):
-        if not self.enforce:
+        if not self.enforce or not self.running:
             return
         try:
+            snapshot = firewall_snapshot()
+            if not self.running:
+                return
             trial = bool(self.trial)
-            issues, replace = firewall_drift(firewall_snapshot(), expected_rule_ids(self.config, trial), self.rule_fingerprint)
+            issues, replace = firewall_drift(snapshot, expected_rule_ids(self.config, trial), self.rule_fingerprint)
             now = time.monotonic()
             needs_baseline = self.rule_fingerprint is None and now >= self.rule_verification_retry_at
             if issues or needs_baseline:
@@ -2572,6 +2575,9 @@ class Runtime:
                 if issues:
                     self.audit.emit("firewall_restored", 4, bans=len(rows), detail=", ".join(issues))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if (not self.running and isinstance(error, subprocess.CalledProcessError)
+                    and error.returncode in (-signal.SIGTERM, -signal.SIGINT)):
+                return
             self.audit.emit("firewall_check_failed", 3, detail=error_text(error))
 
     def process(self):
