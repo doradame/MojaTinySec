@@ -1,11 +1,15 @@
+import argparse
 import json
 import os
 from pathlib import Path
+import runpy
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 PREPARE = Path(__file__).resolve().parents[1] / "examples/prepare-release"
@@ -95,6 +99,36 @@ class PrepareReleaseTests(unittest.TestCase):
         source = Path(result.stdout.strip()) / "source"
         self.assertTrue((source / "units/fixture.service").is_file())
         self.assertEqual((source / "units/fixture.service").read_bytes(), original)
+
+    def test_installs_only_a_verified_release_and_records_its_build(self):
+        command = self.root / "installed"
+        record = self.root / "share" / "last-verified-release.json"
+        version = "MojaTinySec fixture v1.2.4"
+        (self.repo / "mojatinysec.py").write_text(f"#!/usr/bin/python3\nprint({version!r})\n")
+        (self.repo / "install.sh").write_text(
+            f"#!/bin/sh\nset -eu\ninstall -m 0755 mojatinysec.py {shlex.quote(str(command))}\n")
+        self.git("add", "install.sh", "mojatinysec.py")
+        self.git("commit", "-m", "test verified native install")
+        commit = self.git("rev-parse", "HEAD")
+        self.git("-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key}",
+                 "tag", "-s", "v1.2.4", "-m", "local installation fixture")
+
+        install = runpy.run_path(PREPARE)["install_release"]
+        args = argparse.Namespace(tag="v1.2.4", signers=self.signers, source=str(self.repo),
+                                  commit=self.other_commit, directory=None)
+        with patch("os.geteuid", return_value=0), patch.dict(install.__globals__, {
+            "INSTALLED_COMMAND": command, "RELEASE_RECORD": record,
+        }):
+            with self.assertRaisesRegex(ValueError, "expected commit"):
+                install(args)
+            self.assertFalse(command.exists())
+            self.assertFalse(record.exists())
+            args.commit = commit
+            self.assertEqual(install(args), record)
+
+        self.assertEqual(json.loads(record.read_text()), {"tag": "v1.2.4", "commit": commit, "build": version})
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        self.assertFalse(args.directory.exists())
 
     def test_rejects_unsigned_untrusted_and_mismatched_tags(self):
         self.git("tag", "v2-lightweight")

@@ -14,7 +14,19 @@ deployment=$(mojatinysec-prepare-release --tag "$release" --signers "$signers")
 
 If the release channel publishes a full commit ID, pass it with `--commit` to require both the signature and the expected commit. Use `--directory` to prepare a copy under an operator-owned directory you retain across reboots. Stop the upgrade if the command fails and keep the last verified build when no signed release is available.
 
-Validate the candidate using the existing deployment configuration. For the host service, run `sudo ./install.sh` from `$deployment/source`. For Compose, use the bundle files in that directory and the original project name, environment file, overrides and persistent mounts. Resolve deployment-specific relative paths to their original locations before starting Compose. Keep `release.json` with the deployment record and record the running `mojatinysec --version` or the coordinator build and image IDs after the upgrade. Retain the previous verified source or images with their matching configuration for rollback. [Upgrade an existing deployment](../.agents/skills/mojatinysec-install/references/upgrade.md)
+Validate the candidate using the existing deployment configuration. For Compose, use the bundle files in `$deployment/source` and the original project name, environment file, overrides and persistent mounts. Resolve deployment-specific relative paths to their original locations before starting Compose. Keep `release.json` with the deployment record and record the running coordinator build and image IDs after the upgrade. Retain the previous verified source or images with their matching configuration for rollback. [Upgrade an existing deployment](../.agents/skills/mojatinysec-install/references/upgrade.md)
+
+## Install a signed host release
+
+After validating the candidate, use `--install` on a host with a trusted verifier that supports this option. Pass the same expected tag and signers file used in preparation. Include `--commit "$commit"` when you have the full expected commit ID. The verifier fetches the tag again, checks the signature and prepares the source in a private directory owned by root before running the installer.
+
+```sh
+sudo /usr/local/sbin/mojatinysec-prepare-release --install --tag "$release" --signers "$signers"
+sudo cat /usr/local/share/mojatinysec/last-verified-release.json
+mojatinysec --version
+```
+
+The record identifies the last successful verified installation and includes its tag, commit and installed build. Compare its `build` with the current `mojatinysec --version` when inspecting a host. For rollback, select the previous trusted tag and commit, then use the same verified installation procedure and the matching deployment configuration. Use the first-install verification procedure on hosts whose verifier predates `--install`.
 
 ## Verify the first signed installation
 
@@ -48,7 +60,7 @@ If the trusted verifier is unavailable, use system Git in a clean login shell. C
 )
 ```
 
-Record the printed tag and commit, then use the verified source for the service or Compose deployment. The host installer makes the verifier available for subsequent upgrades.
+Record the printed tag and commit. For a first native installation, perform verification in a root login shell and run `./install.sh` from the generated private `source/` directory. For Compose, use the prepared source with the deployment settings described above. The host installer makes the verifier available for subsequent upgrades.
 
 ## Sign a release
 

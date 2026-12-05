@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Prepare an installation tree from a trusted SSH-signed Git tag."""
+"""Prepare or install a release from a trusted SSH-signed Git tag."""
 
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,8 @@ import tempfile
 
 ORIGIN = "https://github.com/doradame/MojaTinySec.git"
 OBJECT_ID = re.compile(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})")
+INSTALLED_COMMAND = Path("/usr/local/sbin/mojatinysec")
+RELEASE_RECORD = Path("/usr/local/share/mojatinysec/last-verified-release.json")
 
 
 def prepare(args):
@@ -30,7 +33,7 @@ def prepare(args):
     ref = f"refs/tags/{args.tag}"
     local_source = Path(args.source)
     source_url = str(local_source.resolve()) if local_source.exists() else args.source
-    with tempfile.TemporaryDirectory(prefix="mojatinysec-verify-") as directory:
+    with tempfile.TemporaryDirectory(prefix="mojatinysec-verify-", dir=args.directory) as directory:
         work = Path(directory)
         repo = work / "repo"
         repo.mkdir()
@@ -83,16 +86,55 @@ def prepare(args):
         return deployment
 
 
+def install_release(args):
+    if os.geteuid() != 0:
+        raise ValueError("run --install with sudo on the target host")
+    with tempfile.TemporaryDirectory(prefix="mojatinysec-install-", dir="/tmp") as directory:
+        args.directory = Path(directory)
+        deployment = prepare(args)
+        source = deployment / "source"
+        for path in (source / "mojatinysec.py", source / "install.sh"):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"the verified release has no regular {path.name}")
+        receipt = json.loads((deployment / "release.json").read_text(encoding="utf-8"))
+        env = {"PATH": "/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONNOUSERSITE": "1"}
+        expected = subprocess.check_output(["/usr/bin/python3", "mojatinysec.py", "--version"],
+                                           cwd=source, env=env, text=True).strip()
+        if not expected:
+            raise ValueError("the verified release did not report a build version")
+        RELEASE_RECORD.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+        with RELEASE_RECORD.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            subprocess.run(["/bin/sh", "install.sh"], cwd=source, env=env, check=True)
+            installed = subprocess.check_output([str(INSTALLED_COMMAND), "--version"], env=env, text=True).strip()
+            if installed != expected:
+                raise ValueError("the installed build does not match the verified source")
+            receipt["build"] = installed
+            record = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".verified-release-",
+                                                dir=RELEASE_RECORD.parent, delete=False)
+            temporary = Path(record.name)
+            try:
+                with record:
+                    json.dump(receipt, record)
+                    record.write("\n")
+                temporary.replace(RELEASE_RECORD)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return RELEASE_RECORD
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True, help="expected signed release tag")
     parser.add_argument("--signers", required=True, type=Path, help="trusted SSH allowed-signers file")
     parser.add_argument("--commit", help="expected full Git commit ID, if available")
     parser.add_argument("--source", default=ORIGIN, help="Git remote URL or path to a local mirror")
-    parser.add_argument("--directory", type=Path, help="parent directory for the private installation tree")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--directory", type=Path, help="parent directory for the private installation tree")
+    mode.add_argument("--install", action="store_true", help="install the verified release on this host as root")
     args = parser.parse_args()
     try:
-        print(prepare(args))
+        print(install_release(args) if args.install else prepare(args))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Release preparation failed. {error}\n")
 
