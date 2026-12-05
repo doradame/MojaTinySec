@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.request import Request
 
 import mojatinysec as sec
 
@@ -48,6 +49,18 @@ class ReputationFeedTests(unittest.TestCase):
         return ([{"cidr": prefix, "sblid": "SBL000"} for prefix in prefixes] +
                 [{"type": "metadata", "timestamp": self.now if stamp is None else stamp,
                   "records": len(prefixes), "copyright": "Test", "terms": "https://example.org/terms/"}])
+
+    def test_public_feed_downloads_and_redirects_require_https(self):
+        with patch.object(sec, "build_opener") as opener:
+            with self.assertRaisesRegex(ValueError, "require HTTPS"):
+                sec.fetch_feed("http://feed.example.test/list")
+            opener.assert_not_called()
+        handler = sec.HTTPSFeedRedirect()
+        original = Request("https://feed.example.test/list")
+        with self.assertRaisesRegex(ValueError, "redirects require HTTPS"):
+            handler.redirect_request(original, None, 302, "Found", {}, "http://cdn.example.test/list")
+        redirected = handler.redirect_request(original, None, 302, "Found", {}, "https://cdn.example.test/list")
+        self.assertEqual(redirected.full_url, "https://cdn.example.test/list")
 
     def test_reportedip_preserves_attribution_and_per_entry_expiry(self):
         metadata, content = self.reported_snapshot()

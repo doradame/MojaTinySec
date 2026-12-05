@@ -142,7 +142,7 @@ sudo systemctl enable --now mojatinysec-reputation-update@reportedip.timer
 sudo systemctl enable --now mojatinysec-reputation-update@spamhaus-drop.timer
 ```
 
-Both timers run daily. ReportedIP selects web attack categories with a score of at least 90 and a report within the last seven days. An entry also expires at most three days after the upstream snapshot date. The updater verifies the CSV against the upstream manifest and retains attribution in the generated file.
+Both timers run daily. The updaters require HTTPS for downloads and redirects. ReportedIP selects web attack categories with a score of at least 90 and a report within the last seven days. An entry also expires at most three days after the upstream snapshot date. The updater verifies the CSV against the upstream manifest and retains attribution in the generated file.
 
 DROP matches the exact address coverage of the published IPv4 and IPv6 prefixes. Blocking uses explicit addresses and prefixes, independent of their cloud provider or autonomous system. Each address family's snapshot expires 48 hours after its upstream timestamp. Add specific trusted client IPs or CIDRs to `allow` when they need an exemption.
 

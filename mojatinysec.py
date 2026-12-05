@@ -37,9 +37,9 @@ import sys
 from tempfile import NamedTemporaryFile
 from threading import Lock, Thread
 import time
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 import zlib
 
@@ -1483,8 +1483,17 @@ def atomic_json(path, value, mode=0o600):
         file.write("\n")
 
 
+class HTTPSFeedRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != "https":
+            raise ValueError("reputation feed redirects require HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_feed(url):
-    with urlopen(url, timeout=20) as response:
+    if urlsplit(url).scheme != "https":
+        raise ValueError("reputation feeds require HTTPS")
+    with build_opener(HTTPSFeedRedirect()).open(url, timeout=20) as response:
         content = response.read(MAX_FEED_BYTES + 1)
     if len(content) > MAX_FEED_BYTES:
         raise ValueError(f"reputation download exceeds {MAX_FEED_BYTES} bytes")
