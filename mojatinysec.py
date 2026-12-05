@@ -881,9 +881,42 @@ def check_feed_coverage(label, family, previous, candidate, limit):
         raise ValueError(f"{label} IPv{family} update exceeds the configured coverage change limit")
 
 
-def kernel_set_status(name, entries, items, started, *, preserve_untracked=False):
+def matching_expiry(element, deadline, started, finished, write_delay):
+    remaining = element.get("elem", {}).get("expires") if isinstance(element, dict) else None
+    # nftables reports remaining whole seconds sampled during the dump. A write
+    # adds a relative timeout, so the time spent committing it can shift the upper bound.
+    return (type(remaining) is int and remaining >= 0
+            and finished + remaining >= deadline - SET_EXPIRY_MARGIN
+            and started + remaining <= deadline + write_delay + SET_EXPIRY_MARGIN)
+
+
+def exact_set_status(elements, entries, family, started, finished, write_delay, preserve_untracked):
+    kind = socket.AF_INET6 if family == 6 else socket.AF_INET
+    # Consume addresses by their binary value, including equivalent IPv6 spellings.
+    expected = {socket.inet_pton(kind, value): (value, deadline) for value, deadline in entries}
+    repairs = []
+    for row in elements:
+        value = row["elem"]["val"] if isinstance(row, dict) else row
+        entry = expected.pop(socket.inet_pton(kind, value), None)
+        if entry is None:
+            if not preserve_untracked:
+                return "contents differ", ()
+            continue
+        _, expiry = entry
+        if not preserve_untracked and expiry <= started - SET_EXPIRY_MARGIN:
+            return "contents differ", ()
+        if len(repairs) < BAN_BATCH and not matching_expiry(row, expiry, started, finished, write_delay):
+            repairs.append(entry)
+    if any(expiry > finished + SET_EXPIRY_MARGIN for _, expiry in expected.values()):
+        return "contents differ", ()
+    if repairs:
+        return "expiry differs", tuple(repairs)
+    return "matches", ()
+
+
+def kernel_set_status(name, entries, items, started, finished, *, preserve_untracked=False, write_delay=0):
     if items is None:
-        return "missing"
+        return "missing", ()
     definition = next((item["set"] for item in items if item.get("set", {}).get("name") == name), None)
     if definition is None:
         raise ValueError("nftables set was not returned")
@@ -895,47 +928,47 @@ def kernel_set_status(name, entries, items, started, *, preserve_untracked=False
         actual_flags = [actual_flags]
     size = 100000 if name.startswith(("ban", "trialban")) else 200000
     if (definition.get("type") != f"ipv{family}_addr" or set(actual_flags) != flags
+            or definition.get("timeout", 0) != 0
             or not permanent and definition.get("size") != size):
-        return "definition differs"
-    finished = time.time()
+        return "definition differs", ()
+    elements = definition.get("elem", [])
+    if not isinstance(elements, list):
+        elements = [elements]
+    if flags == {"timeout"}:
+        return exact_set_status(elements, entries, family, started, finished, write_delay, preserve_untracked)
     required = []
     allowed = []
+    deadlines = set()
     for value, expires in entries:
+        if expires is not None:
+            deadlines.add(expires)
         if expires is None or expires > started - SET_EXPIRY_MARGIN:
             allowed.append(value)
         if expires is None or expires > finished + SET_EXPIRY_MARGIN:
             required.append(value)
-    elements = definition.get("elem", [])
-    if flags == {"timeout"}:
-        # Host-only sets contain exact addresses. Compare their binary values so
-        # equivalent IPv6 spellings match without sorting or expanding networks.
-        kind = socket.AF_INET6 if family == 6 else socket.AF_INET
-        actual = {socket.inet_pton(kind, row["elem"]["val"] if isinstance(row, dict) else row)
-                  for row in elements}
-        wanted = {socket.inet_pton(kind, value) for value in required}
-        if not wanted <= actual:
-            return "contents differ"
-        if not preserve_untracked and actual != wanted:
-            if not actual <= {socket.inet_pton(kind, value) for value in allowed}:
-                return "contents differ"
-        return "matches"
     actual = merged_intervals(elements)
     if not covers_intervals(actual, merged_intervals(required)):
-        return "contents differ"
+        return "contents differ", ()
     if not preserve_untracked and not covers_intervals(merged_intervals(allowed), actual):
-        return "contents differ"
-    return "matches"
+        return "contents differ", ()
+    if not permanent and elements:
+        if len(deadlines) != 1:
+            raise ValueError("a timed prefix set must have one feed deadline")
+        deadline = deadlines.pop()
+        if any(not matching_expiry(row, deadline, started, finished, write_delay) for row in elements):
+            return "expiry differs", ()
+    return "matches", ()
 
 
 class NftSetCheck:
-    def __init__(self, name, entries, context):
+    def __init__(self, name, entries, context, write_delay=0):
         self.name = name
         self.context = context
         self.outcome = None
         self.lock = Lock()
         self.cancelled = False
         self.process = None
-        self.thread = Thread(target=self.run, args=(entries,), name="nft-set-check", daemon=True)
+        self.thread = Thread(target=self.run, args=(entries, write_delay), name="nft-set-check", daemon=True)
         self.thread.start()
 
     def read(self):
@@ -944,7 +977,7 @@ class NftSetCheck:
         with TemporaryFile(mode="w+t", encoding="utf-8") as dump:
             with self.lock:
                 if self.cancelled:
-                    return None
+                    return None, time.time()
                 self.process = subprocess.Popen(args, stdout=dump, stderr=subprocess.PIPE, text=True,
                                                 env={**os.environ, "LC_ALL": "C"})
             with self.process as process:
@@ -956,23 +989,26 @@ class NftSetCheck:
                     raise
                 if process.returncode:
                     if "No such file or directory" in stderr:
-                        return None
+                        return None, time.time()
                     raise subprocess.CalledProcessError(process.returncode, args, stderr=stderr)
+            finished = time.time()
             dump.seek(0)
-            return json.load(dump)["nftables"]
+            return json.load(dump)["nftables"], finished
 
-    def run(self, entries):
+    def run(self, entries, write_delay):
         local_ban = self.name.startswith(("ban", "trialban"))
         try:
             # Snapshot local bans before listing the kernel. Later additions are allowed.
             if local_ban:
                 entries = tuple(entries)
             started = time.time()
-            state = kernel_set_status(self.name, entries, self.read(), started, preserve_untracked=local_ban)
+            items, finished = self.read()
+            state, repairs = kernel_set_status(self.name, entries, items, started, finished,
+                                               preserve_untracked=local_ban, write_delay=write_delay)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
-            self.outcome = "unverified", error_text(error)
+            self.outcome = "unverified", error_text(error), ()
         else:
-            self.outcome = state, None
+            self.outcome = state, None, repairs
 
     def close(self):
         with self.lock:
@@ -1857,13 +1893,6 @@ def active_report(config, expiry=None, fingerprint=None):
             "rule_fingerprint": fingerprint}
 
 
-def restore_firewall(config, data, restored=(), **options):
-    if config.mode == "enforce":
-        apply_policy(config, data, restored=restored, reset_trial=True, **options)
-    elif firewall_exists():
-        nft("delete", "table", *TABLE.split())
-
-
 def recover_trial(audit):
     marker = RUN_DIR / "trial.json"
     with service_lock():
@@ -2030,6 +2059,18 @@ class Runtime:
         self.set_check_at = 0
         self.set_check_revision = object()
         self.ban_check_revisions = {}
+        self.feed_write_delay = 0
+        self.fleet_write_delay = 0
+        self.ban_write_delay = 0
+
+    def load_policy(self, config, data, restored=(), **options):
+        started = time.monotonic()
+        apply_policy(config, data, restored=restored, **options)
+        delay = time.monotonic() - started
+        self.feed_write_delay = self.fleet_write_delay = delay
+        if restored:
+            self.ban_write_delay = max(self.ban_write_delay, delay)
+        self.set_check_revision = object()
 
     def capture_firewall_rules(self, config, trial=False):
         self.set_check_revision = object()
@@ -2088,26 +2129,35 @@ class Runtime:
         pool = tuple(self.monitored_sets())
         name, entries = pool[self.set_check_index % len(pool)]
         self.set_check_index += 1
+        delay = self.feed_write_delay
+        if name.startswith("fleet"):
+            delay = self.fleet_write_delay
+        elif name.startswith(("ban", "trialban")):
+            delay = self.ban_write_delay
         try:
-            self.set_check = NftSetCheck(name, entries, self.set_check_context(name))
+            self.set_check = NftSetCheck(name, entries, self.set_check_context(name), delay)
         except RuntimeError as error:
             self.set_check_at = monotonic + FIREWALL_SET_CHECK
             self.apply_set_check(name, "unverified", error_text(error))
 
-    def apply_set_check(self, name, state, detail):
+    def apply_set_check(self, name, state, detail, repairs=()):
         previous = self.set_checks.get(name, {}).get("state")
         local_ban = name.startswith(("ban", "trialban"))
         if detail is not None and state != previous:
             self.audit.emit("firewall_set_check_failed", 4, set_name=name, detail=detail)
-        if state in ("contents differ", "missing") or (state == "definition differs" and not local_ban):
+        if state in ("contents differ", "expiry differs", "missing") or (state == "definition differs" and not local_ban):
             try:
-                trial = bool(self.trial)
-                replace_sets = (name,) if state == "definition differs" else ()
-                apply_policy(self.config, self.data, restored=self.saved_bans(trial), trial=trial, replace_sets=replace_sets,
-                             **self.fleet_options(self.config))
+                if local_ban and state == "expiry differs":
+                    if not self.repair_ban_expiries(name, repairs):
+                        return
+                else:
+                    trial = bool(self.trial)
+                    replace_sets = (name,) if state == "definition differs" else ()
+                    self.load_policy(self.config, self.data, restored=self.saved_bans(trial), trial=trial,
+                                     replace_sets=replace_sets, **self.fleet_options(self.config))
+                self.audit.emit("firewall_set_reloaded", 4, set_name=name, reason=state)
                 state = "awaiting recheck"
-                self.audit.emit("firewall_set_reloaded", 4, set_name=name)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
                 if state != previous:
                     self.audit.emit("firewall_set_repair_failed", 3, set_name=name, detail=error_text(error))
         self.set_checks[name] = {"state": state, "checked_at": int(time.time())}
@@ -2115,6 +2165,28 @@ class Runtime:
             self.write_active_state()
         except OSError as error:
             self.audit.emit("firewall_status_write_failed", 4, detail=error_text(error))
+
+    def repair_ban_expiries(self, name, repairs):
+        trial = name.startswith("trialban")
+        started = time.monotonic()
+        now = time.time()
+        targets = []
+        keep = []
+        for value, deadline in repairs:
+            row = self.store.db.execute("SELECT expiry FROM bans WHERE trial = ? AND target = ?",
+                                        (int(trial), value)).fetchone()
+            if (row is not None and row[0] != deadline) or (row is None and deadline > now):
+                # The address has a newer lease or no longer belongs to this snapshot.
+                continue
+            target = str(address(value))
+            targets.append(target)
+            keep.append((target, deadline))
+        if not targets:
+            return False
+        script = [element("delete", name, targets), *element_batches(name, timed_elements(keep, time.time()))]
+        nft("-f", "-", script="\n".join(script) + "\n", timeout=5)
+        self.ban_write_delay = max(self.ban_write_delay, time.monotonic() - started)
+        return True
 
     def start_fleet(self):
         if not self.config.fleet_credentials:
@@ -2171,6 +2243,7 @@ class Runtime:
             self.fleet_snapshot = snapshot
         if not self.config.fleet_kernel or self.fleet_applied == snapshot or monotonic < self.fleet_retry_at:
             return
+        started = time.monotonic()
         now = time.time()
         try:
             self.install_fleet(snapshot, now)
@@ -2178,6 +2251,7 @@ class Runtime:
             self.fleet_retry_at = monotonic + fleet.SYNC_INTERVAL
             self.audit.emit("fleet_apply_failed", 3, detail=error_text(error))
             return
+        self.fleet_write_delay = time.monotonic() - started
         self.fleet_applied = snapshot
         count = sum(expiry > now for expiry in snapshot[0].values())
         if self.fleet_probe:
@@ -2288,8 +2362,8 @@ class Runtime:
         trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds)
         self.trial = trial
         try:
-            apply_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True,
-                         **self.fleet_options(candidate))
+            self.load_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True,
+                             **self.fleet_options(candidate))
             self.switch(candidate, data, versions)
             self.capture_firewall_rules(candidate, trial=True)
             self.write_active_state()
@@ -2309,15 +2383,19 @@ class Runtime:
             if Config(CONFIG_PATH).raw != trial.config.raw:
                 raise ValueError("installed configuration changed during the trial")
             # Trial bans are isolated. Confirmation retains the policy and existing production bans.
-            apply_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True,
-                         **self.fleet_options(self.config))
+            self.load_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True,
+                             **self.fleet_options(self.config))
             self.capture_firewall_rules(self.config)
             state = json.loads(marker.read_text())
             state["confirmed"] = active_report(self.config, fingerprint=self.rule_fingerprint)
             atomic_json(marker, {**state, "confirming": True})
             atomic_json(CONFIG_PATH, self.config.raw, mode=0o640)
         else:
-            restore_firewall(trial.config, trial.data, self.saved_bans(False), **self.fleet_options(trial.config))
+            if trial.config.mode == "enforce":
+                self.load_policy(trial.config, trial.data, restored=self.saved_bans(False), reset_trial=True,
+                                 **self.fleet_options(trial.config))
+            elif firewall_exists():
+                nft("delete", "table", *TABLE.split())
             self.switch(trial.config, trial.data, None)
             self.capture_firewall_rules(self.config)
         self.clear_trial_snapshot()
@@ -2368,8 +2446,8 @@ class Runtime:
 
     def install_refreshed_policy(self, config, candidate):
         if self.enforce:
-            apply_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial),
-                         **self.fleet_options(config))
+            self.load_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial),
+                             **self.fleet_options(config))
     def saved_bans(self, include_trial):
         try:
             return self.store.active(include_trial) if self.store else []
@@ -2398,9 +2476,8 @@ class Runtime:
                 if needs_baseline:
                     self.rule_verification_retry_at = now + REFRESH
                 rows = self.saved_bans(trial)
-                apply_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
-                             **self.fleet_options(self.config))
-                self.set_check_revision = object()
+                self.load_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
+                                 **self.fleet_options(self.config))
                 if self.rule_fingerprint is None:
                     self.capture_firewall_rules(self.config, trial)
                     self.write_active_state()
@@ -2508,7 +2585,10 @@ class Runtime:
                 self.remember(("direct", target), monotonic + max(0, expiry - now))
 
     def install_bans(self, rows, now):
+        started = time.monotonic()
+        queued = max(0, time.time() - now)
         nft("-f", "-", script="\n".join(ban_statements(rows, now)) + "\n", timeout=5)
+        self.ban_write_delay = max(self.ban_write_delay, time.monotonic() - started + queued)
         if self.store:
             try:
                 self.store.save(rows)
@@ -2537,7 +2617,7 @@ class Runtime:
                     self.audit.emit("ban_snapshot_unavailable", 3, detail=str(error))
                 self.clear_trial_snapshot()
             if self.enforce:
-                apply_policy(self.config, self.data, restored=self.saved_bans(False))
+                self.load_policy(self.config, self.data, restored=self.saved_bans(False))
                 self.capture_firewall_rules(self.config)
             if self.enforce or os.environ.get("NOTIFY_SOCKET"):
                 self.control = Control()

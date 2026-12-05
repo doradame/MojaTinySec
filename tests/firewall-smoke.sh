@@ -181,6 +181,23 @@ python3 mojatinysec.py -c "$scratch/config.json" doctor
 python3 mojatinysec.py -c "$scratch/config.json" run > "$scratch/audit" &
 daemon=$!
 wait_event '"event": "started"'
+python3 - "$scratch/config.json" <<'PY'
+import sys
+
+import mojatinysec as sec
+
+config = sec.Config(sys.argv[1])
+data = sec.Data(config)
+for family, wanted in ((4, "rep4"), (6, "drop6")):
+    entries = dict(data.feed_entries(config, family))[wanted]
+    check = sec.NftSetCheck(wanted, entries, ())
+    try:
+        check.thread.join(10)
+        assert check.outcome == ("matches", None, ()), (wanted, check.outcome)
+    finally:
+        check.close()
+print("PASS: live IPv4 host and IPv6 prefix set deadlines match")
+PY
 sleep 0.4
 request --interface 192.0.2.2 http://192.0.2.1:18080/probe
 request --interface 192.0.2.2 http://192.0.2.1:18081/probe
