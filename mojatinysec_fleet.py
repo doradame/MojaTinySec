@@ -2,8 +2,9 @@
 """Fleet Guard coordinator, enrollment, and probe transport."""
 
 import base64
-from collections import Counter
+from collections import Counter, deque
 from contextlib import closing, contextmanager
+import csv
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -51,6 +52,14 @@ ONLINE_AGE = 30
 HEARTBEAT_BUCKET = 300
 HISTORY_SECONDS = 7 * 86400
 MAX_QUARANTINE_HISTORY = 8192
+LIMITS = {
+    "max_quarantines": (MAX_LEASES, 1, MAX_LEASES),
+    "max_quarantine_ttl": (3600, 30, 3600),
+    "max_quarantine_changes_per_minute": (MAX_LEASES, 1, MAX_LEASES),
+    "max_continuous_quarantine": (86400, 30, 604800),
+    "max_reportedip_ips": (200000, 1, 200000),
+    "max_reportedip_changes": (20000, 1, 200000),
+}
 PROTOCOL = 1
 PROBE_INFO = "probe-info-v1"
 HTTP_GUARDS = "http-guards-v1"
@@ -949,8 +958,51 @@ def request(url, path, payload, secret=None):
     return json.loads(content)
 
 
+class SnapshotBudget:
+    def __init__(self, limits):
+        self.limits = {name: bounds[0] for name, bounds in LIMITS.items()} | limits
+        self.leases = {}
+        self.first_seen = {}
+        self.changes = deque()
+        self.reportedip = {}
+
+    def quarantine(self, leases, server_time, now, monotonic):
+        limits = self.limits
+        if len(leases) > limits["max_quarantines"]:
+            raise ValueError("quarantine count exceeds the local limit")
+        first_seen = {}
+        changed = 0
+        for ip, expires in leases.items():
+            if expires > server_time + limits["max_quarantine_ttl"]:
+                raise ValueError("quarantine TTL exceeds the local limit")
+            previous = self.leases.get(ip, 0)
+            started = self.first_seen[ip] if previous > now else now
+            if expires > started + limits["max_continuous_quarantine"]:
+                raise ValueError("continuous quarantine exceeds the local limit")
+            first_seen[ip] = started
+            changed += expires > previous
+        while self.changes and self.changes[0][0] <= monotonic - 60:
+            self.changes.popleft()
+        if changed and changed + sum(count for _, count in self.changes) > limits["max_quarantine_changes_per_minute"]:
+            raise ValueError("quarantine additions and renewals exceed the local rate limit")
+        if changed:
+            self.changes.append((monotonic, changed))
+        self.leases = leases
+        self.first_seen = first_seen
+        return leases
+
+    def reputation(self, feed, now):
+        if len(feed) > self.limits["max_reportedip_ips"]:
+            raise ValueError("ReportedIP snapshot exceeds the local address limit")
+        prior = {ip for ip, expiry in self.reportedip.items() if expiry > now}
+        if prior and len(prior.symmetric_difference(feed)) > self.limits["max_reportedip_changes"]:
+            raise ValueError("ReportedIP snapshot change exceeds the local limit")
+        self.reportedip = feed
+        return feed
+
+
 class Probe:
-    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None):
+    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None, limits=None):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -959,6 +1011,8 @@ class Probe:
         self.audit = audit_log
         self.http_guards = http_guards
         self.inventory = inventory
+        self.budget = SnapshotBudget(limits or {})
+        self.rejection_at = {}
         self.coordinator = None
         self.coordinator_seen = False
         self.retry_extensions_at = 0
@@ -1022,6 +1076,12 @@ class Probe:
                             capabilities=coordinator["capabilities"] if coordinator else [])
         return response
 
+    def warn_snapshot_rejected(self, snapshot, error):
+        now = time.monotonic()
+        if now >= self.rejection_at.get(snapshot, 0):
+            self.audit.emit("fleet_snapshot_rejected", 4, snapshot=snapshot, detail=str(error)[:180])
+            self.rejection_at[snapshot] = now + 60
+
     def run(self):
         pending = []
         version = "" if self.reportedip else None
@@ -1063,18 +1123,32 @@ class Probe:
                         raise ValueError("invalid Fleet Guard lease expiry")
                     if expiry > current:
                         leases[ip] = expiry
+                try:
+                    leases = self.budget.quarantine(leases, stamp, current, time.monotonic())
+                except ValueError as error:
+                    self.warn_snapshot_rejected("quarantines", error)
+                    leases = self.budget.leases
+                valid_snapshot = True
                 if self.reportedip:
-                    incoming = response["feed_version"]
-                    if incoming != version:
-                        content = response["reportedip"]
-                        if incoming:
-                            if not isinstance(content, str) or hashlib.sha256(content.encode()).hexdigest() != incoming:
-                                raise ValueError("Fleet Guard ReportedIP snapshot checksum mismatch")
-                            feed = self.parse_feed(content)
-                        else:
-                            feed = {}
-                        version = incoming
-                pending.clear()
+                    try:
+                        incoming = response["feed_version"]
+                        if not isinstance(incoming, str) or (incoming and not re.fullmatch(r"[a-f0-9]{64}", incoming)):
+                            raise ValueError("invalid Fleet Guard ReportedIP snapshot version")
+                        if incoming != version:
+                            content = response["reportedip"]
+                            if incoming:
+                                if not isinstance(content, str) or hashlib.sha256(content.encode()).hexdigest() != incoming:
+                                    raise ValueError("Fleet Guard ReportedIP snapshot checksum mismatch")
+                                candidate = self.parse_feed(content)
+                            else:
+                                candidate = {}
+                            feed = self.budget.reputation(candidate, current)
+                            version = incoming
+                    except (ValueError, KeyError, TypeError, csv.Error) as error:
+                        self.warn_snapshot_rejected("reportedip", error)
+                        valid_snapshot = False
+                if valid_snapshot:
+                    pending.clear()
                 try:
                     self.outbox.get_nowait()
                 except Empty:

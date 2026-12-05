@@ -101,6 +101,19 @@ For a persistent deployment, use a fixed private state directory and supervise t
 
 Fleet settings live in the same policy JSON. The coordinator receives the IP, rule name, and observation time from explicitly selected rules on direct-ingress logs. Feed matches, Wazuh alerts, proxied sources, and trial events stay out of fleet votes. A probe in `observe` can still vote when its operator has selected fleet rules. On the receiver, `fleet.mode: "observe"` logs matches without adding fleet firewall rules. Use a normal policy trial with `fleet.mode` and the main `mode` both set to `enforce` to test activation. The nftables timeouts still expire when the coordinator is unreachable.
 
+Upgraded probes limit the remote policy they accept, including when a legacy coordinator sends it. Existing configuration files inherit these defaults. Override them under `fleet.limits` on each probe when sizing a deployment.
+
+| Key | Default |
+| --- | ---: |
+| `max_quarantines` | 4,096 addresses |
+| `max_quarantine_ttl` | 3,600 seconds per lease |
+| `max_quarantine_changes_per_minute` | 4,096 additions or expiry extensions in a rolling minute, including the first sync |
+| `max_continuous_quarantine` | 86,400 seconds of consecutive lease coverage within a probe process |
+| `max_reportedip_ips` | 200,000 addresses |
+| `max_reportedip_changes` | 20,000 changed addresses when replacing a feed that still has active entries |
+
+If a snapshot exceeds a limit, review the `fleet_snapshot_rejected` audit event. The previous accepted entries keep their original expiries, and the other remote snapshot can still be accepted. Local policy and trusted exemptions continue to apply. Tune limits using the existing fleet's size and turnover before rolling out to enforcing probes.
+
 Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token and retract its active quarantines. Use `fleet release IP` to end a specific quarantine and clear its recorded votes. Connected probes reconcile with the coordinator on their next sync. Keep abandoned local probe credentials protected until removed.
 
 Coordinator-side voting permission is independent of the probe's local rules. Existing enrolled probes retain their default permission during upgrades. Use `fleet invite --observer vps-staging` to enroll a probe that can sync and receive quarantines with its outgoing votes disabled. Use `fleet vote-permission vps-staging deny` to withdraw a probe's votes and quarantines issued with its evidence while keeping its enrollment. Use `allow` to restore permission. Check **Voting** in the dashboard. Deploy a coordinator build with voting permissions before using this feature. During coordinator rollback, a build that predates the feature requires other controls for observer-only probes.

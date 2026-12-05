@@ -138,6 +138,27 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(batches, [batches[0], batches[0], []])
         self.assertEqual(probe.outbox.get_nowait(), ({}, {}))
 
+    def test_remote_budgets_limit_new_and_renewed_quarantines_and_feed_changes(self):
+        quota = fleet.SnapshotBudget({"max_quarantines": 2, "max_quarantine_ttl": 60,
+                                      "max_quarantine_changes_per_minute": 2, "max_continuous_quarantine": 90,
+                                      "max_reportedip_ips": 2, "max_reportedip_changes": 1})
+        first = {"8.8.8.8": 1060}
+        second = {"8.8.8.8": 1061, "1.1.1.1": 1060}
+        self.assertEqual(quota.quarantine(first, 1000, 1000, 0), first)
+        with self.assertRaisesRegex(ValueError, "rate limit"):
+            quota.quarantine(second, 1001, 1001, 1)
+        self.assertEqual(quota.leases, first)
+        self.assertEqual(quota.quarantine({"8.8.8.8": 1061}, 1001, 1001, 1), {"8.8.8.8": 1061})
+        with self.assertRaisesRegex(ValueError, "continuous"):
+            quota.quarantine({"8.8.8.8": 1091}, 1040, 1040, 40)
+        with self.assertRaisesRegex(ValueError, "TTL"):
+            quota.quarantine({"1.1.1.1": 1200}, 1100, 1100, 100)
+        self.assertEqual(quota.quarantine({"1.1.1.1": 1160}, 1100, 1100, 100), {"1.1.1.1": 1160})
+        self.assertEqual(quota.reputation(first, 1000), first)
+        with self.assertRaisesRegex(ValueError, "change"):
+            quota.reputation({"1.1.1.1": 2000}, 1001)
+        self.assertEqual(quota.reputation({"1.1.1.1": 2000}, 1061), {"1.1.1.1": 2000})
+
     def test_sources_must_be_public_exact_addresses_within_window(self):
         _, a = self.enroll("alpha")
         _, b = self.enroll("beta")

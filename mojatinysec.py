@@ -283,11 +283,13 @@ class Config:
         if self.graylog:
             strings([self.graylog["host"]])
             integer(self.graylog.get("port", 12201), 1, 65535)
-        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards")
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
         self.fleet_reportedip = options.get("reportedip", False)
+        limits = settings(options.get("limits", {}), " ".join(fleet.LIMITS))
+        self.fleet_limits = {name: integer(value, *fleet.LIMITS[name][1:]) for name, value in limits.items()}
         self.fleet_http_guards = tuple(map(absolute, strings(options.get("http_guards", []))))
         if len(set(self.fleet_http_guards)) != len(self.fleet_http_guards) or len(self.fleet_http_guards) > http_guard.MAX_GUARDS:
             raise ValueError("fleet.http_guards must list up to eight distinct snippet paths")
@@ -1732,12 +1734,12 @@ class Runtime:
             return
         self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
                                        fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
-                                       inventory=fleet_inventory(self.config, self.trial))
+                                       inventory=fleet_inventory(self.config, self.trial), limits=self.config.fleet_limits)
         self.fleet_probe.start()
 
     def fleet_options(self, config):
-        if config.fleet_kernel and (config.fleet_credentials, config.fleet_reportedip) == (
-                self.config.fleet_credentials, self.config.fleet_reportedip):
+        if config.fleet_kernel and (config.fleet_credentials, config.fleet_reportedip, config.fleet_limits) == (
+                self.config.fleet_credentials, self.config.fleet_reportedip, self.config.fleet_limits):
             return {"fleet_snapshot": self.fleet_snapshot}
         return {}
 
@@ -1784,8 +1786,8 @@ class Runtime:
                 break
 
     def switch(self, config, data, versions):
-        fleet_changed = (config.fleet_credentials, config.fleet_reportedip, config.graylog) != (
-            self.config.fleet_credentials, self.config.fleet_reportedip, self.config.graylog)
+        fleet_changed = (config.fleet_credentials, config.fleet_reportedip, config.graylog, config.fleet_limits) != (
+            self.config.fleet_credentials, self.config.fleet_reportedip, self.config.graylog, self.config.fleet_limits)
         if self.fleet_probe and fleet_changed:
             self.fleet_probe.close()
             self.fleet_probe = None
