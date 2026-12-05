@@ -30,7 +30,9 @@ The root-only record at `/usr/local/share/mojatinysec/last-verified-release.json
 
 `--verify-installed` compares the recorded contents, permissions and ownership with the files on disk without executing them. It reports changed paths and exits with status 1 for a mismatch or for an older record without the file list. The local result relies on the root-owned record from the verified installation. Review local policy, optional files installed separately, systemd overrides and the running service through the upgrade workflow.
 
-For rollback, select the previous trusted tag and commit and use the same verified installation procedure and matching deployment configuration. An installation that fails verification leaves the previous successful record in place. Use the older-verifier procedure when your installed helper can prepare a release. Use the first-install verification procedure when the helper is unavailable.
+For a release with a host file list, an installer error, verification mismatch, or controlled interruption triggers restoration of the previous stock files and receipt. Stock files added by that attempt are removed. The installer keeps the local policy and drop-ins outside the stock file list. If restoration is incomplete, the error shows the remaining issues and the path to the private backup. A forced kill or power loss can interrupt this recovery. Check the installed files before a restart if the upgrade was interrupted.
+
+For an explicit rollback, select the previous trusted tag and commit and use the same verified installation procedure and matching deployment configuration. Releases without a host file list use the older install and rollback workflow. Use the older-verifier procedure when your installed helper can prepare a release. Use the first-install verification procedure when the helper is unavailable.
 
 ### Upgrade from an older verifier
 

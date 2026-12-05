@@ -24,7 +24,7 @@ fi
 install -d -m 0755 /usr/local/sbin /etc/systemd/system
 install -d -m 0750 /etc/mojatinysec /usr/local/share/mojatinysec
 while IFS=' ' read -r mode source target || [ -n "$mode" ]; do
-    install -m "$mode" -- "$source" "$target"
+    install -T -m "$mode" -- "$source" "$target"
 done < examples/host-install.files
 if [ ! -e /etc/mojatinysec/config.json ]; then
     install -m 0640 examples/config.json /etc/mojatinysec/config.json

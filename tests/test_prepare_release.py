@@ -131,7 +131,7 @@ class PrepareReleaseTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
         self.assertFalse(args.directory.exists())
 
-    def test_verifies_stock_files_and_keeps_previous_record_after_a_mismatch(self):
+    def test_verifies_stock_files_and_restores_the_previous_install_after_a_mismatch(self):
         executable = self.root / "installed"
         timer = self.root / "example.timer"
         record = self.root / "share" / "last-verified-release.json"
@@ -156,7 +156,8 @@ class PrepareReleaseTests(unittest.TestCase):
         install = runpy.run_path(PREPARE)["install_release"]
         verify_installed = install.__globals__["verify_installed"]
         settings = {"INSTALLED_COMMAND": executable, "RELEASE_RECORD": record,
-                    "INSTALL_DIRS": {self.root}, "require_root": lambda _: None}
+                    "INSTALL_DIRS": {self.root}, "SYSTEMD_RUNTIME": self.root / "no-systemd",
+                    "require_root": lambda _: None}
         args = argparse.Namespace(tag="v1.2.4", signers=self.signers, source=str(self.repo), commit=None, directory=None)
         with patch.dict(install.__globals__, settings):
             install(args)
@@ -172,12 +173,43 @@ class PrepareReleaseTests(unittest.TestCase):
             executable.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n")
             self.assertEqual(verify_installed()["issues"], {str(executable): ["sha256 differs"]})
             self.assertFalse(marker.exists())
+            previous_executable = executable.read_bytes()
+            previous_timer = timer.read_bytes()
 
             args.tag = "v1.2.5"
             with self.assertRaisesRegex(ValueError, "installed files do not match the verified source"):
                 install(args)
             self.assertEqual(record.read_bytes(), first)
-            self.assertEqual(verify_installed()["issues"], {str(timer): ["sha256 differs"]})
+            self.assertEqual(timer.read_bytes(), previous_timer)
+            self.assertEqual(executable.read_bytes(), previous_executable)
+            self.assertEqual(verify_installed()["issues"], {str(executable): ["sha256 differs"]})
+
+            timer.unlink()
+            with self.assertRaisesRegex(ValueError, "installed files do not match the verified source"):
+                install(args)
+            self.assertFalse(timer.exists())
+            self.assertEqual(record.read_bytes(), first)
+            self.assertEqual(list(record.parent.glob(".install-backup-*")), [])
+
+    def test_incomplete_stock_file_restore_keeps_the_private_backup(self):
+        executable = self.root / "installed"
+        executable.write_text("before installation\n")
+        record = self.root / "last-verified-release.json"
+        record.write_text("previous receipt\n")
+        install = runpy.run_path(PREPARE)["install_release"]
+        restore = install.__globals__["restore_failed_install"]
+        with patch.dict(install.__globals__, {
+            "INSTALL_DIRS": {self.root}, "RELEASE_RECORD": record,
+            "restore_host_files": lambda *_: {str(executable): "fixture could not write the file"},
+        }):
+            with self.assertRaisesRegex(ValueError, "Stock file restoration incomplete. Backup:"):
+                with restore({str(executable): {}}):
+                    executable.write_text("incomplete installation\n")
+                    raise OSError("the fixture installer stopped")
+        backup, = self.root.glob(".install-backup-*")
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o700)
+        self.assertEqual((backup / executable.relative_to("/")).read_text(), "before installation\n")
+        self.assertEqual((backup / record.relative_to("/")).read_text(), "previous receipt\n")
 
     def test_rejects_unsigned_untrusted_and_mismatched_tags(self):
         self.git("tag", "v2-lightweight")

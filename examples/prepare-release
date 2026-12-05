@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -23,6 +24,7 @@ INSTALLED_COMMAND = Path("/usr/local/sbin/mojatinysec")
 RELEASE_RECORD = Path("/usr/local/share/mojatinysec/last-verified-release.json")
 INSTALL_DIRS = {INSTALLED_COMMAND.parent, RELEASE_RECORD.parent, Path("/etc/systemd/system")}
 INSTALL_MODES = ("0644", "0755")
+SYSTEMD_RUNTIME = Path("/run/systemd/system")
 
 
 def require_root(option):
@@ -61,7 +63,8 @@ def file_metadata(path, *, owned=False):
 
 def install_path(value):
     path = Path(value)
-    if path.parent not in INSTALL_DIRS or str(path) != value or path.name == "..":
+    if (path.parent not in INSTALL_DIRS or str(path) != value or path.name == ".."
+            or path in (RELEASE_RECORD, RELEASE_RECORD.with_suffix(".lock"))):
         raise ValueError(f"invalid installed file path: {value}")
     return path
 
@@ -129,6 +132,90 @@ def verify_installed():
         issues = host_file_issues(files)
         return {"release": identity, "state": "changed" if issues else "verified",
                 "files_checked": len(files), "issues": issues}
+
+
+def copy_stock_file(source, destination):
+    subprocess.run(["/usr/bin/cp", "-aT", "--", str(source), str(destination)], check=True)
+
+
+def restore_host_files(backup, paths, absent):
+    errors = {}
+    for path in paths:
+        try:
+            if path in absent:
+                path.unlink(missing_ok=True)
+            else:
+                with tempfile.TemporaryDirectory(prefix=".mojatinysec-restore-", dir=path.parent) as directory:
+                    replacement = Path(directory) / "restored"
+                    copy_stock_file(backup / path.relative_to("/"), replacement)
+                    replacement.replace(path)
+        except (OSError, subprocess.SubprocessError) as error:
+            errors[str(path)] = str(error)
+    if SYSTEMD_RUNTIME.is_dir():
+        try:
+            subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as error:
+            errors["systemd daemon-reload"] = str(error)
+    return errors
+
+
+@contextmanager
+def restore_failed_install(files):
+    if files is None:
+        yield
+        return
+    paths = [*map(install_path, files), RELEASE_RECORD]
+    backup = Path(tempfile.mkdtemp(prefix=".install-backup-", dir=RELEASE_RECORD.parent))
+    absent = set()
+    keep_backup = False
+    try:
+        for path in paths:
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                absent.add(path)
+                continue
+            if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                raise ValueError(f"cannot back up {path} before the installer runs")
+            copy = backup / path.relative_to("/")
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy_stock_file(path, copy)
+        (backup / "previously-absent.json").write_text(json.dumps(sorted(map(str, absent))) + "\n", encoding="utf-8")
+        try:
+            yield
+        except BaseException as original:
+            keep_backup = True
+            previous_signals = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+            try:
+                if errors := restore_host_files(backup, paths, absent):
+                    detail = str(original) or type(original).__name__
+                    raise ValueError(f"{detail}. Stock file restoration incomplete. Backup: {backup}. "
+                                     f"Problems: {json.dumps(errors)}") from original
+                keep_backup = False
+                print("Restored stock files and the release record from before installation.", file=sys.stderr)
+            finally:
+                for sig, previous in previous_signals.items():
+                    signal.signal(sig, previous)
+            raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def launch_installer(source, env):
+    command = ["/bin/sh", "install.sh"]
+    with subprocess.Popen(command, cwd=source, env=env, start_new_session=True) as installer:
+        try:
+            result = installer.wait()
+        except BaseException:
+            try:
+                os.killpg(installer.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            installer.wait()
+            raise
+    if result:
+        raise subprocess.CalledProcessError(result, command)
 
 
 def prepare(args):
@@ -214,26 +301,33 @@ def install_release(args):
         if not expected:
             raise ValueError("the verified release did not report a build version")
         RELEASE_RECORD.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-        with install_lock(exclusive=True):
-            subprocess.run(["/bin/sh", "install.sh"], cwd=source, env=env, check=True)
-            if files is not None:
-                if issues := host_file_issues(files):
-                    raise ValueError(f"installed files do not match the verified source: {json.dumps(issues)}")
-                receipt["files"] = files
-            installed = subprocess.check_output([str(INSTALLED_COMMAND), "--version"], env=env, text=True).strip()
-            if installed != expected:
-                raise ValueError("the installed build does not match the verified source")
-            receipt["build"] = installed
-            record = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".verified-release-",
-                                                dir=RELEASE_RECORD.parent, delete=False)
-            temporary = Path(record.name)
-            try:
-                with record:
-                    json.dump(receipt, record)
-                    record.write("\n")
-                temporary.replace(RELEASE_RECORD)
-            finally:
-                temporary.unlink(missing_ok=True)
+        def terminate(_signal, _frame):
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            with install_lock(exclusive=True), restore_failed_install(files):
+                launch_installer(source, env)
+                if files is not None:
+                    if issues := host_file_issues(files):
+                        raise ValueError(f"installed files do not match the verified source: {json.dumps(issues)}")
+                    receipt["files"] = files
+                installed = subprocess.check_output([str(INSTALLED_COMMAND), "--version"], env=env, text=True).strip()
+                if installed != expected:
+                    raise ValueError("the installed build does not match the verified source")
+                receipt["build"] = installed
+                record = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".verified-release-",
+                                                    dir=RELEASE_RECORD.parent, delete=False)
+                temporary = Path(record.name)
+                try:
+                    with record:
+                        json.dump(receipt, record)
+                        record.write("\n")
+                    temporary.replace(RELEASE_RECORD)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
         return RELEASE_RECORD
 
 
@@ -259,6 +353,8 @@ def main():
             print(json.dumps(report, indent=2))
             return int(report["state"] != "verified")
         print(install_release(args) if args.install else prepare(args))
+    except KeyboardInterrupt:
+        parser.exit(130, "Release operation interrupted.\n")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Release verification failed. {error}\n")
 
