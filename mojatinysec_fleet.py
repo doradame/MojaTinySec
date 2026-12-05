@@ -16,7 +16,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
-from queue import Empty, Full, Queue
+from queue import Empty, Queue
 import re
 import secrets
 import socket
@@ -39,6 +39,7 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 MAX_PROBES = 128
 MAX_LEASES = 4096
 MAX_SIGNALS = 64
+MAX_QUEUED_SIGNALS = 512
 MAX_WITNESSES = 10
 MAX_PROOF_LEASES = 128
 MAX_PROOF_HISTORY = 8192
@@ -1377,7 +1378,9 @@ class Probe:
         self.vote_signature_ack_required = False
         self.retry_extensions_at = 0
         self.legacy_guards = True
-        self.inbox = Queue(maxsize=512)
+        self.inbox = deque()
+        self.pending = []
+        self.signal_lock = Lock()
         self.outbox = Queue(maxsize=1)
         self.stopping = Event()
         self.proof_state_lock = Lock()
@@ -1387,19 +1390,41 @@ class Probe:
     def start(self):
         self.thread.start()
 
-    def close(self):
-        with self.proof_state_lock:
+    def close(self, *, reason="service_stopped"):
+        with self.proof_state_lock, self.signal_lock:
+            if self.stopping.is_set():
+                return
             self.stopping.set()
+            queued, unconfirmed = len(self.inbox), len(self.pending)
+            self.inbox.clear()
+            self.pending.clear()
+        if queued or unconfirmed:
+            self.audit.emit("fleet_signals_discarded", 4, count=queued + unconfirmed,
+                            queued=queued, unconfirmed=unconfirmed, reason=reason)
 
     def signal(self, ip, rule, stamp):
         try:
-            ip = public_ip(str(ip))
-            self.inbox.put_nowait({"ip": ip, "rule": rule, "stamp": int(stamp)})
-            return True
+            entry = {"ip": public_ip(str(ip)), "rule": rule, "stamp": int(stamp)}
         except ValueError:
             return True
-        except Full:
-            return False
+        with self.signal_lock:
+            if self.stopping.is_set() or len(self.inbox) >= MAX_QUEUED_SIGNALS:
+                return False
+            self.inbox.append(entry)
+        return True
+
+    def signal_batch(self, now):
+        with self.signal_lock:
+            while self.inbox and len(self.pending) < MAX_SIGNALS:
+                self.pending.append(self.inbox.popleft())
+            valid = [entry for entry in self.pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
+            expired = len(self.pending) - len(valid)
+            self.pending = valid
+            return self.pending.copy(), expired
+
+    def retire_signal_batch(self):
+        with self.signal_lock:
+            self.pending.clear()
 
     def exchange(self, base, guards):
         extensions = {}
@@ -1422,7 +1447,7 @@ class Probe:
         try:
             response = request(self.url, "/v1/sync", base | extensions, self.secret)
         except RequestRejected as error:
-            if error.status != 400 or not extensions:
+            if error.status != 400 or not extensions or self.stopping.is_set():
                 raise
             response = request(self.url, "/v1/sync", base, self.secret)
             self.retry_extensions_at = time.monotonic() + 60
@@ -1470,22 +1495,14 @@ class Probe:
                                           commit=lambda: proof.record(history, verified))
 
     def run(self):
-        pending = []
         version = "" if self.reportedip else None
         feed = {}
         warning_at = 0
         ack_warning_at = 0
         guard_errors = set()
         while not self.stopping.is_set():
-            try:
-                while len(pending) < MAX_SIGNALS:
-                    pending.append(self.inbox.get_nowait())
-            except Empty:
-                pass
-            now = int(time.time())
-            before_expiry = len(pending)
-            pending = [entry for entry in pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
-            if expired := before_expiry - len(pending):
+            pending, expired = self.signal_batch(int(time.time()))
+            if expired:
                 self.audit.emit("fleet_signals_expired", 4, count=expired)
             try:
                 discovery_only = self.quorum_proof and self.quorum_proof.signer and not self.coordinator_seen
@@ -1497,12 +1514,14 @@ class Probe:
                     for path in unavailable - guard_errors:
                         self.audit.emit("http_guard_status_unavailable", 4, path=str(path))
                     guard_errors = unavailable
+                if self.stopping.is_set():
+                    return
                 response, signatures_confirmed = self.exchange(payload, guards)
                 receipt_required = self.signal_ack_required or self.vote_signature_ack_required
                 if receipt_required and signals:
                     if (response.get("signal_ack") == signal_receipt(signals)
                             and (not self.vote_signature_ack_required or signatures_confirmed)):
-                        signals.clear()
+                        self.retire_signal_batch()
                     elif (monotonic := time.monotonic()) >= ack_warning_at:
                         self.audit.emit("fleet_signal_ack_unconfirmed", 4, count=len(signals))
                         ack_warning_at = monotonic + 60
@@ -1557,8 +1576,8 @@ class Probe:
                     except (ValueError, KeyError, TypeError, csv.Error) as error:
                         self.warn_snapshot_rejected("reportedip", error)
                         valid_snapshot = False
-                if valid_snapshot and not receipt_required:
-                    signals.clear()
+                if valid_snapshot and not receipt_required and signals:
+                    self.retire_signal_batch()
                 try:
                     self.outbox.get_nowait()
                 except Empty:
@@ -1566,6 +1585,8 @@ class Probe:
                 self.outbox.put_nowait((leases, feed))
                 warning_at = 0
             except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+                if self.stopping.is_set():
+                    return
                 if time.monotonic() >= warning_at:
                     self.audit.emit("fleet_sync_failed", 4, detail=str(error)[:180])
                     warning_at = time.monotonic() + 60

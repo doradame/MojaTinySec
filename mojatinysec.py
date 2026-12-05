@@ -2566,10 +2566,9 @@ class Runtime:
                 break
 
     def switch(self, config, data, versions):
-        fleet_changed = (config.fleet_snapshot_settings != self.config.fleet_snapshot_settings
-                         or config.graylog != self.config.graylog)
+        fleet_changed = config.fleet_snapshot_settings != self.config.fleet_snapshot_settings
         if self.fleet_probe and fleet_changed:
-            self.fleet_probe.close()
+            self.fleet_probe.close(reason="configuration_changed")
             self.fleet_probe = None
             self.fleet_snapshot = ({}, {})
             self.fleet_received = False
@@ -2582,6 +2581,8 @@ class Runtime:
         if config.graylog != self.config.graylog:
             self.audit.close()
             self.audit = Audit(config.graylog, component=self.audit_component)
+            if self.fleet_probe:
+                self.fleet_probe.audit = self.audit
         self.config = config
         self.enforce = config.mode == "enforce"
         self.policy = Policy(config)

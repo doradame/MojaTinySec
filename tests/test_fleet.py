@@ -357,6 +357,76 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(len(batches[0]), 1)
         self.assertEqual(batches, [batches[0], batches[0], []])
         self.assertEqual(probe.outbox.get_nowait(), ({}, {}))
+        self.assertNotIn("fleet_signals_discarded", [event.args[0] for event in probe.audit.emit.call_args_list])
+
+    def test_closing_probe_accounts_for_queued_and_unconfirmed_signals_once(self):
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
+        exchanging = Event()
+        release = Event()
+
+        def exchange(_url, _path, payload, _secret):
+            exchanging.set()
+            release.wait(5)
+            return {"coordinator": fleet.identity(), "signal_ack": fleet.signal_receipt(payload["signals"]),
+                    "server_time": int(time.time()), "leases": []}
+
+        self.assertTrue(probe.signal("8.8.8.8", "one", self.now))
+        with patch.object(fleet, "request", side_effect=exchange):
+            probe.start()
+            try:
+                self.assertTrue(exchanging.wait(2))
+                self.assertTrue(probe.signal("1.1.1.1", "two", self.now))
+                probe.close(reason="configuration_changed")
+                probe.close()
+                self.assertTrue(probe.thread.is_alive())
+                self.assertFalse(probe.signal("1.1.1.1", "three", self.now))
+                audit.emit.assert_called_once_with("fleet_signals_discarded", 4, count=2,
+                                                   queued=1, unconfirmed=1, reason="configuration_changed")
+            finally:
+                release.set()
+                probe.thread.join(2)
+        self.assertFalse(probe.thread.is_alive())
+        self.assertEqual(probe.signal_batch(self.now), ([], 0))
+
+    def test_graylog_only_change_keeps_the_fleet_session_and_pending_signals(self):
+        base = {"fleet": {"credentials": str(self.path / "fleet.json")}}
+        config = sec.Config(raw=base)
+        older_audit, newer_audit = Mock(), Mock()
+        runtime = sec.Runtime(config, older_audit)
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, older_audit)
+        runtime.fleet_probe = probe
+        probe.signal_ack_required = True
+        self.assertTrue(probe.signal("8.8.8.8", "probe", self.now))
+        snapshot = ({"8.8.4.4": self.now + 120}, {})
+        runtime.fleet_snapshot = snapshot
+        updated = sec.Config(raw={**base, "graylog": {"host": "graylog.example.test"}})
+
+        with patch.object(sec, "Audit", return_value=newer_audit), patch.object(runtime, "start_fleet") as start:
+            runtime.switch(updated, sec.Data(updated), ())
+        start.assert_not_called()
+        older_audit.close.assert_called_once()
+        self.assertIs(runtime.fleet_probe, probe)
+        self.assertIs(probe.audit, newer_audit)
+        self.assertIs(runtime.fleet_snapshot, snapshot)
+        self.assertTrue(probe.signal_ack_required)
+        self.assertEqual(probe.signal_batch(self.now), ([{"ip": "8.8.8.8", "rule": "probe", "stamp": self.now}], 0))
+
+    def test_stopping_during_optional_sync_skips_the_legacy_retry(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),
+                            inventory=sec.fleet_inventory(sec.Config(raw={})))
+        probe.coordinator_seen = True
+        probe.coordinator = dict(fleet.identity(), capabilities=[fleet.PROBE_INFO])
+        probe.signal("8.8.8.8", "probe", self.now)
+
+        def finish_request(_url, _path, payload, _secret):
+            self.assertIn("probe_info", payload)
+            probe.close()
+            raise fleet.RequestRejected(400)
+
+        with patch.object(fleet, "request", side_effect=finish_request) as request:
+            probe.run()
+        request.assert_called_once()
 
     def test_missing_ack_does_not_retire_signals_or_prevent_lease_delivery(self):
         audit = Mock()
