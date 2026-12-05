@@ -8,6 +8,7 @@ The MojaTinySec source and documentation are distributed under the [MIT License]
 | --- | --- | --- |
 | Python and its standard library | Runs the service, installer checks, and tests. | The [Python license stack](https://docs.python.org/3/license.html) includes the Python Software Foundation license and notices for earlier and incorporated components. |
 | SQLite | Stores unexpired bans through Python's `sqlite3` module. | [SQLite is dedicated to the public domain](https://www.sqlite.org/copyright.html). |
+| PyCA cryptography | Supplies Ed25519 on probes that enable signed Fleet votes or quorum verification. The system package is installed separately. | [PyCA cryptography license](https://github.com/pyca/cryptography/blob/main/LICENSE) offers Apache-2.0 or BSD-3-Clause. See the system package's notices for bundled components. |
 | nftables | Calls `nft` to inspect and update the host firewall. | GNU GPL version 2 is the main license for the [nftables tools](https://netfilter.org/projects/nftables/). Debian records individual exceptions in `/usr/share/doc/nftables/copyright`. |
 | iproute2 | Uses `ip` and `ss` for local discovery and diagnostics. | GNU GPL version 2 is the main license for [iproute2](https://www.kernel.org/pub/linux/utils/net/iproute2/). See `/usr/share/doc/iproute2/copyright` for Debian's package notices. |
 | systemd | Runs the service and provides the journal. | Mainly LGPL-2.1-or-later, with component-specific exceptions. [systemd license summary](https://github.com/systemd/systemd/blob/main/LICENSES/README.md) |

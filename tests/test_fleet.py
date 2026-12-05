@@ -3,6 +3,7 @@ import base64
 import contextlib
 from http.client import HTTPConnection
 from http.client import HTTPMessage
+from importlib.util import find_spec
 import io
 import json
 from pathlib import Path
@@ -180,6 +181,82 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(row["seen"], self.now + 4)
         self.assertFalse(row["can_vote"])
         self.assertEqual(data["archived"][0]["reason"], "voting disabled")
+
+    @unittest.skipUnless(find_spec("cryptography"), "optional Ed25519 dependency")
+    def test_signed_quorum_coexists_with_legacy_votes_and_enforces_freshness_locally(self):
+        labels = ("alpha", "bravo", "charlie")
+        tokens = {label: self.enroll(label)[1] for label in labels}
+        keys = {}
+        signers = {}
+        for label in labels[:2]:
+            key_path = self.path / f"{label}.key"
+            keys[label] = fleet.generate_vote_key(key_path)
+            signers[label] = fleet.QuorumProof({"realm": "test-fleet", "signer": {"probe": label, "key": str(key_path)}})
+            self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                fleet.generate_vote_key(key_path)
+        settings = {"realm": "test-fleet", "trusted_keys": keys, "max_vote_age": 60}
+        receiver = fleet.QuorumProof(settings)
+        proof_state = self.path / "proof-state.json"
+        def persist(content):
+            sec.atomic_json(proof_state, content)
+        receiver.restore_state(proof_state, persist)
+        ip = "8.8.8.8"
+        event = {"ip": ip, "rule": "probe", "stamp": self.now}
+        default = {"signals": [event], "feed_version": None, "mode": "observe", "applied": 0}
+        strict_sync = dict(default, signals=[], quorum_proof=True)
+        self.send(tokens["charlie"], event)
+        def signed_sync(label):
+            payload = dict(default, vote_signatures=signers[label].sign([event]))
+            return fleet.sync(self.state, tokens[label], payload, self.now)[1]
+        self.assertEqual(signed_sync("alpha"), [{"ip": ip, "expires": self.now + 120}])
+        self.assertEqual(fleet.sync(self.state, tokens["charlie"], strict_sync, self.now)[1], [])
+        self.assertEqual(signed_sync("bravo"), [{"ip": ip, "expires": self.now + 120}])
+        _, leases, _ = fleet.sync(self.state, tokens["charlie"], strict_sync, self.now)
+        self.assertEqual(len(leases), 1)
+        by_ip = {row["ip"]: row for row in leases}
+        candidate = {ip: self.now + 120}
+        accepted, history = receiver.snapshot(candidate, by_ip, self.now)
+        receiver.record(history, accepted)
+        self.assertEqual(accepted, {ip: self.now + 60})
+        wrong_realm = fleet.QuorumProof({"realm": "another-fleet", "trusted_keys": keys})
+        self.assertEqual(wrong_realm.snapshot(candidate, by_ip, self.now)[0], {})
+        with self.assertRaisesRegex(ValueError, "distinct Ed25519"):
+            fleet.QuorumProof({"realm": "test-fleet", "trusted_keys": dict(keys, bravo=keys["alpha"])})
+        recovered = fleet.QuorumProof(settings)
+        recovered.restore_state(proof_state, persist)
+        probe = fleet.Probe(self.url, tokens["charlie"], "observe", False, None, Mock(), quorum_proof=recovered)
+        self.assertEqual(probe.accept_quorum({}, candidate, by_ip, self.now + 1, self.now + 1), {})
+        self.assertEqual(probe.accept_quorum({"quorum_proof": True}, candidate, by_ip, self.now + 1, self.now + 1),
+                         accepted)
+        recovered.record(history, {})
+        receiver.restore_state(proof_state, persist)
+        self.assertEqual(receiver.snapshot(candidate, by_ip, self.now + 1)[0], {})
+        self.assertEqual(receiver.snapshot(candidate, by_ip, self.now + 60)[0], {})
+        fleet.set_vote_permission(self.state, "bravo", False, self.now + 2)
+        self.assertEqual(fleet.sync(self.state, tokens["charlie"], strict_sync, self.now + 2)[1], [])
+
+    @unittest.skipUnless(find_spec("cryptography"), "optional Ed25519 dependency")
+    def test_signing_probe_waits_for_capability_and_receipt(self):
+        key_path = self.path / "alpha.key"
+        fleet.generate_vote_key(key_path)
+        proof = fleet.QuorumProof({"realm": "test-fleet", "signer": {"probe": "alpha", "key": str(key_path)}})
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(), quorum_proof=proof)
+        probe.signal("8.8.8.8", "probe", self.now)
+        requests = []
+        def sync(_url, _path, payload, _secret):
+            requests.append(json.loads(json.dumps(payload)))
+            response = {"server_time": self.now, "leases": [], "coordinator": fleet.identity(),
+                        "signal_ack": fleet.signal_receipt(payload["signals"])}
+            if len(requests) == 3:
+                probe.close()
+                response["vote_signatures_ack"] = fleet.signal_receipt(payload["vote_signatures"])
+            return response
+        with patch.object(fleet, "request", side_effect=sync), patch.object(probe.stopping, "wait"):
+            probe.run()
+        self.assertEqual(requests[0]["signals"], [])
+        self.assertEqual(len(requests[1]["signals"]), 1)
+        self.assertEqual(requests[1], requests[2])
 
     def test_probe_retries_unacknowledged_signals_and_accepts_separate_receipts(self):
         probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock())

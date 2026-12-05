@@ -13,7 +13,7 @@ sh -n install.sh
 sh -n tests/firewall-smoke.sh
 ```
 
-Python 3.10 or newer is required. The standard library covers the runtime and test dependencies. Tests use documentation IP ranges and model nftables calls where kernel privileges are unavailable.
+Python 3.10 or newer is required. Install `python3-cryptography` to run the optional signed Fleet quorum tests. The standard library covers the other runtime and test dependencies. Tests use documentation IP ranges and model nftables calls where kernel privileges are unavailable.
 
 When changing policy or log parsing, include a sample that shows what should match, what should pass, and how a decision appears in the audit output. Test changes to the trial lifecycle against confirmation, expiry, explicit rollback, and service interruption.
 

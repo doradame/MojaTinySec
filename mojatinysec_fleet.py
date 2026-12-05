@@ -6,6 +6,7 @@ from collections import Counter, deque
 from contextlib import closing, contextmanager
 import csv
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import hmac
 import html
@@ -38,6 +39,12 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 MAX_PROBES = 128
 MAX_LEASES = 4096
 MAX_SIGNALS = 64
+MAX_WITNESSES = 10
+MAX_PROOF_LEASES = 128
+MAX_PROOF_HISTORY = 8192
+MAX_PROOF_STATE_BYTES = 2 * 1024 * 1024
+SIGNATURE = re.compile(r"[0-9a-f]{128}")
+PUBLIC_KEY = re.compile(r"[0-9a-f]{64}")
 MAX_REQUEST = 32 * 1024
 MAX_HTTP_INPUT = MAX_REQUEST + 32 * 1024
 TLS_HANDSHAKE_TIMEOUT = 5
@@ -64,7 +71,8 @@ PROTOCOL = 1
 PROBE_INFO = "probe-info-v1"
 HTTP_GUARDS = "http-guards-v1"
 SIGNAL_ACK = "signal-ack-v1"
-CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK)
+QUORUM_PROOF = "quorum-proof-v1"
+CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK, QUORUM_PROOF)
 CAPABILITY_LABELS = {
     "quarantines-v1": "Fleet quarantines",
     "signals-v1": "Rule votes",
@@ -72,6 +80,7 @@ CAPABILITY_LABELS = {
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
     SIGNAL_ACK: "Signal acknowledgments",
+    QUORUM_PROOF: "Signed quorum evidence",
 }
 MAX_INVENTORY = 24
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
@@ -181,13 +190,13 @@ def public_ip(value):
     return str(ip)
 
 
-def read_secret(path):
+def read_secret(path, limit=8192):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
         mode = os.fstat(file.fileno()).st_mode
         if not stat.S_ISREG(mode) or mode & 0o077:
             raise ValueError("Fleet Guard secrets require a regular file with mode 0600 or stricter")
-        data = file.read(8193)
-    if len(data) > 8192:
+        data = file.read(limit + 1)
+    if len(data) > limit:
         raise ValueError("Fleet Guard secret file is too large")
     return data
 
@@ -198,6 +207,149 @@ def credentials(path):
         return hub_url(raw["url"]), token(raw["token"])
     except (ValueError, KeyError, TypeError):
         raise ValueError("invalid Fleet Guard probe credentials (use a private JSON file created by fleet join)") from None
+
+
+def ed25519():
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    except ImportError:
+        raise ValueError("signed Fleet votes require the python3-cryptography package on the probe") from None
+    return Ed25519PrivateKey, Ed25519PublicKey
+
+
+def generate_vote_key(path):
+    private = ed25519()[0].generate()
+    from cryptography.hazmat.primitives import serialization
+
+    seed = private.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as file:
+        file.write(seed)
+        file.flush()
+        os.fsync(file.fileno())
+    return private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+
+
+class QuorumProof:
+    def __init__(self, raw):
+        if not isinstance(raw, dict) or set(raw) - {"realm", "signer", "trusted_keys", "minimum_votes", "max_vote_age"}:
+            raise ValueError("invalid Fleet quorum proof configuration")
+        self.realm = name(raw.get("realm"))
+        keys = raw.get("trusted_keys", {})
+        self.minimum_votes = raw.get("minimum_votes", 2)
+        self.max_vote_age = raw.get("max_vote_age", 1800)
+        if type(self.minimum_votes) is not int or not 2 <= self.minimum_votes <= MAX_WITNESSES:
+            raise ValueError("Fleet minimum_votes must be an integer from 2 to 10")
+        if type(self.max_vote_age) is not int or not 30 <= self.max_vote_age <= SIGNAL_LIFETIME:
+            raise ValueError("Fleet max_vote_age must be an integer from 30 to 3600")
+        if (not isinstance(keys, dict) or len(keys) > MAX_PROBES
+                or "trusted_keys" in raw and len(keys) < self.minimum_votes):
+            raise ValueError("provide enough independently trusted Fleet keys for the local quorum")
+        if not keys and "signer" not in raw:
+            raise ValueError("configure a Fleet vote signer or independently trusted keys")
+        private_key, public_key = ed25519()
+        self.keys = {}
+        used_keys = set()
+        for label, key in keys.items():
+            name(label)
+            if not isinstance(key, str) or not PUBLIC_KEY.fullmatch(key) or key in used_keys:
+                raise ValueError("each Fleet voter needs a distinct Ed25519 public key in lowercase hex")
+            used_keys.add(key)
+            self.keys[label] = public_key.from_public_bytes(bytes.fromhex(key))
+        self.signer = None
+        self.history = {}
+        self.active = {}
+        self.save_state = None
+        self.verify_cached = lru_cache(maxsize=2048)(self.verify)
+        if "signer" in raw:
+            signer = raw["signer"]
+            if (not isinstance(signer, dict) or set(signer) != {"probe", "key"}
+                    or not isinstance(signer["key"], str) or not Path(signer["key"]).is_absolute()):
+                raise ValueError("Fleet signer needs its enrolled probe name and an absolute private key path")
+            self.signer = (name(signer["probe"]), private_key.from_private_bytes(read_secret(signer["key"])))
+
+    def message(self, label, ip, rule, stamp):
+        return json.dumps([QUORUM_PROOF, self.realm, label, ip, rule, stamp], separators=(",", ":")).encode("ascii")
+
+    def sign(self, events):
+        label, key = self.signer
+        return [key.sign(self.message(label, event["ip"], event["rule"], event["stamp"])).hex() for event in events]
+
+    def verify(self, ip, label, rule, stamp, signature):
+        from cryptography.exceptions import InvalidSignature
+
+        try:
+            self.keys[label].verify(bytes.fromhex(signature), self.message(label, ip, rule, stamp))
+        except InvalidSignature:
+            return False
+        return True
+
+    def select(self, row, ip, now):
+        votes = row.get("votes", [])
+        if not isinstance(votes, list) or len(votes) > MAX_WITNESSES:
+            return None
+        trusted = {}
+        for vote in votes:
+            if not isinstance(vote, list) or len(vote) != 4:
+                continue
+            label, rule, stamp, signature = vote
+            if (not isinstance(label, str) or label not in self.keys
+                    or not isinstance(rule, str) or not NAME.fullmatch(rule)
+                    or type(stamp) is not int or not now - self.max_vote_age < stamp <= now + 30
+                    or not isinstance(signature, str) or not SIGNATURE.fullmatch(signature)):
+                continue
+            if stamp > trusted.get(label, 0) and self.verify_cached(ip, label, rule, stamp, signature):
+                trusted[label] = stamp
+        if len(trusted) < self.minimum_votes:
+            return None
+        return sorted(trusted.values(), reverse=True)[self.minimum_votes - 1]
+
+    def restore_state(self, path, save):
+        try:
+            data = json.loads(read_secret(path, MAX_PROOF_STATE_BYTES))
+        except FileNotFoundError:
+            self.save_state = save
+            return
+        if not isinstance(data, dict) or set(data) != {"history", "active"}:
+            raise ValueError("invalid Fleet proof state")
+        history, active = data["history"], data["active"]
+        if (not isinstance(history, dict) or len(history) > MAX_PROOF_HISTORY
+                or not isinstance(active, dict) or len(active) > MAX_PROOF_LEASES):
+            raise ValueError("invalid Fleet proof state")
+        for ip, record in history.items():
+            if (public_ip(ip) != ip or not isinstance(record, list) or len(record) != 2
+                    or any(type(stamp) is not int or stamp <= 0 for stamp in record)):
+                raise ValueError("invalid Fleet proof state")
+        if any(ip not in history or type(expiry) is not int or expiry != history[ip][1] for ip, expiry in active.items()):
+            raise ValueError("invalid active Fleet proofs in state")
+        self.history = {ip: tuple(record) for ip, record in history.items()}
+        self.active = active
+        self.save_state = save
+
+    def record(self, history, active):
+        if self.save_state is not None and (history != self.history or active != self.active):
+            self.save_state({"history": history, "active": active})
+        self.history = history
+        self.active = active
+
+    def snapshot(self, candidates, rows, current):
+        history = {ip: record for ip, record in self.history.items() if record[0] + self.max_vote_age > current}
+        leases = {}
+        for ip, requested in candidates.items():
+            cutoff = self.select(rows[ip], ip, current)
+            if cutoff is None:
+                continue
+            expires = min(requested, cutoff + self.max_vote_age)
+            if ip in history:
+                previous_cutoff, previous_expiry = history[ip]
+                if cutoff <= previous_cutoff:
+                    if cutoff != previous_cutoff or self.active.get(ip, 0) <= current:
+                        continue
+                    expires = min(expires, previous_expiry)
+            history[ip] = cutoff, expires
+            leases[ip] = expires
+        if len(history) > MAX_PROOF_HISTORY:
+            raise ValueError("Fleet quorum proof history is full")
+        return leases, history
 
 
 SCHEMA = """
@@ -232,6 +384,11 @@ def ensure_history(db):
     db.execute("CREATE TABLE IF NOT EXISTS http_guard_reports (probe TEXT PRIMARY KEY, guards TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS probe_info_reports (probe TEXT PRIMARY KEY, info TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS probe_vote_blocks (probe TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE IF NOT EXISTS signal_attestations (probe TEXT NOT NULL, ip TEXT NOT NULL, "
+               "seen INTEGER NOT NULL, signature TEXT NOT NULL, PRIMARY KEY (probe,ip)) WITHOUT ROWID")
+    db.execute("CREATE INDEX IF NOT EXISTS signal_attestations_seen ON signal_attestations (seen)")
+    db.execute("CREATE TRIGGER IF NOT EXISTS remove_signal_attestation AFTER DELETE ON signals BEGIN "
+               "DELETE FROM signal_attestations WHERE probe=OLD.probe AND ip=OLD.ip; END")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='probe_history'").fetchone():
         return
     for statement in HISTORY_SCHEMA:
@@ -393,7 +550,7 @@ def release(path, ip, now=None):
 
 
 def validated_sync(payload, now):
-    if (not isinstance(payload, dict) or set(payload) - {"http_guards", "probe_info"} != {
+    if (not isinstance(payload, dict) or set(payload) - {"http_guards", "probe_info", "quorum_proof", "vote_signatures"} != {
             "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
@@ -401,13 +558,19 @@ def validated_sync(payload, now):
             or payload["feed_version"] is not None
             and (not isinstance(payload["feed_version"], str) or not re.fullmatch(r"[a-f0-9]{0,64}", payload["feed_version"]))):
         raise ValueError("invalid Fleet Guard sync")
+    if type(payload.get("quorum_proof", False)) is not bool:
+        raise ValueError("invalid Fleet quorum proof request")
+    signatures = payload.get("vote_signatures")
+    if "vote_signatures" in payload and (not isinstance(signatures, list) or len(signatures) != len(payload["signals"])
+            or any(not isinstance(value, str) or not SIGNATURE.fullmatch(value) for value in signatures)):
+        raise ValueError("invalid Fleet vote signatures")
     events = []
-    for event in payload["signals"]:
+    for index, event in enumerate(payload["signals"]):
         if not isinstance(event, dict) or set(event) != {"ip", "rule", "stamp"} or type(event["stamp"]) is not int:
             raise ValueError("invalid Fleet Guard signal")
         ip, rule, stamp = public_ip(event["ip"]), name(event["rule"]), event["stamp"]
         if now - SIGNAL_LIFETIME <= stamp <= now + 30:
-            events.append((ip, rule, min(now, stamp)))
+            events.append((ip, rule, min(now, stamp), signatures[index] if signatures and stamp <= now else None))
     info = probe_info(payload["probe_info"]) if "probe_info" in payload else None
     return events, http_guard.validate_report(payload.get("http_guards", [])), info
 
@@ -417,6 +580,36 @@ def authorized_probe(db, digest):
     if row is None:
         raise Denied("probe is not authorized")
     return row["name"]
+
+
+def proof_leases(db):
+    votes = db.execute("""
+        WITH selected AS (
+            SELECT l.ip, l.expires FROM leases l
+            WHERE EXISTS (
+                SELECT 1 FROM signals s
+                JOIN signal_attestations a ON a.probe=s.probe AND a.ip=s.ip AND a.seen=s.seen
+                JOIN probes p ON p.name=s.probe AND p.revoked=0
+                WHERE s.ip=l.ip AND NOT EXISTS (SELECT 1 FROM probe_vote_blocks b WHERE b.probe=s.probe)
+                LIMIT 1 OFFSET 1
+            )
+            ORDER BY l.expires DESC, l.ip LIMIT ?
+        ), witnessed AS (
+            SELECT l.ip, l.expires, s.probe, s.rule, s.seen, a.signature,
+                ROW_NUMBER() OVER (PARTITION BY l.ip ORDER BY s.seen DESC, s.probe) AS rank
+            FROM selected l
+            JOIN signals s ON s.ip=l.ip
+            JOIN signal_attestations a ON a.probe=s.probe AND a.ip=s.ip AND a.seen=s.seen
+            JOIN probes p ON p.name=s.probe AND p.revoked=0
+            WHERE NOT EXISTS (SELECT 1 FROM probe_vote_blocks b WHERE b.probe=s.probe)
+        )
+        SELECT * FROM witnessed WHERE rank<=? ORDER BY ip, rank
+    """, (MAX_PROOF_LEASES, MAX_WITNESSES))
+    leases = {}
+    for row in votes:
+        entry = leases.setdefault(row["ip"], {"ip": row["ip"], "expires": row["expires"], "votes": []})
+        entry["votes"].append([row["probe"], row["rule"], row["seen"], row["signature"]])
+    return list(leases.values())
 
 
 def sync(path, node_token, payload, now):
@@ -446,13 +639,19 @@ def sync(path, node_token, payload, now):
         db.execute("DELETE FROM probe_history WHERE bucket<?", (now - HISTORY_SECONDS,))
         db.execute("DELETE FROM quarantine_history WHERE expires<?", (now - HISTORY_SECONDS,))
         db.execute("DELETE FROM signals WHERE seen<?", (now - SIGNAL_LIFETIME,))
+        db.execute("DELETE FROM signal_attestations WHERE seen<?", (now - SIGNAL_LIFETIME,))
         db.execute("DELETE FROM leases WHERE expires<=?", (now,))
         meta = db.execute("SELECT quorum,window,ttl FROM metadata").fetchone()
         fresh = set()
-        for ip, rule, stamp in events:
+        for ip, rule, stamp, signature in events:
             changed = db.execute("INSERT INTO signals (probe,ip,rule,seen) VALUES (?,?,?,?) "
                                  "ON CONFLICT(probe,ip) DO UPDATE SET rule=excluded.rule, seen=excluded.seen "
                                  "WHERE excluded.seen>signals.seen", (probe, ip, rule, stamp)).rowcount
+            if signature and (changed or db.execute("SELECT 1 FROM signals WHERE probe=? AND ip=? AND seen=? AND rule=?",
+                                                     (probe, ip, stamp, rule)).fetchone()):
+                db.execute("INSERT INTO signal_attestations VALUES (?,?,?,?) ON CONFLICT(probe,ip) DO UPDATE "
+                           "SET seen=excluded.seen,signature=excluded.signature "
+                           "WHERE excluded.seen>signal_attestations.seen", (probe, ip, stamp, signature))
             if changed and stamp >= now - meta["window"]:
                 fresh.add(ip)
         if events:
@@ -476,7 +675,11 @@ def sync(path, node_token, payload, now):
         if created:
             db.execute("DELETE FROM quarantine_history WHERE id<=(SELECT id FROM quarantine_history "
                        "ORDER BY id DESC LIMIT 1 OFFSET ?)", (MAX_QUARANTINE_HISTORY,))
-        active = [dict(row) for row in db.execute("SELECT ip,expires FROM leases ORDER BY ip")]
+        if payload.get("quorum_proof"):
+            db.commit()
+            active = proof_leases(db)
+        else:
+            active = [dict(row) for row in db.execute("SELECT ip,expires FROM leases ORDER BY ip")]
     return probe, active, created
 
 
@@ -903,6 +1106,10 @@ class Handler(BaseHTTPRequestHandler):
                 answer = {"server_time": now, "leases": leases, "coordinator": identity(),
                           "signal_ack": signal_receipt(payload["signals"]),
                           **self.server.reportedip(payload["feed_version"])}
+                if payload.get("quorum_proof"):
+                    answer["quorum_proof"] = True
+                if "vote_signatures" in payload:
+                    answer["vote_signatures_ack"] = signal_receipt(payload["vote_signatures"])
             self.respond(200, answer)
         except Denied:
             self.respond(403, {"error": "Fleet Guard authorization denied"})
@@ -969,7 +1176,7 @@ class SnapshotBudget:
         self.changes = deque()
         self.reportedip = {}
 
-    def quarantine(self, leases, server_time, now, monotonic):
+    def quarantine(self, leases, server_time, now, monotonic, commit=None):
         limits = self.limits
         if len(leases) > limits["max_quarantines"]:
             raise ValueError("quarantine count exceeds the local limit")
@@ -988,6 +1195,8 @@ class SnapshotBudget:
             self.changes.popleft()
         if changed and changed + sum(count for _, count in self.changes) > limits["max_quarantine_changes_per_minute"]:
             raise ValueError("quarantine additions and renewals exceed the local rate limit")
+        if commit is not None:
+            commit()
         if changed:
             self.changes.append((monotonic, changed))
         self.leases = leases
@@ -1005,7 +1214,8 @@ class SnapshotBudget:
 
 
 class Probe:
-    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None, limits=None):
+    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None,
+                 limits=None, quorum_proof=None):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -1014,6 +1224,7 @@ class Probe:
         self.audit = audit_log
         self.http_guards = http_guards
         self.inventory = inventory
+        self.quorum_proof = quorum_proof
         self.budget = SnapshotBudget(limits or {})
         self.rejection_at = {}
         self.coordinator = None
@@ -1023,6 +1234,7 @@ class Probe:
         self.inbox = Queue(maxsize=512)
         self.outbox = Queue(maxsize=1)
         self.stopping = Event()
+        self.proof_state_lock = Lock()
         self.applied = 0
         self.thread = Thread(target=self.run, name="fleet-guard", daemon=True)
 
@@ -1030,7 +1242,8 @@ class Probe:
         self.thread.start()
 
     def close(self):
-        self.stopping.set()
+        with self.proof_state_lock:
+            self.stopping.set()
 
     def signal(self, ip, rule, stamp):
         try:
@@ -1050,6 +1263,11 @@ class Probe:
                 extensions["probe_info"] = {"identity": identity(), "inventory": self.inventory}
             if guards is not None and HTTP_GUARDS in capabilities:
                 extensions["http_guards"] = guards
+            if self.quorum_proof and QUORUM_PROOF in capabilities:
+                if self.quorum_proof.keys:
+                    extensions["quorum_proof"] = True
+                if self.quorum_proof.signer and base["signals"]:
+                    extensions["vote_signatures"] = self.quorum_proof.sign(base["signals"])
         elif self.coordinator_seen and self.coordinator is None and self.legacy_guards and guards is not None:
             extensions["http_guards"] = guards
         try:
@@ -1062,8 +1280,13 @@ class Probe:
             if self.coordinator is None:
                 self.legacy_guards = False
             self.audit.emit("fleet_optional_sync_rejected", 4, extensions=sorted(extensions))
+            signatures = None
+        else:
+            signatures = extensions.get("vote_signatures")
         if not isinstance(response, dict):
             raise ValueError("invalid Fleet Guard sync response")
+        if signatures and response.get("vote_signatures_ack") != signal_receipt(signatures):
+            raise ValueError("Fleet Guard did not acknowledge the vote signatures")
         try:
             coordinator = peer_identity(response.get("coordinator"))
         except ValueError:
@@ -1085,6 +1308,20 @@ class Probe:
             self.audit.emit("fleet_snapshot_rejected", 4, snapshot=snapshot, detail=str(error)[:180])
             self.rejection_at[snapshot] = now + 60
 
+    def accept_quorum(self, response, leases, rows, server_time, current):
+        if response.get("quorum_proof") is not True:
+            self.warn_snapshot_rejected("quorum_proof", "waiting for signed quorum evidence")
+            return self.budget.leases
+        proof = self.quorum_proof
+        verified, history = proof.snapshot(leases, rows, current)
+        if len(verified) != len(leases):
+            self.warn_snapshot_rejected("quorum_proof", "quarantines need a fresh trusted quorum")
+        with self.proof_state_lock:
+            if self.stopping.is_set():
+                return self.budget.leases
+            return self.budget.quarantine(verified, server_time, current, time.monotonic(),
+                                          commit=lambda: proof.record(history, verified))
+
     def run(self):
         pending = []
         version = "" if self.reportedip else None
@@ -1100,7 +1337,9 @@ class Probe:
             now = int(time.time())
             pending = [entry for entry in pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
             try:
-                payload = {"mode": self.mode, "applied": self.applied, "signals": pending, "feed_version": version}
+                discovery_only = self.quorum_proof and self.quorum_proof.signer and not self.coordinator_seen
+                signals = [] if discovery_only else pending
+                payload = {"mode": self.mode, "applied": self.applied, "signals": signals, "feed_version": version}
                 guards = None
                 if self.http_guards:
                     guards, unavailable = http_guard.report_files(self.http_guards)
@@ -1110,15 +1349,18 @@ class Probe:
                 response = self.exchange(payload, guards)
                 if (self.coordinator and self.coordinator["protocol"] == PROTOCOL
                         and SIGNAL_ACK in self.coordinator["capabilities"]):
-                    if response.get("signal_ack") != signal_receipt(pending):
+                    if response.get("signal_ack") != signal_receipt(signals):
                         raise ValueError("Fleet Guard did not acknowledge the signal batch")
-                    pending.clear()
+                    signals.clear()
                 stamp = response["server_time"]
                 current = int(time.time())
                 rows = response["leases"]
                 if type(stamp) is not int or abs(stamp - current) > 30 or not isinstance(rows, list) or len(rows) > MAX_LEASES:
                     raise ValueError("invalid Fleet Guard lease response or out-of-sync clocks")
                 leases = {}
+                proof_rows = {} if self.quorum_proof and self.quorum_proof.keys else None
+                if proof_rows is not None and response.get("quorum_proof") is True and len(rows) > MAX_PROOF_LEASES:
+                    raise ValueError("too many Fleet quorum proofs")
                 for row in rows:
                     expiry = row["expires"]
                     ip = public_ip(row["ip"])
@@ -1126,9 +1368,16 @@ class Probe:
                         raise ValueError("invalid Fleet Guard lease expiry")
                     if expiry > current:
                         leases[ip] = expiry
+                        if proof_rows is not None:
+                            if ip in proof_rows:
+                                raise ValueError("duplicate Fleet quorum proof")
+                            proof_rows[ip] = row
                 try:
-                    leases = self.budget.quarantine(leases, stamp, current, time.monotonic())
-                except ValueError as error:
+                    if proof_rows is not None:
+                        leases = self.accept_quorum(response, leases, proof_rows, stamp, current)
+                    else:
+                        leases = self.budget.quarantine(leases, stamp, current, time.monotonic())
+                except (OSError, ValueError) as error:
                     self.warn_snapshot_rejected("quarantines", error)
                     leases = self.budget.leases
                 valid_snapshot = True
@@ -1151,7 +1400,7 @@ class Probe:
                         self.warn_snapshot_rejected("reportedip", error)
                         valid_snapshot = False
                 if valid_snapshot:
-                    pending.clear()
+                    signals.clear()
                 try:
                     self.outbox.get_nowait()
                 except Empty:

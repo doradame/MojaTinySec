@@ -309,13 +309,15 @@ class Config:
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
-        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits")
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
         self.fleet_reportedip = options.get("reportedip", False)
         limits = settings(options.get("limits", {}), " ".join(fleet.LIMITS))
         self.fleet_limits = {name: integer(value, *fleet.LIMITS[name][1:]) for name, value in limits.items()}
+        self.fleet_quorum = (settings(options["quorum_proof"], "realm signer trusted_keys minimum_votes max_vote_age")
+                             if "quorum_proof" in options else None)
         self.fleet_http_guards = tuple(map(absolute, strings(options.get("http_guards", []))))
         if len(set(self.fleet_http_guards)) != len(self.fleet_http_guards) or len(self.fleet_http_guards) > http_guard.MAX_GUARDS:
             raise ValueError("fleet.http_guards must list up to eight distinct snippet paths")
@@ -327,6 +329,10 @@ class Config:
     @property
     def fleet_kernel(self):
         return bool(self.fleet_credentials and self.fleet_mode == "enforce")
+
+    @property
+    def fleet_snapshot_settings(self):
+        return (self.fleet_credentials, self.fleet_reportedip, self.fleet_limits, self.fleet_quorum)
 
     @property
     def reputation_paths(self):
@@ -1913,14 +1919,26 @@ class Runtime:
         except (OSError, ValueError) as error:
             self.audit.emit("fleet_credentials_unavailable", 3, detail=error_text(error))
             return
+        try:
+            proof = fleet.QuorumProof(self.config.fleet_quorum) if self.config.fleet_quorum is not None else None
+            if proof and proof.keys and (directory := os.environ.get("STATE_DIRECTORY")):
+                scope = fleet.hash_token(f"{url}/{proof.realm}")
+                state = absolute(directory) / f"quorum-{scope}.json"
+                proof.restore_state(state, lambda content: atomic_json(state, content))
+        except (OSError, ValueError, RecursionError) as error:
+            self.audit.emit("fleet_quorum_config_invalid", 3, detail=error_text(error))
+            return
+        if proof:
+            self.audit.emit("fleet_quorum_configured", signing=bool(proof.signer), verifying=bool(proof.keys),
+                            trusted_keys=len(proof.keys), minimum_votes=proof.minimum_votes)
         self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
                                        fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
-                                       inventory=fleet_inventory(self.config, self.trial), limits=self.config.fleet_limits)
+                                       inventory=fleet_inventory(self.config, self.trial), limits=self.config.fleet_limits,
+                                       quorum_proof=proof)
         self.fleet_probe.start()
 
     def fleet_options(self, config):
-        if config.fleet_kernel and (config.fleet_credentials, config.fleet_reportedip, config.fleet_limits) == (
-                self.config.fleet_credentials, self.config.fleet_reportedip, self.config.fleet_limits):
+        if config.fleet_kernel and config.fleet_snapshot_settings == self.config.fleet_snapshot_settings:
             return {"fleet_snapshot": self.fleet_snapshot}
         return {}
 
@@ -1936,7 +1954,9 @@ class Runtime:
             for ip in sorted(added)[:20]:
                 self.audit.emit("fleet_quarantine_received", ip=ip, expires_at=snapshot[0][ip],
                                 mode=self.config.fleet_mode)
-            self.audit.emit("fleet_synced", quarantines=len(snapshot[0]), reportedip_ips=len(snapshot[1]))
+            self.audit.emit("fleet_synced", quarantines=len(snapshot[0]), reportedip_ips=len(snapshot[1]),
+                            signed_quorum=self.config.fleet_quorum is not None
+                            and "trusted_keys" in self.config.fleet_quorum)
             self.fleet_snapshot = snapshot
         if not self.config.fleet_kernel or self.fleet_applied == snapshot or monotonic < self.fleet_retry_at:
             return
@@ -1967,8 +1987,8 @@ class Runtime:
                 break
 
     def switch(self, config, data, versions):
-        fleet_changed = (config.fleet_credentials, config.fleet_reportedip, config.graylog, config.fleet_limits) != (
-            self.config.fleet_credentials, self.config.fleet_reportedip, self.config.graylog, self.config.fleet_limits)
+        fleet_changed = (config.fleet_snapshot_settings != self.config.fleet_snapshot_settings
+                         or config.graylog != self.config.graylog)
         if self.fleet_probe and fleet_changed:
             self.fleet_probe.close()
             self.fleet_probe = None
@@ -2593,6 +2613,12 @@ def error_text(error):
 
 def doctor(config, data, audit):
     errors = 0
+    if config.fleet_quorum is not None:
+        try:
+            fleet.QuorumProof(config.fleet_quorum)
+        except (OSError, ValueError) as error:
+            audit.emit("fleet_quorum_config_invalid", 3, detail=error_text(error))
+            errors += 1
     interfaces = {name for _, name in socket.if_nameindex()}
     peers = local_addresses()
     for name in sorted(set(config.interfaces) - interfaces):
@@ -3130,6 +3156,9 @@ def fleet_command(args, audit):
     state = args.state
     if args.fleet_action == "join":
         return fleet_join(Path(args.config).absolute(), args)
+    if args.fleet_action == "vote-keygen":
+        print(fleet.generate_vote_key(args.key_file))
+        return 0
     if args.fleet_action == "init":
         state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         password = fleet.initialize(state, args.url, args.quorum, args.window, args.duration)
@@ -3175,6 +3204,8 @@ def fleet_arguments(commands):
     command.add_argument("--audit-config", type=absolute, help="private audit JSON (default: audit.json beside the database)")
     actions = command.add_subparsers(dest="fleet_action", required=True)
     audit_test_argument(actions)
+    actions.add_parser("vote-keygen", help="create a private vote key and print its public key").add_argument(
+        "key_file", type=absolute)
     initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
     initialize.add_argument("--url", default=os.environ.get("FLEET_PUBLIC_URL"),
                             help="public HTTPS URL using the certificate FQDN")
@@ -3364,7 +3395,7 @@ def main():
     audit = Audit({})
     try:
         if args.command == "fleet":
-            if args.fleet_action != "join":
+            if args.fleet_action not in ("join", "vote-keygen"):
                 audit = fleet_audit(args)
             return fleet_command(args, audit)
         if args.command == "http-guard":
@@ -3465,6 +3496,8 @@ def main():
             data = Data(config)
             if config.fleet_credentials and args.command == "check":
                 fleet.credentials(config.fleet_credentials)
+                if config.fleet_quorum is not None:
+                    fleet.QuorumProof(config.fleet_quorum)
             if args.command == "ruleset":
                 print(data.ruleset(config), end="")
             else:

@@ -137,6 +137,40 @@ Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token 
 
 Coordinator-side voting permission is independent of the probe's local rules. Existing enrolled probes retain their default permission during upgrades. Use `fleet invite --observer vps-staging` to enroll a probe that can sync and receive quarantines with its outgoing votes disabled. Use `fleet vote-permission vps-staging deny` to withdraw a probe's votes and quarantines issued with its evidence while keeping its enrollment. Use `allow` to restore permission. Check **Voting** in the dashboard. Deploy a coordinator build with voting permissions before using this feature. During coordinator rollback, a build that predates the feature requires other controls for observer-only probes.
 
+## Require independently verified quarantines
+
+A probe can require locally trusted Ed25519 evidence before accepting quarantines. Each vote covers the fleet realm, enrolled witness name, observed IP, rule, and observation time. The coordinator relays the evidence. A verifying probe checks the signatures, freshness, and its own quorum before using the existing local snapshot limits and allowlist. [Ed25519 specification](https://www.rfc-editor.org/rfc/rfc8032.html)
+
+1. Upgrade the coordinator first. Existing probes and policy files keep working through the same sync endpoint. Install `python3-cryptography` on probes participating in signed voting or verification.
+2. Choose a unique realm name and use it on each participating probe. On each voting host, generate its key and record the public key printed by the command. Use the existing enrolled name from the Fleet dashboard.
+
+   ```sh
+   sudo apt install python3-cryptography
+   sudo mojatinysec fleet vote-keygen /etc/mojatinysec/fleet-vote.key
+   ```
+
+3. Add a `quorum_proof` block inside the existing `fleet` configuration. A signing-only probe supplies `realm` and `signer`. A verifying-only probe supplies `realm` and `trusted_keys`. A probe can do both. Transfer each public key directly from its voting host to the receiver using an operator-controlled channel. Keep each private key on its own host.
+
+   ```json
+   {
+     "realm": "production-edge",
+     "signer": {"probe": "edge-a", "key": "/etc/mojatinysec/fleet-vote.key"},
+     "trusted_keys": {
+       "edge-a": "<64 lowercase hex characters from edge-a>",
+       "edge-b": "<64 lowercase hex characters from edge-b>"
+     },
+     "minimum_votes": 2,
+     "max_vote_age": 1800
+   }
+   ```
+
+4. Validate with `mojatinysec check` and `mojatinysec doctor`. Restart the participating probes to read their config. Enable signing before selecting a verifier in `fleet.mode: "observe"`. Check `fleet_quorum_configured` and verify a chosen quarantine from the trusted witnesses appears in that probe's `fleet_synced` audit with `signed_quorum: true`. Review `fleet_snapshot_rejected` with snapshot `quorum_proof` if evidence is missing or fails the local trust policy.
+5. To revoke a key, remove it from the receiver's trust configuration and restart affected receivers. Preserve the required number of distinct trusted voters when rotating keys. Revoke the retired enrollment or suspend its voting permission on the coordinator as appropriate.
+
+The local quorum defaults to two and can require up to ten distinct witnesses. `max_vote_age` defaults to 1,800 seconds and limits the quarantine's effective expiry based on the witness timestamps. Probes can shorten a lease. An unchanged proof cannot extend its accepted expiry or reintroduce a withdrawn or expired lease. The bundled systemd unit preserves this replay history under `/var/lib/mojatinysec` across restarts. A foreground probe without a systemd state directory keeps it in memory. Signed responses carry up to 128 quarantines with up to ten witnesses each. Size the feature using observation on the deployed fleet before enforcing.
+
+A probe configured with `trusted_keys` requires signed evidence even when the coordinator is rolled back. Legacy and signing-only probes keep their existing lease behavior. ReportedIP forwarding has its own local limits. A receiver can use a locally sourced reputation feed if its policy requires independent provenance. The verifying probe still depends on the coordinator for evidence availability, and a quorum of compromised trusted signers can issue a valid proof.
+
 ## Select and review probe rules
 
 The [optional web probe rules](../examples/fleet-probe-rules.json) cover secret files, repository metadata, database admin tools, WordPress files, and management endpoints. A rule requires two or three different exact paths in 90 seconds from the same IPv4 address or IPv6 /64, on the same log source. It counts only GET or HEAD requests that returned 403 or 404. One mistyped URL, repeated requests to a single path, and generic login failures alone do not satisfy these rules.
