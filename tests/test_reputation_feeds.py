@@ -1,4 +1,5 @@
 from base64 import b64decode
+from datetime import datetime, timezone
 import gzip
 from hashlib import sha256
 import io
@@ -6,8 +7,11 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -179,3 +183,34 @@ class ReputationFeedTests(unittest.TestCase):
                 main()
         download.assert_called_once_with("synthetic-test-key")
         self.assertIn("192.0.2.10,100,", output.read_text())
+
+    def test_abuseipdb_checks_change_budget_before_replacement(self):
+        project = Path(__file__).resolve().parents[1]
+        updater = project / "examples/update-abuseipdb"
+        main = runpy.run_path(str(updater))["main"]
+        output = self.root / "abuseipdb-reputation.csv"
+        policy = self.root / "config.json"
+        key = self.root / "abuseipdb.key"
+        now = int(time.time())
+        original = f"ip,score,expires_at\n192.0.2.20,100,{now + 7200}\n"
+        output.write_text(original)
+        policy.write_text(json.dumps({"reputation": {"file": str(output)}, "refresh_limits": {"reputation_changes": 1}}))
+        key.write_text("synthetic-test-key\n")
+        key.chmod(0o600)
+        payload = {"meta": {"generatedAt": datetime.fromtimestamp(now, timezone.utc).isoformat()},
+                   "data": [{"ipAddress": "192.0.2.10", "abuseConfidenceScore": 100}]}
+
+        def verify(command, *, check):
+            return subprocess.run([command[0], str(project / "mojatinysec.py"), *command[2:]],
+                                  check=check, capture_output=True)
+
+        with patch.dict(main.__globals__, {"OUTPUT": output, "KEY_FILE": key, "CONFIG": policy,
+                                          "download": Mock(return_value=payload),
+                                          "subprocess": SimpleNamespace(run=verify)}):
+            argv = [str(updater), "--if-configured"]
+            with patch.object(sys, "argv", argv), self.assertRaises(subprocess.CalledProcessError):
+                main()
+            self.assertEqual(output.read_text(), original)
+            with patch.object(sys, "argv", [*argv, "--approve-large-change"]), patch("builtins.print"):
+                main()
+            self.assertIn("192.0.2.10,100,", output.read_text())

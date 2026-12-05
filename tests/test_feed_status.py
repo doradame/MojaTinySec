@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,29 @@ class FeedStatusTests(unittest.TestCase):
             sec.validate_data_update(config, baseline, candidate, 100)
         sec.validate_data_update(config, baseline, candidate, 201)
 
+    def test_scheduled_feed_change_preserves_on_disk_baseline_for_restart(self):
+        output = self.directory / "reported.csv"
+        previous = "ip,score,expires_at\n8.8.8.8,100,1704100000\n"
+        output.write_text(previous)
+        config = sec.Config(raw={"reputation": {"reportedip_file": str(output)},
+                                 "refresh_limits": {"reputation_changes": 1}})
+        content = b"ip,confidence,categories,last_reported\n1.1.1.1,100,21,2024-01-01T00:00:00Z\n"
+        digest = hashlib.sha256(content).hexdigest()
+        metadata = {"totalIPs": 1, "generatedAt": "2024-01-01T00:00:00Z",
+                    "checksums": {"blacklist-all.csv": digest}}
+        audit = Mock()
+        def fetch(url):
+            return json.dumps(metadata).encode() if url.endswith("/metadata.json") else content
+        with patch.object(sec.time, "time", return_value=1704067300), patch.object(sec, "fetch_feed", side_effect=fetch):
+            with self.assertRaisesRegex(ValueError, "address change limit"):
+                sec.update_reputation(config, "reportedip", audit)
+            self.assertEqual(output.read_text(), previous)
+            self.assertEqual(set(map(str, sec.Data(config).reportedip)), {"8.8.8.8"})
+            sec.update_reputation(config, "reportedip", audit, approve=True)
+            self.assertEqual(set(map(str, sec.Data(config).reportedip)), {"1.1.1.1"})
+        self.assertEqual(audit.emit.call_args.kwargs["source_sha256"], digest)
+        self.assertTrue(audit.emit.call_args.kwargs["large_change_approved"])
+
     def test_dbip_can_seed_before_reputation_and_skips_existing_month(self):
         config = self.directory / "config.json"
         current = self.directory / "dbip-country-lite.csv.gz"
@@ -172,4 +196,21 @@ class FeedStatusTests(unittest.TestCase):
             result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=environment)
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(counter.read_text(), "request\n")
+        self.assertEqual(current.read_bytes(), archive.read_bytes())
+        baseline = self.directory / "previous.csv.gz"
+        baseline.write_bytes(archive.read_bytes())
+        current.unlink()
+        current.symlink_to(baseline.name)
+        settings = json.loads(config.read_text())
+        settings["refresh_limits"] = {"cidr_coverage_percent": 20}
+        config.write_text(json.dumps(settings))
+        with gzip.open(archive, "wt") as file:
+            file.write("192.0.2.0,192.0.3.255,IT\n")
+        command = ["sh", "-c", script, "updater"]
+        result = subprocess.run(command, capture_output=True, text=True, env=environment)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("coverage change limit", result.stdout)
+        self.assertEqual(current.readlink(), Path(baseline.name))
+        result = subprocess.run([*command, "--approve-large-change"], capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(current.read_bytes(), archive.read_bytes())

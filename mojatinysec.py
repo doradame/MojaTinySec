@@ -497,6 +497,15 @@ def drop_networks(records, family, now):
     return tuple(ipaddress.collapse_addresses(blocks)) if expiry > now else (), expiry
 
 
+def spamhaus_entries(path, now):
+    with feed_file(path, MAX_LOCAL_FEED_BYTES) as file:
+        payload = file.read(MAX_LOCAL_FEED_BYTES + 1)
+    if len(payload) > MAX_LOCAL_FEED_BYTES:
+        raise ValueError("Spamhaus snapshot exceeds the local feed size limit")
+    snapshot = settings(json.loads(payload), "ipv4 ipv6")
+    return {family: drop_networks(snapshot[f"ipv{family}"], family, now) for family in (4, 6)}
+
+
 def timed_elements(entries, now):
     for target, expiry in entries:
         if expiry > now:
@@ -522,15 +531,7 @@ class Data:
         self.reputation = reputation_entries(config.reputation, config.min_score)
         self.reportedip = reputation_entries(config.reportedip, REPORTEDIP_MIN_SCORE)
         self.crowdsec = reputation_entries(config.crowdsec, 100)
-        self.drop = {}
-        if config.spamhaus_drop:
-            with feed_file(config.spamhaus_drop, MAX_LOCAL_FEED_BYTES) as file:
-                payload = file.read(MAX_LOCAL_FEED_BYTES + 1)
-            if len(payload) > MAX_LOCAL_FEED_BYTES:
-                raise ValueError("Spamhaus snapshot exceeds the local feed size limit")
-            snapshot = settings(json.loads(payload), "ipv4 ipv6")
-            now = time.time()
-            self.drop = {family: drop_networks(snapshot[f"ipv{family}"], family, now) for family in (4, 6)}
+        self.drop = spamhaus_entries(config.spamhaus_drop, time.time()) if config.spamhaus_drop else {}
         self.geo_ranges = {family: range_index(map(network, entries)) for family, entries in self.geo.items()}
         self.drop_ranges = {family: range_index(blocks) for family, (blocks, _) in self.drop.items()}
 
@@ -849,8 +850,7 @@ def validate_data_update(config, previous, candidate, now):
         for label in ("reputation", "reportedip", "crowdsec"):
             before = {ip for ip, expiry in getattr(previous, label).items() if expiry > now}
             after = {ip for ip, expiry in getattr(candidate, label).items() if expiry > now}
-            if before and len(before.symmetric_difference(after)) > limit:
-                raise ValueError(f"{label} update exceeds the configured address change limit")
+            check_feed_hosts(label, before, after, limit)
     if limit := config.refresh_limits.get("cidr_coverage_percent"):
         for family in (4, 6):
             old_drop, old_expiry = previous.drop.get(family, ((), 0))
@@ -858,9 +858,18 @@ def validate_data_update(config, previous, candidate, now):
             for label, old, new in (("geo", previous.geo[family], candidate.geo[family]),
                                     ("spamhaus_drop", map(str, old_drop) if old_expiry > now else (),
                                      map(str, new_drop) if new_expiry > now else ())):
-                prior, delta = coverage_change(old, new)
-                if prior and 100 * delta > limit * prior:
-                    raise ValueError(f"{label} IPv{family} update exceeds the configured coverage change limit")
+                check_feed_coverage(label, family, old, new, limit)
+
+
+def check_feed_hosts(label, previous, candidate, limit):
+    if previous and len(set(previous).symmetric_difference(candidate)) > limit:
+        raise ValueError(f"{label} update exceeds the configured address change limit")
+
+
+def check_feed_coverage(label, family, previous, candidate, limit):
+    prior, delta = coverage_change(previous, candidate)
+    if prior and 100 * delta > limit * prior:
+        raise ValueError(f"{label} IPv{family} update exceeds the configured coverage change limit")
 
 
 def kernel_set_status(name, entries, *, preserve_untracked=False):
@@ -1587,7 +1596,68 @@ def crowdsec_hosts(content):
     return sorted(hosts, key=lambda ip: (ip.version, int(ip)))
 
 
-def update_crowdsec(output, audit, credentials_file):
+@contextmanager
+def publish_reputation(config, output, provider, approve):
+    limit = config.refresh_limits.get("cidr_coverage_percent" if provider == "spamhaus-drop" else "reputation_changes")
+    if not limit:
+        with atomic_writer(output, 0o640) as file:
+            yield file
+        return
+    key = hashlib.sha256(os.fsencode(output.name)).hexdigest()[:24]
+    lock_path = output.parent / f".reputation-update-{key}.lock"
+    with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "wb") as lock:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError("reputation update lock must be a regular file")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with atomic_writer(output, 0o640) as file:
+            yield file
+            file.flush()
+            check_feed_replacement(config, provider, Path(file.name), approve)
+
+
+def check_feed_replacement(config, provider, candidate, approve):
+    if provider in ("geo", "spamhaus-drop"):
+        if provider == "geo":
+            output = config.geo_path
+            reader = dbip_blocks if config.geo_format == "dbip" else geo_blocks
+
+            def read(path):
+                return by_family(reader(path, config.countries))
+        else:
+            output = config.spamhaus_drop
+            now = time.time()
+
+            def read(path):
+                return {family: tuple(map(str, blocks)) for family, (blocks, _) in spamhaus_entries(path, now).items()}
+
+        if not output:
+            raise ValueError(f"{provider} is absent from the policy")
+        updated = read(candidate)
+        limit = config.refresh_limits.get("cidr_coverage_percent")
+        if limit and not approve:
+            try:
+                prior = read(output)
+            except FileNotFoundError:
+                return
+            for family in (4, 6):
+                check_feed_coverage(provider, family, prior[family], updated[family], limit)
+    else:
+        output, score = {"local-csv": (config.reputation, config.min_score),
+                         "crowdsec": (config.crowdsec, 100),
+                         "reportedip": (config.reportedip, REPORTEDIP_MIN_SCORE)}[provider]
+        if not output:
+            raise ValueError(f"{provider} is absent from the policy")
+        updated = reputation_entries(candidate, score)
+        limit = config.refresh_limits.get("reputation_changes")
+        if limit and not approve:
+            try:
+                prior = reputation_entries(output, score)
+            except FileNotFoundError:
+                return
+            check_feed_hosts(provider, prior, updated, limit)
+
+
+def update_crowdsec(config, output, audit, credentials_file, approve):
     directory = os.environ.get("CREDENTIALS_DIRECTORY")
     path = credentials_file or (Path(directory) / CROWDSEC_CREDENTIALS.name if directory else CROWDSEC_CREDENTIALS)
     if output.resolve() == path.resolve():
@@ -1614,29 +1684,31 @@ def update_crowdsec(output, audit, credentials_file):
         state.truncate()
         state.flush()
         os.fsync(state.fileno())
-        hosts = crowdsec_hosts(download_crowdsec(identifier, user, password))
+        content = download_crowdsec(identifier, user, password)
+        hosts = crowdsec_hosts(content)
         expires_at = now + 2 * CROWDSEC_INTERVAL
-        with atomic_writer(output, 0o640) as file:
+        with publish_reputation(config, output, "crowdsec", approve) as file:
             file.write("# CrowdSec Raw IP List snapshot. Entries expire 48 hours after download.\n")
             writer = csv.writer(file)
             writer.writerow(("ip", "score", "expires_at"))
             writer.writerows((str(ip), 100, expires_at) for ip in hosts)
-        audit.emit("reputation_updated", provider="crowdsec", path=str(output), ips=len(hosts), expires_at=expires_at)
+        audit.emit("reputation_updated", provider="crowdsec", path=str(output), ips=len(hosts), expires_at=expires_at,
+                   source_sha256=hashlib.sha256(content).hexdigest(), large_change_approved=approve)
 
 
-def update_reputation(config, provider, audit, if_configured=False, credentials_file=None):
+def update_reputation(config, provider, audit, if_configured=False, credentials_file=None, *, approve=False):
     output = {"reportedip": config.reportedip, "spamhaus-drop": config.spamhaus_drop, "crowdsec": config.crowdsec}[provider]
     if not output:
         if if_configured:
             return
         raise ValueError(f"configure the {provider} reputation file before updating it")
     if provider == "crowdsec":
-        update_crowdsec(output, audit, credentials_file)
+        update_crowdsec(config, output, audit, credentials_file, approve)
     elif provider == "reportedip":
         metadata = json.loads(fetch_feed(REPORTEDIP_URL + "metadata.json"))
         content = fetch_feed(REPORTEDIP_URL + "blacklist-all.csv")
         rows = reportedip_rows(content, metadata, time.time())
-        with atomic_writer(output, 0o640) as file:
+        with publish_reputation(config, output, provider, approve) as file:
             file.write("# ReportedIP / Patrick Schlesinger, CC BY 4.0: https://creativecommons.org/licenses/by/4.0/\n"
                        "# Source: https://github.com/reportedip/reportedip-blacklist\n"
                        "# Modified: selected recent web attack IPs and added local expiries.\n")
@@ -1644,19 +1716,25 @@ def update_reputation(config, provider, audit, if_configured=False, credentials_
             writer.writerow(("ip", "score", "expires_at"))
             writer.writerows(rows)
         audit.emit("reputation_updated", provider=provider, path=str(output), ips=len(rows),
-                   source_date=metadata["generatedAt"])
+                   source_date=metadata["generatedAt"], source_sha256=metadata["checksums"]["blacklist-all.csv"],
+                   large_change_approved=approve)
     else:
-        snapshot = {f"ipv{family}": [json.loads(line) for line in fetch_feed(SPAMHAUS_DROP_URL.format(family)).splitlines()
-                                     if line.strip()] for family in (4, 6)}
         now = time.time()
-        prefixes = {}
+        snapshot = {}
+        details = {}
         for family in (4, 6):
-            blocks, expiry = drop_networks(snapshot[f"ipv{family}"], family, now)
+            content = fetch_feed(SPAMHAUS_DROP_URL.format(family))
+            key = f"ipv{family}"
+            snapshot[key] = [json.loads(line) for line in content.splitlines() if line.strip()]
+            blocks, expiry = drop_networks(snapshot[key], family, now)
             if expiry <= now:
                 raise ValueError(f"expired Spamhaus DROP IPv{family} snapshot")
-            prefixes[f"ipv{family}_prefixes"] = len(blocks)
-        atomic_json(output, snapshot, mode=0o640)
-        audit.emit("reputation_updated", provider=provider, path=str(output), **prefixes)
+            details.update({f"{key}_prefixes": len(blocks), f"{key}_source_sha256": hashlib.sha256(content).hexdigest(),
+                            f"{key}_source_timestamp": snapshot[key][-1]["timestamp"]})
+        with publish_reputation(config, output, provider, approve) as file:
+            json.dump(snapshot, file, indent=2)
+            file.write("\n")
+        audit.emit("reputation_updated", provider=provider, path=str(output), large_change_approved=approve, **details)
 
 
 def scope_report(config):
@@ -3350,11 +3428,16 @@ def main():
     http_guard_arguments(commands)
     audit_test_argument(commands)
     commands.add_parser("check", help="validate configuration and local data")
+    feed_check = commands.add_parser("check-feed", help="validate a proposed replacement for one configured feed")
+    feed_check.add_argument("provider", choices=("geo", "local-csv", "reportedip", "spamhaus-drop", "crowdsec"))
+    feed_check.add_argument("candidate", type=Path)
+    feed_check.add_argument("--approve-large-change", action="store_true", help="approve a change beyond local update limits")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
     update_cmd.add_argument("provider", choices=("reportedip", "spamhaus-drop", "crowdsec"))
     update_cmd.add_argument("--if-configured", action="store_true", help="skip a feed absent from the configuration")
     update_cmd.add_argument("--credentials-file", type=absolute, help="use a protected CrowdSec credentials file")
+    update_cmd.add_argument("--approve-large-change", action="store_true", help="publish a reviewed feed change beyond local update limits")
     commands.add_parser("ruleset", help="print the generated nftables transaction")
     commands.add_parser("run", help="start the service")
     status_cmd = commands.add_parser("status", help="show live firewall counters")
@@ -3446,6 +3529,10 @@ def main():
                 control_request(action=args.command)
             return 0
         config = Config(args.config)
+        if args.command == "check-feed":
+            check_feed_replacement(config, args.provider, args.candidate, args.approve_large_change)
+            audit.emit("feed_candidate_ok", provider=args.provider, large_change_approved=args.approve_large_change)
+            return 0
         if args.command == "audit-test":
             audit = Audit(config.graylog, component="instance")
             return audit_test(audit, args.verification_id)
@@ -3455,7 +3542,8 @@ def main():
             if args.credentials_file and args.provider != "crowdsec":
                 raise ValueError("--credentials-file is only used by the CrowdSec updater")
             audit = Audit(config.graylog, component="instance")
-            update_reputation(config, args.provider, audit, args.if_configured, args.credentials_file)
+            update_reputation(config, args.provider, audit, args.if_configured, args.credentials_file,
+                              approve=args.approve_large_change)
         elif args.command == "publications":
             print(json.dumps(publication_inventory(config, args.docker_socket), indent=2))
         elif args.command == "publish-lock-rules":

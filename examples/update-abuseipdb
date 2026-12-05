@@ -4,11 +4,15 @@
 import argparse
 import csv
 import datetime
+import fcntl
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -66,7 +70,7 @@ def feed_rows(payload, now):
     return [(str(ip), score, expires_at) for ip, score in rows.items()]
 
 
-def publish(rows):
+def publish(rows, policy, approve):
     with tempfile.TemporaryDirectory(prefix=".abuseipdb-", dir=OUTPUT.parent) as work:
         candidate = Path(work) / OUTPUT.name
         with candidate.open("w", encoding="utf-8", newline="") as file:
@@ -74,20 +78,38 @@ def publish(rows):
             writer.writerow(("ip", "score", "expires_at"))
             writer.writerows(rows)
         candidate.chmod(0o640)
-        candidate.replace(OUTPUT)
+        if policy is None:
+            candidate.replace(OUTPUT)
+            return
+        lock_path = OUTPUT.parent / ".abuseipdb-update.lock"
+        with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "wb") as lock:
+            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+                raise ValueError("AbuseIPDB update lock must be a regular file")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            check = [sys.executable, "/usr/local/sbin/mojatinysec", "-c", str(policy), "check-feed", "local-csv", str(candidate)]
+            if approve:
+                check.append("--approve-large-change")
+            subprocess.run(check, check=True)
+            candidate.replace(OUTPUT)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-c", "--config", type=Path, help="check the selected configuration before updating")
     parser.add_argument("--if-configured", action="store_true", help="skip when the installed policy does not use this feed")
+    parser.add_argument("--approve-large-change", action="store_true", help="publish a reviewed change beyond local update limits")
     args = parser.parse_args()
-    if args.config or args.if_configured:
-        config = json.loads((args.config or CONFIG).read_text(encoding="utf-8"))
+    policy = args.config or CONFIG
+    guarded = None
+    if args.config or args.if_configured or policy.is_file():
+        config = json.loads(policy.read_text(encoding="utf-8"))
         if config.get("reputation", {}).get("file") != str(OUTPUT):
             if args.if_configured:
                 return
-            raise SystemExit("Set reputation.file to the AbuseIPDB output path in the selected configuration")
+            if args.config:
+                raise SystemExit("Set reputation.file to the AbuseIPDB output path in the selected configuration")
+        elif config.get("refresh_limits", {}).get("reputation_changes"):
+            guarded = policy
     credentials = os.environ.get("CREDENTIALS_DIRECTORY")
     key_path = Path(credentials) / KEY_FILE.name if credentials else KEY_FILE
     with os.fdopen(os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as file:
@@ -97,9 +119,12 @@ def main():
         key = file.read(4097).strip()
     if not key or len(key) > 4096 or any(char.isspace() for char in key):
         raise ValueError("invalid AbuseIPDB API key")
-    rows = feed_rows(download(key), int(time.time()))
-    publish(rows)
-    print(f"Published {len(rows)} AbuseIPDB reputation entries")
+    payload = download(key)
+    rows = feed_rows(payload, int(time.time()))
+    publish(rows, guarded, args.approve_large_change)
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    print(f"Published {len(rows)} AbuseIPDB reputation entries, source date {payload['meta']['generatedAt']}, "
+          f"normalized SHA-256 {digest}")
 
 
 if __name__ == "__main__":
@@ -107,5 +132,5 @@ if __name__ == "__main__":
         main()
     except urllib.error.HTTPError as error:
         raise SystemExit(f"AbuseIPDB request failed (HTTP {error.code})") from None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         raise SystemExit("AbuseIPDB update failed while reading credentials, downloading, or validating data") from None
