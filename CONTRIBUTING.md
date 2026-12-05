@@ -33,7 +33,7 @@ For a release candidate, also verify the following on a disposable host. Record 
 4. Verify IPv6 where exposed. Verify against the intended Docker firewall backend. Collect packet-counter and audit evidence for both allowed and blocked requests.
 5. With a Graylog GELF UDP input, compare a ban decision in Graylog with the local journal. Use the local audit record to diagnose delivery failures.
 6. With Publish Lock active, publish a new TCP or UDP port on a real Docker bridge. Verify from an external test client that the new mapping is blocked and the approved mapping remains reachable. Exercise both address families in use and test a native host listener outside the approval list.
-7. With the optional Publish Lock bootstrap enabled, probe those same endpoints during reboot, Docker restart, daemon failure, package update, and coordinated nftables reload. Record the bootstrap exit time and Docker start time for the same boot. Verify approved and native management endpoints recover after the transition.
+7. With the optional Publish Lock bootstrap enabled, probe those same endpoints during reboot, Docker restart, daemon failure, package update, and coordinated nftables reload. Open fresh, authenticated SSH connections from the management network during the running-host transitions and after reboot. Record the bootstrap exit time and Docker start time for the same boot. Verify that the approved publication recovers.
 8. For the isolated systemd profile, verify the policy engine's empty effective capability set and access to its selected inputs. Exercise a real temporary ban and rollback of an interrupted trial while both units are in use. [Process isolation](docs/privilege-separation.md)
 
 ### Reference security run
