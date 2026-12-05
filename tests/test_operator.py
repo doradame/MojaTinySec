@@ -70,7 +70,8 @@ class OperatorTests(unittest.TestCase):
 
     def test_trial_expires_and_removes_trial_table_from_observe(self):
         runtime = self.runtime()
-        with patch("mojatinysec.firewall_exists", side_effect=[False, True]), patch("mojatinysec.nft") as nft:
+        with patch("mojatinysec.firewall_exists", side_effect=[False, True]), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
             runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
             self.assertIn("@trialban4", nft.call_args.kwargs["script"])
             self.assertEqual(json.loads(self.installed.read_text()), self.base)
@@ -82,7 +83,8 @@ class OperatorTests(unittest.TestCase):
 
     def test_confirm_persists_candidate_and_clears_only_trial_bans(self):
         runtime = self.runtime()
-        with patch("mojatinysec.firewall_exists", return_value=False), patch("mojatinysec.nft") as nft:
+        with patch("mojatinysec.firewall_exists", return_value=False), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
             runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
             result = runtime.command({"action": "confirm"})
         transaction = nft.call_args.kwargs["script"]

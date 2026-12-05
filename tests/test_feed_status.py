@@ -60,6 +60,24 @@ class FeedStatusTests(unittest.TestCase):
             self.assertEqual(sec.firewall_snapshot(), fixture)
         nft.assert_called_once_with("-j", "-t", "list", "table", "inet", "mojatinysec", check=False, timeout=5)
 
+    def test_rule_verification_ignores_counters_and_checks_expressions(self):
+        baseline = self.snapshot(True)
+        fingerprint = sec.firewall_expression_digest(baseline)
+        report = sec.active_report(self.config, fingerprint=fingerprint)
+        (self.directory / "active.json").write_text(json.dumps(report))
+        observed = self.snapshot(True)
+        row = next(item["rule"] for item in observed if "rule" in item)
+        row["handle"] = 9
+        row["expr"][0]["counter"] = {"packets": 12, "bytes": 2884}
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot", return_value=observed):
+            current = sec.firewall_status()
+            self.assertEqual(current["state"], "active")
+            self.assertEqual(current["rule_verification"], "expressions")
+            row["expr"][1] = {"return": None}
+            current = sec.firewall_status()
+            self.assertEqual(current["state"], "degraded")
+            self.assertIn("rule expressions differ", current["issues"])
+
     def test_doctor_in_observation_rejects_missing_feed(self):
         config = self.directory / "config.json"
         config.write_text(json.dumps({"mode": "observe", "reputation": {"file": str(self.directory / "missing.csv")}}))

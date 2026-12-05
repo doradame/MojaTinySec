@@ -649,7 +649,25 @@ def firewall_snapshot():
     return json.loads(result.stdout)["nftables"]
 
 
-def firewall_drift(snapshot, expected):
+def firewall_expression_digest(snapshot):
+    observed = {name: [] for name in CHAINS}
+    for item in snapshot:
+        rule = item.get("rule")
+        if not rule or rule["chain"] not in observed:
+            continue
+        expressions = []
+        for expression in rule["expr"]:
+            counter = expression.get("counter")
+            if isinstance(counter, dict):
+                expression = {**expression, "counter": {
+                    key: value for key, value in counter.items() if key not in ("packets", "bytes")
+                }}
+            expressions.append(expression)
+        observed[rule["chain"]].append(expressions)
+    return hashlib.sha256(json.dumps(observed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def firewall_drift(snapshot, expected, fingerprint=None):
     if snapshot is None:
         return ["table absent"], []
     issues = []
@@ -673,6 +691,8 @@ def firewall_drift(snapshot, expected):
             issues.append(f"{name} rules differ")
     if not any(observed.values()):
         issues.append("no MojaTinySec rules loaded")
+    if not issues and fingerprint is not None and firewall_expression_digest(snapshot) != fingerprint:
+        issues.append("rule expressions differ")
     return issues, replace
 
 
@@ -682,10 +702,11 @@ def firewall_status():
         return {"state": "absent", "active": False, "table_present": False, "issues": [], "counters": []}
     try:
         active = json.loads((RUN_DIR / "active.json").read_text())
-        expected = active.get("rule_ids") if isinstance(active, dict) and active.get("mode") == "enforce" else None
+        active = active if isinstance(active, dict) and active.get("mode") == "enforce" else {}
     except (OSError, ValueError):
-        expected = None
-    issues, _ = firewall_drift(snapshot, expected)
+        active = {}
+    expected, fingerprint = active.get("rule_ids"), active.get("rule_fingerprint")
+    issues, _ = firewall_drift(snapshot, expected, fingerprint)
     state = "degraded" if issues else "active" if expected is not None else "unverified"
     counters = []
     labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
@@ -719,6 +740,7 @@ def firewall_status():
                          "action": "drop" if any("drop" in entry for entry in expressions) else "return",
                          "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
     return {"state": state, "active": state == "active", "table_present": True,
+            "rule_verification": "expressions" if fingerprint else "identifiers" if expected is not None else "unverified",
             "issues": issues, "counters": counters}
 
 
@@ -1372,13 +1394,14 @@ def scope_report(config):
     return report
 
 
-def active_report(config, expiry=None):
+def active_report(config, expiry=None, fingerprint=None):
     return {"mode": config.mode, "scope": scope_report(config), "geo_mode": config.geo_mode,
             "countries": sorted(config.countries), "trial_expires_at": expiry,
             "reportedip": bool(config.reportedip), "spamhaus_drop": bool(config.spamhaus_drop),
             "crowdsec": bool(config.crowdsec),
             "fleet": list(fleet_set_names(config)) if config.fleet_kernel else [],
-            "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None}
+            "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None,
+            "rule_fingerprint": fingerprint}
 
 
 def restore_firewall(config, data, restored=(), **options):
@@ -1541,6 +1564,21 @@ class Runtime:
         self.fleet_snapshot = ({}, {})
         self.fleet_applied = None
         self.fleet_retry_at = 0
+        self.rule_fingerprint = None
+
+    def capture_firewall_rules(self, config, trial=False):
+        if config.mode != "enforce":
+            self.rule_fingerprint = None
+            return
+        try:
+            snapshot = firewall_snapshot()
+            issues, _ = firewall_drift(snapshot, expected_rule_ids(config, trial))
+            if issues:
+                raise ValueError(", ".join(issues))
+            self.rule_fingerprint = firewall_expression_digest(snapshot)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            self.rule_fingerprint = None
+            self.audit.emit("firewall_rule_verification_unavailable", 4, detail=error_text(error))
 
     def start_fleet(self):
         if not self.config.fleet_credentials:
@@ -1677,7 +1715,8 @@ class Runtime:
         if doctor(candidate, data, self.audit):
             raise ValueError("candidate failed preflight")
         self.clear_trial_snapshot()
-        state = {"active": active_report(baseline), "candidate": candidate.raw, "confirmed": active_report(candidate),
+        state = {"active": active_report(baseline, fingerprint=self.rule_fingerprint),
+                 "candidate": candidate.raw, "confirmed": active_report(candidate),
                  "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False)
                  if self.enforce else None,
                  "feed_elements": {name: list(entries) for family in (4, 6)
@@ -1689,7 +1728,8 @@ class Runtime:
             apply_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True,
                          **self.fleet_options(candidate))
             self.switch(candidate, data, versions)
-            atomic_json(RUN_DIR / "active.json", active_report(candidate, trial.expires_at))
+            self.capture_firewall_rules(candidate, trial=True)
+            atomic_json(RUN_DIR / "active.json", active_report(candidate, trial.expires_at, self.rule_fingerprint))
         except (OSError, ValueError, subprocess.SubprocessError):
             self.finish_trial(False, "activation_failed")
             raise
@@ -1705,12 +1745,15 @@ class Runtime:
             # Trial bans are isolated. Confirmation retains the policy and existing production bans.
             apply_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True,
                          **self.fleet_options(self.config))
+            self.capture_firewall_rules(self.config)
             state = json.loads(marker.read_text())
+            state["confirmed"] = active_report(self.config, fingerprint=self.rule_fingerprint)
             atomic_json(marker, {**state, "confirming": True})
             atomic_json(CONFIG_PATH, self.config.raw, mode=0o640)
         else:
             restore_firewall(trial.config, trial.data, self.saved_bans(False), **self.fleet_options(trial.config))
             self.switch(trial.config, trial.data, None)
+            self.capture_firewall_rules(self.config)
         self.clear_trial_snapshot()
         marker.unlink()
         self.trial = None
@@ -1719,7 +1762,7 @@ class Runtime:
         self.recent.clear()
         self.pending.clear()
         self.pending_count.clear()
-        atomic_json(RUN_DIR / "active.json", active_report(self.config))
+        atomic_json(RUN_DIR / "active.json", active_report(self.config, fingerprint=self.rule_fingerprint))
         action = "trial_confirmed" if confirm else "trial_rolled_back"
         self.audit.emit(action, reason=reason)
         return {"event": action}
@@ -1778,7 +1821,7 @@ class Runtime:
             return
         try:
             trial = bool(self.trial)
-            issues, replace = firewall_drift(firewall_snapshot(), expected_rule_ids(self.config, trial))
+            issues, replace = firewall_drift(firewall_snapshot(), expected_rule_ids(self.config, trial), self.rule_fingerprint)
             if issues:
                 rows = self.saved_bans(trial)
                 apply_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
@@ -1908,9 +1951,10 @@ class Runtime:
                 self.clear_trial_snapshot()
             if self.enforce:
                 apply_policy(self.config, self.data, restored=self.saved_bans(False))
+                self.capture_firewall_rules(self.config)
             if self.enforce or os.environ.get("NOTIFY_SOCKET"):
                 self.control = Control()
-                atomic_json(RUN_DIR / "active.json", active_report(self.config))
+                atomic_json(RUN_DIR / "active.json", active_report(self.config, fingerprint=self.rule_fingerprint))
             self.start_fleet()
             if os.environ.get("NOTIFY_SOCKET"):
                 notify_systemd(b"READY=1")
