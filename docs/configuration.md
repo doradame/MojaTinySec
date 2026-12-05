@@ -83,9 +83,7 @@ Publish replacements by atomic rename at the configured path. Geographic data ca
 
 See [third-party data terms and attribution](../THIRD_PARTY.md#ip-geolocation-and-reputation-data) before using or sharing a provider's data.
 
-For DB-IP on a systemd host, the optional [update script](../examples/update-dbip-country)
-and [systemd units](../examples/systemd/) check daily for the current month's Country
-Lite CSV and skip the download if that release is already installed.
+For DB-IP on a systemd host, the optional updater and its units check daily for the current month's Country Lite CSV and skip the download if that release is already installed. Downloads and redirects require HTTPS. The updater caps the compressed download at 128 MiB, including when the server omits its length. The reader separately caps decompressed data. [Update script](../examples/update-dbip-country) · [systemd units](../examples/systemd/)
 
 1. Install `curl`, the updater as `/usr/local/sbin/mojatinysec-update-dbip` with mode `0755`,
    and the matching service and timer under `/etc/systemd/system/`.

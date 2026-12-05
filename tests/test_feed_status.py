@@ -577,3 +577,44 @@ class FeedStatusTests(unittest.TestCase):
         result = subprocess.run([*command, "--approve-large-change"], capture_output=True, text=True, env=environment)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(current.read_bytes(), archive.read_bytes())
+
+    def test_dbip_download_limits_apply_before_feed_approval(self):
+        current = self.directory / "dbip-country-lite.csv.gz"
+        previous = self.directory / "previous.csv.gz"
+        previous.write_bytes(b"previous archive")
+        current.symlink_to(previous.name)
+        (self.directory / "config.json").write_text(json.dumps({
+            "geo": {"mode": "deny", "format": "dbip", "countries": ["IT"], "database": str(current)},
+        }))
+        fake_curl = self.directory / "curl"
+        fake_curl.write_text(f"#!{sys.executable}\n" + '''
+import errno
+import resource
+import sys
+
+arguments = sys.argv[1:]
+assert arguments[0] == "--disable"
+for option in ("--proto", "--proto-redir"):
+    assert arguments[arguments.index(option) + 1] == "=https"
+size = int(arguments[arguments.index("--max-filesize") + 1])
+assert resource.getrlimit(resource.RLIMIT_FSIZE)[0] == size
+with open(arguments[arguments.index("-o") + 1], "wb", buffering=0) as output:
+    assert output.write(b"x" * (size + 1)) == size
+    try:
+        output.write(b"x")
+    except OSError as error:
+        assert error.errno == errno.EFBIG
+        sys.exit(63)
+raise AssertionError("the download exceeded its disk budget")
+''')
+        fake_curl.chmod(0o755)
+        script = (ROOT / "examples/update-dbip-country").read_text().replace(
+            "directory=/etc/mojatinysec", "directory=" + shlex.quote(str(self.directory)))
+        script = script.replace("download_limit=134217728", "download_limit=8192")
+        environment = {**os.environ, "PATH": str(self.directory) + ":" + os.environ["PATH"]}
+        result = subprocess.run(["sh", "-c", script, "updater", "--approve-large-change"],
+                                capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 63, result.stderr)
+        self.assertEqual(current.readlink(), Path(previous.name))
+        self.assertEqual(current.read_bytes(), b"previous archive")
+        self.assertFalse(any(path.is_dir() for path in self.directory.glob(".dbip-update.*")))

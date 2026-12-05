@@ -31,8 +31,18 @@ PY
 
 work=$(mktemp -d "$directory/.dbip-update.XXXXXX")
 trap 'rm -f "$work/$archive" "$work/current"; rmdir "$work"' EXIT
-curl --fail --silent --show-error --location --retry 2 --max-time 120 \
-    "https://download.db-ip.com/free/$archive" -o "$work/$archive"
+download_limit=134217728
+(
+    # Older curl versions need a file-size limit for responses of unknown length.
+    blocks=$((download_limit / 512))
+    inherited_limit=$(ulimit -f)
+    if [ "$inherited_limit" = unlimited ] || [ "$inherited_limit" -gt "$blocks" ]; then
+        ulimit -f "$blocks"
+    fi
+    exec curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --retry 2 --max-time 120 --max-filesize "$download_limit" \
+        "https://download.db-ip.com/free/$archive" -o "$work/$archive"
+)
 /usr/local/sbin/mojatinysec -c "$config" check-feed geo "$work/$archive" "$@"
 checksum=$(sha256sum < "$work/$archive")
 
