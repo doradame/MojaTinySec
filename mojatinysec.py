@@ -4118,18 +4118,42 @@ def write_guard_file(path, content):
 
 
 def reload_http_guard(target, previous, content, audit):
+    def check_include(expected, *, allow_previous=False):
+        try:
+            observed = http_guard.read_file(target.snippet)
+        except (OSError, ValueError) as error:
+            observed = None
+            detail = error_text(error)
+        else:
+            detail = "include contents differ"
+        if observed == expected:
+            return True
+        if allow_previous and observed == previous:
+            return False
+        audit.emit("http_guard_include_changed", 3, proxy=target.proxy, host=target.host, detail=detail)
+        raise ValueError("guard include changed during update; inspect the file and verify the running proxy")
+
+    check_include(previous)
+    write_completed = False
     reload_started = False
     try:
         write_guard_file(target.snippet, content)
+        write_completed = True
         local_command(*target.check)
+        check_include(content)
         reload_started = True
         local_command(*target.reload)
+        check_include(content)
     except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+        if not check_include(content, allow_previous=not write_completed):
+            raise
         write_guard_file(target.snippet, previous)
         if reload_started:
             try:
                 local_command(*target.check)
+                check_include(previous)
                 local_command(*target.reload)
+                check_include(previous)
             except (OSError, subprocess.SubprocessError) as error:
                 audit.emit("http_guard_restore_reload_failed", 3, proxy=target.proxy, host=target.host,
                            detail=error_text(error))
@@ -4175,7 +4199,15 @@ def http_guard_command(args, audit):
                 write_guard_file(path, script)
             elif http_guard.read_file(path) != script:
                 raise ValueError(f"generated guard asset differs from the existing {name}")
-        reload_http_guard(target, previous, content, audit)
+
+        def terminate(_signum, _frame):
+            raise KeyboardInterrupt
+
+        previous_handler = signal.signal(signal.SIGTERM, terminate)
+        try:
+            reload_http_guard(target, previous, content, audit)
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
         audit.emit("http_guard_reloaded", proxy=target.proxy, host=target.host,
                    configured=http_guard.snippet_report(content))
     return 0

@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -64,3 +65,76 @@ class HttpGuardTests(unittest.TestCase):
             sec.reload_http_guard(target, previous, active, Mock())
         self.assertEqual(seen, [("check", active), ("reload", active), ("check", previous), ("reload", previous)])
         self.assertEqual(target.snippet.read_text(), previous)
+
+    def test_concurrent_include_edit_survives_validation_or_reload_failure(self):
+        target = guard.Target("nginx", self.guard.host, self.path, str(self.path), ("check",), ("reload",))
+        previous, _ = guard.render(None, target.proxy)
+        active, _ = guard.render(self.guard, target.proxy)
+        edited = previous + "# Operator edit during the update\n"
+
+        for stage, verbs in (("check", ["check"]), ("reload", ["check", "reload"])):
+            with self.subTest(stage=stage):
+                target.snippet.write_text(previous)
+                audit = Mock()
+                seen = []
+
+                def command(verb):
+                    seen.append(verb)
+                    if verb == stage:
+                        target.snippet.write_text(edited)
+                        if verb == "reload":
+                            raise subprocess.CalledProcessError(1, ["reload"])
+
+                with patch.object(sec, "local_command", side_effect=command), self.assertRaisesRegex(
+                        ValueError, "guard include changed"):
+                    sec.reload_http_guard(target, previous, active, audit)
+                self.assertEqual(seen, verbs)
+                self.assertEqual(target.snippet.read_text(), edited)
+                audit.emit.assert_called_once_with("http_guard_include_changed", 3, proxy="nginx", host=self.guard.host,
+                                                   detail="include contents differ")
+
+    def test_failed_initial_write_keeps_previous_file_and_original_error(self):
+        target = guard.Target("nginx", self.guard.host, self.path, str(self.path), ("check",), ("reload",))
+        previous, _ = guard.render(None, target.proxy)
+        active, _ = guard.render(self.guard, target.proxy)
+        target.snippet.write_text(previous)
+        with patch.object(sec, "write_guard_file", side_effect=OSError("staging failure")) as write, patch.object(
+                sec, "local_command") as command, self.assertRaisesRegex(OSError, "staging failure"):
+            sec.reload_http_guard(target, previous, active, Mock())
+        write.assert_called_once_with(target.snippet, active)
+        self.assertEqual(target.snippet.read_text(), previous)
+        command.assert_not_called()
+
+    def test_sigterm_during_real_cli_validation_restores_previous_include(self):
+        cli = Path(sec.__file__).resolve()
+        target = self.path / "target.json"
+        policy = self.path / "policy.json"
+        ready = self.path / "checking"
+        reloaded = self.path / "reloaded"
+        snippet = self.path / guard.SNIPPET
+        previous, _ = guard.render(None, "nginx")
+        snippet.write_text(previous)
+        policy.write_text(json.dumps({**self.raw, "expires_at": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 120))}))
+        target.write_text(json.dumps({
+            "proxy": "nginx", "host": self.guard.host, "directory": str(self.path),
+            "check": [sys.executable, "-c", "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(20)", str(ready)],
+            "reload": [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(reloaded)],
+        }))
+        target.chmod(0o600)
+        command = [sys.executable, str(cli), "http-guard", "apply", str(target), str(policy)]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                deadline = time.monotonic() + 4
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), "guard check never reached the candidate")
+                process.terminate()
+                output, error = process.communicate(timeout=4)
+                self.assertEqual(process.returncode, 130, output + error)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        self.assertIn("http_guard_include_restored", output)
+        self.assertEqual(snippet.read_text(), previous)
+        self.assertFalse(reloaded.exists())
