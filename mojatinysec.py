@@ -1178,8 +1178,10 @@ class Audit:
         self.component = component
         self.outbox = Queue(maxsize=1024) if graylog else None
         self.output_lock = Lock()
+        self.forward_lock = Lock()
+        self.losses = {}
         self.worker = None
-        self.dropped_at = 0
+        self.closing = False
         self.sent = False
         if self.outbox is not None:
             forward = self.forward_tls if graylog.get("transport") == "tls" else self.forward
@@ -1190,28 +1192,44 @@ class Audit:
         if self.component:
             fields["component"] = self.component
         stamp = self.local(event, level, fields)
-        if self.outbox is not None:
+        if self.outbox is not None and not self.closing:
             payload = {"version": "1.1", "host": self.hostname, "timestamp": stamp,
                        "short_message": f"mojatinysec {event}", "level": level, "_event": event}
             payload.update({f"_{name}": value for name, value in fields.items()
                             if isinstance(value, (str, int, float))})
+            if "_source" in payload:
+                # Graylog maps GELF host to source and ignores the additional _source field.
+                payload["_log_source"] = payload["_source"]
             try:
-                self.outbox.put_nowait(payload)
+                with self.forward_lock:
+                    if not self.closing:
+                        self.outbox.put_nowait(payload)
             except Full:
-                now = time.monotonic()
-                if now >= self.dropped_at:
-                    self.dropped_at = now + 30
-                    self.local("graylog_queue_full", 4, {})
+                self.report_losses("graylog_queue_full")
+
+    def report_losses(self, event, count=1, *, flush=False):
+        with self.forward_lock:
+            pending, report_at = self.losses.get(event, (0, 0))
+            pending += count
+            if not pending:
+                return
+            now = time.monotonic()
+            if not flush and now < report_at:
+                self.losses[event] = pending, report_at
+                return
+            self.losses[event] = 0, now + GRAYLOG_RETRY
+        self.local(event, 4, {"dropped": pending})
+
+    def next_payload(self):
+        if self.closing and self.outbox.empty():
+            return None
+        return self.outbox.get()
 
     def forward(self):
         remote = None
         resolve_at = 0
-        while True:
-            payload = self.outbox.get()
-            if payload is None:
-                if remote:
-                    remote.close()
-                return
+        disconnected = False
+        while (payload := self.next_payload()) is not None:
             now = time.monotonic()
             if now >= resolve_at:
                 try:
@@ -1233,24 +1251,36 @@ class Audit:
                     resolve_at = now + GRAYLOG_RETRY
                     self.local("graylog_dns_refresh_failed" if remote else "graylog_unavailable", 4, {})
             if remote is None:
+                disconnected = True
+                self.report_losses("graylog_delivery_dropped")
                 continue
             try:
                 remote.sendto(json.dumps(payload).encode(), target)
-                self.sent = True
             except OSError:
                 if remote:
                     remote.close()
                     remote = None
                 resolve_at = now + GRAYLOG_RETRY
                 self.local("graylog_unavailable", 4, {})
+                disconnected = True
+                self.report_losses("graylog_delivery_dropped")
+            else:
+                self.sent = True
+                if disconnected:
+                    self.report_losses("graylog_delivery_dropped", 0, flush=True)
+                    disconnected = False
+        if remote is not None:
+            remote.close()
+        self.report_losses("graylog_delivery_dropped", 0, flush=True)
 
     def forward_tls(self):
         remote = None
         reconnect_at = 0
         host = self.graylog["host"]
-        while (payload := self.outbox.get()) is not None:
+        while (payload := self.next_payload()) is not None:
             now = time.monotonic()
             if now < reconnect_at:
+                self.report_losses("graylog_delivery_dropped")
                 continue
             if remote is not None and now >= refresh_at:
                 remote.close()
@@ -1265,23 +1295,33 @@ class Audit:
                         remote = context.wrap_socket(raw, server_hostname=self.graylog.get("server_name", host))
                     refresh_at = now + GRAYLOG_DNS_REFRESH
                 remote.sendall(json.dumps(payload).encode() + b"\0")
-                self.sent = True
             except (OSError, ValueError) as error:
                 if remote is not None:
                     remote.close()
                     remote = None
                 reconnect_at = time.monotonic() + GRAYLOG_RETRY
                 self.local("graylog_tls_unavailable", 4, {"detail": error_text(error)})
+                self.report_losses("graylog_delivery_dropped")
+            else:
+                self.sent = True
+                if reconnect_at:
+                    self.report_losses("graylog_delivery_dropped", 0, flush=True)
+                    reconnect_at = 0
         if remote is not None:
             remote.close()
+        self.report_losses("graylog_delivery_dropped", 0, flush=True)
 
     def close(self, timeout=0.25):
+        with self.forward_lock:
+            self.closing = True
         if self.worker is not None and self.worker.is_alive():
             try:
                 self.outbox.put_nowait(None)
             except Full:
-                return
+                pass
             self.worker.join(timeout=timeout)
+        self.report_losses("graylog_queue_full", 0, flush=True)
+        self.report_losses("graylog_delivery_dropped", 0, flush=True)
 
     def local(self, event, level, fields):
         stamp = time.time()
