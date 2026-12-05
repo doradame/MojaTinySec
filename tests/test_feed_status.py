@@ -78,6 +78,43 @@ class FeedStatusTests(unittest.TestCase):
             self.assertEqual(current["state"], "degraded")
             self.assertIn("rule expressions differ", current["issues"])
 
+    def test_set_verification_checks_coverage_and_tolerates_expiring_entries(self):
+        desired = [("192.0.2.0/25", None), ("192.0.2.128/25", None),
+                   ("198.51.100.1", 102), ("198.51.100.2", 106)]
+        elements = [{"range": ["192.0.2.0", "192.0.2.255"]}, {"elem": {"val": "198.51.100.2", "expires": 5}}]
+        definition = {"name": "rep4", "type": "ipv4_addr", "flags": ["timeout"], "size": 200000, "elem": elements}
+
+        def result(*args, **kwargs):
+            payload = {"nftables": [{"set": definition}]}
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+        with patch.object(sec, "nft", side_effect=result), patch.object(sec.time, "time", return_value=100):
+            self.assertEqual(sec.kernel_set_status("rep4", desired), "matches")
+            definition["flags"] = "timeout"
+            self.assertEqual(sec.kernel_set_status("rep4", desired), "matches")
+            definition["size"] = 10
+            self.assertEqual(sec.kernel_set_status("rep4", desired), "definition differs")
+            definition["size"] = 200000
+            elements[0] = {"prefix": {"addr": "192.0.2.0", "len": 25}}
+            self.assertEqual(sec.kernel_set_status("rep4", desired), "contents differ")
+            elements[0] = {"prefix": {"addr": "192.0.2.0", "len": 23}}
+            self.assertEqual(sec.kernel_set_status("rep4", desired), "contents differ")
+
+    def test_set_drift_reloads_and_stays_degraded_until_verified(self):
+        runtime = sec.Runtime(self.config, Mock())
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(
+                sec, "kernel_set_status", side_effect=["contents differ", "matches"]), patch.object(sec, "apply_policy") as apply, patch.object(
+                sec, "firewall_snapshot", return_value=self.snapshot(True)):
+            runtime.check_firewall_sets()
+            apply.assert_called_once()
+            report = sec.firewall_status()
+            self.assertEqual(report["state"], "degraded")
+            self.assertEqual(report["set_checks"]["allow4"]["state"], "awaiting recheck")
+            runtime.set_check_index = 0
+            runtime.check_firewall_sets()
+            self.assertEqual(sec.firewall_status()["state"], "active")
+            apply.assert_called_once()
+
     def test_doctor_in_observation_rejects_missing_feed(self):
         config = self.directory / "config.json"
         config.write_text(json.dumps({"mode": "observe", "reputation": {"file": str(self.directory / "missing.csv")}}))

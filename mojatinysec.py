@@ -71,6 +71,8 @@ REFRESH = 30
 GRAYLOG_DNS_REFRESH = 300
 GRAYLOG_RETRY = 30
 FIREWALL_CHECK = 2
+FIREWALL_SET_CHECK = 5
+SET_EXPIRY_MARGIN = 3
 BAN_SET_LOG_INTERVAL = 60
 BAN_BATCH = 128
 MAX_PENDING_BANS = 4096
@@ -480,7 +482,8 @@ class Data:
             return "crowdsec"
         return None
 
-    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=(), fleet_snapshot=None):
+    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=(),
+                fleet_snapshot=None, replace_sets=()):
         script = [f"add table {TABLE}"]
         for name, (hook, priority) in CHAINS.items():
             if name in replace_chains:
@@ -488,6 +491,8 @@ class Data:
                 script.append(f"delete chain {TABLE} {name}")
             script.append(f"add chain {TABLE} {name} {{ type filter hook {hook} priority {priority}; policy accept; }}")
             script.append(f"flush chain {TABLE} {name}")
+        for name in replace_sets:
+            script.append(f"delete set {TABLE} {name}")
         now = time.time()
         for family in (4, 6):
             kind = "ipv4_addr" if family == 4 else "ipv6_addr"
@@ -618,12 +623,16 @@ def fleet_set_names(config):
     return ("fleet", "fleetrep") if config.fleet_reportedip else ("fleet",)
 
 
+def fleet_family_entries(rows, family):
+    return ((ip, expiry) for ip, expiry in rows.items() if address(ip).version == family)
+
+
 def fleet_elements(config, snapshot, now):
     for label, rows in zip(fleet_set_names(config), snapshot or ({}, {})):
         for family in (4, 6):
             name = f"{label}{family}"
             yield f"flush set {TABLE} {name}"
-            entries = ((ip, expiry) for ip, expiry in rows.items() if address(ip).version == family)
+            entries = fleet_family_entries(rows, family)
             yield from element_batches(name, timed_elements(entries, now))
 
 
@@ -667,6 +676,79 @@ def firewall_expression_digest(snapshot):
     return hashlib.sha256(json.dumps(observed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def interval_bounds(value):
+    if isinstance(value, dict):
+        if "elem" in value:
+            return interval_bounds(value["elem"]["val"])
+        if "range" in value:
+            first, last = map(address, value["range"])
+            if first.version != last.version or first > last:
+                raise ValueError("invalid nftables address range")
+            return first.version, int(first), int(last)
+        value = f'{value["prefix"]["addr"]}/{value["prefix"]["len"]}'
+    block = ipaddress.ip_network(value)
+    return block.version, int(block.network_address), int(block.broadcast_address)
+
+
+def merged_intervals(values):
+    merged = []
+    for family, first, last in sorted(map(interval_bounds, values)):
+        if merged and merged[-1][0] == family and first <= merged[-1][2] + 1:
+            merged[-1] = (family, merged[-1][1], max(last, merged[-1][2]))
+        else:
+            merged.append((family, first, last))
+    return merged
+
+
+def covers_intervals(cover, wanted):
+    spans = iter(cover)
+    current = next(spans, None)
+    for family, first, last in wanted:
+        while current is not None and (current[0], current[2]) < (family, first):
+            current = next(spans, None)
+        if current is None or current[0] != family or current[1] > first or current[2] < last:
+            return False
+    return True
+
+
+def kernel_set_status(name, entries, *, preserve_untracked=False):
+    started = time.time()
+    try:
+        result = nft("-j", "list", "set", *TABLE.split(), name, timeout=5)
+    except subprocess.CalledProcessError as error:
+        if "No such file or directory" in (error.stderr or ""):
+            return "missing"
+        raise
+    items = json.loads(result.stdout)["nftables"]
+    definition = next((item["set"] for item in items if item.get("set", {}).get("name") == name), None)
+    if definition is None:
+        raise ValueError("nftables set was not returned")
+    family = 6 if name.endswith(("6", "6net")) else 4
+    permanent = name.startswith(("allow", "geo"))
+    flags = {"interval"} if permanent else {"interval", "timeout"} if name.startswith("drop") else {"timeout"}
+    actual_flags = definition.get("flags", [])
+    if isinstance(actual_flags, str):
+        actual_flags = [actual_flags]
+    size = 100000 if name.startswith(("ban", "trialban")) else 200000
+    if (definition.get("type") != f"ipv{family}_addr" or set(actual_flags) != flags
+            or not permanent and definition.get("size") != size):
+        return "definition differs"
+    finished = time.time()
+    required = []
+    allowed = []
+    for value, expires in entries:
+        if expires is None or expires > started - SET_EXPIRY_MARGIN:
+            allowed.append(value)
+        if expires is None or expires > finished + SET_EXPIRY_MARGIN:
+            required.append(value)
+    actual = merged_intervals(definition.get("elem", []))
+    if not covers_intervals(actual, merged_intervals(required)):
+        return "contents differ"
+    if not preserve_untracked and not covers_intervals(merged_intervals(allowed), actual):
+        return "contents differ"
+    return "matches"
+
+
 def firewall_drift(snapshot, expected, fingerprint=None):
     if snapshot is None:
         return ["table absent"], []
@@ -707,6 +789,8 @@ def firewall_status():
         active = {}
     expected, fingerprint = active.get("rule_ids"), active.get("rule_fingerprint")
     issues, _ = firewall_drift(snapshot, expected, fingerprint)
+    set_checks = active.get("set_checks") or {}
+    issues.extend(f"{name} set {check['state']}" for name, check in set_checks.items() if check["state"] != "matches")
     state = "degraded" if issues else "active" if expected is not None else "unverified"
     counters = []
     labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
@@ -741,7 +825,7 @@ def firewall_status():
                          "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
     return {"state": state, "active": state == "active", "table_present": True,
             "rule_verification": "expressions" if fingerprint else "identifiers" if expected is not None else "unverified",
-            "issues": issues, "counters": counters}
+            "set_checks": set_checks, "issues": issues, "counters": counters}
 
 
 def print_firewall_status(report):
@@ -1565,8 +1649,12 @@ class Runtime:
         self.fleet_applied = None
         self.fleet_retry_at = 0
         self.rule_fingerprint = None
+        self.set_checks = {}
+        self.set_check_index = 0
 
     def capture_firewall_rules(self, config, trial=False):
+        self.set_checks.clear()
+        self.set_check_index = 0
         if config.mode != "enforce":
             self.rule_fingerprint = None
             return
@@ -1579,6 +1667,60 @@ class Runtime:
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
             self.rule_fingerprint = None
             self.audit.emit("firewall_rule_verification_unavailable", 4, detail=error_text(error))
+
+    def write_active_state(self):
+        report = active_report(self.config, self.trial.expires_at if self.trial else None, self.rule_fingerprint)
+        atomic_json(RUN_DIR / "active.json", {**report, "set_checks": self.set_checks})
+
+    def monitored_sets(self):
+        for family in (4, 6):
+            yield f"allow{family}", ((value, None) for value in self.data.allow[family])
+            if self.config.geo_mode != "off":
+                yield f"geo{family}", ((value, None) for value in self.data.geo[family])
+            yield from self.data.feed_entries(self.config, family)
+            if self.config.fleet_kernel and self.fleet_applied == self.fleet_snapshot:
+                for label, rows in zip(fleet_set_names(self.config), self.fleet_applied):
+                    yield f"{label}{family}", fleet_family_entries(rows, family)
+        if self.store:
+            yield from ((name, self.monitored_bans(name)) for name in ("ban4", "ban6", "ban6net"))
+            if self.trial:
+                yield from ((name, self.monitored_bans(name)) for name in ("trialban4", "trialban6", "trialban6net"))
+
+    def monitored_bans(self, name):
+        for trial, ip, expiry in self.store.active(bool(self.trial)):
+            if ban_set(ip, trial) == name:
+                yield str(ip), expiry
+
+    def check_firewall_sets(self):
+        if not self.enforce:
+            return
+        pool = tuple(self.monitored_sets())
+        name, entries = pool[self.set_check_index % len(pool)]
+        self.set_check_index += 1
+        previous = self.set_checks.get(name, {}).get("state")
+        local_ban = name.startswith(("ban", "trialban"))
+        try:
+            state = kernel_set_status(name, entries, preserve_untracked=local_ban)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+            state = "unverified"
+            if state != previous:
+                self.audit.emit("firewall_set_check_failed", 4, set_name=name, detail=error_text(error))
+        if state in ("contents differ", "missing") or (state == "definition differs" and not local_ban):
+            try:
+                trial = bool(self.trial)
+                replace_sets = (name,) if state == "definition differs" else ()
+                apply_policy(self.config, self.data, restored=self.saved_bans(trial), trial=trial, replace_sets=replace_sets,
+                             **self.fleet_options(self.config))
+                state = "awaiting recheck"
+                self.audit.emit("firewall_set_reloaded", 4, set_name=name)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                if state != previous:
+                    self.audit.emit("firewall_set_repair_failed", 3, set_name=name, detail=error_text(error))
+        self.set_checks[name] = {"state": state, "checked_at": int(time.time())}
+        try:
+            self.write_active_state()
+        except OSError as error:
+            self.audit.emit("firewall_status_write_failed", 4, detail=error_text(error))
 
     def start_fleet(self):
         if not self.config.fleet_credentials:
@@ -1729,7 +1871,7 @@ class Runtime:
                          **self.fleet_options(candidate))
             self.switch(candidate, data, versions)
             self.capture_firewall_rules(candidate, trial=True)
-            atomic_json(RUN_DIR / "active.json", active_report(candidate, trial.expires_at, self.rule_fingerprint))
+            self.write_active_state()
         except (OSError, ValueError, subprocess.SubprocessError):
             self.finish_trial(False, "activation_failed")
             raise
@@ -1762,7 +1904,7 @@ class Runtime:
         self.recent.clear()
         self.pending.clear()
         self.pending_count.clear()
-        atomic_json(RUN_DIR / "active.json", active_report(self.config, fingerprint=self.rule_fingerprint))
+        self.write_active_state()
         action = "trial_confirmed" if confirm else "trial_rolled_back"
         self.audit.emit(action, reason=reason)
         return {"event": action}
@@ -1954,7 +2096,7 @@ class Runtime:
                 self.capture_firewall_rules(self.config)
             if self.enforce or os.environ.get("NOTIFY_SOCKET"):
                 self.control = Control()
-                atomic_json(RUN_DIR / "active.json", active_report(self.config, fingerprint=self.rule_fingerprint))
+                self.write_active_state()
             self.start_fleet()
             if os.environ.get("NOTIFY_SOCKET"):
                 notify_systemd(b"READY=1")
@@ -1965,6 +2107,7 @@ class Runtime:
                             **self.data.feed_counts())
             refresh_at = time.monotonic() + REFRESH
             firewall_at = time.monotonic() + FIREWALL_CHECK
+            set_check_at = time.monotonic() + FIREWALL_SET_CHECK
             watchdog_at = 0
             watchdog_seconds = int(os.environ.get("WATCHDOG_USEC", "0")) / 3_000_000
             while self.running:
@@ -1988,6 +2131,9 @@ class Runtime:
                         self.policy.saturated = 0
                     refresh_at = start + REFRESH
                 self.sync_fleet(start)
+                if start >= set_check_at:
+                    self.check_firewall_sets()
+                    set_check_at = time.monotonic() + FIREWALL_SET_CHECK
                 # Under backlog, start another bounded round with control and timers before reading.
                 if not self.process():
                     time.sleep(max(0, POLL - (time.monotonic() - start)))
