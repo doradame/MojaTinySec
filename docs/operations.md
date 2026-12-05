@@ -121,7 +121,7 @@ For direct encrypted forwarding, enable TLS on a GELF TCP input, keep the null-b
 
 `graylog.source` sets the sender label indexed in Graylog as `source`. It defaults to the machine hostname. For events tied to an access log, `log_source` contains the name of the source from the MojaTinySec policy. After validating the JSON, run `sudo mojatinysec -c /etc/mojatinysec/config.json audit-test node-01-check` and look for `event:graylog_test AND verification_id:"node-01-check"` in Graylog. The command exits with an error when the sender cannot complete a send. Confirm delivery in Graylog before relying on the input. Restart the instance to read the new configuration and confirm subsequent audit events arrive. Fleet Guard uses the same block in a separate audit file. [Coordinator setup](fleet.md#forward-coordinator-audit-to-graylog)
 
-Local events `graylog_queue_full` and `graylog_delivery_dropped` include a `dropped` count. The first counts events excluded from a full send queue. The second counts events the sender discarded after a transport failure or during its retry delay. The counts summarize sender-side drops since the previous report. They are separate from Graylog's own ingestion metrics.
+Local events `graylog_queue_full` and `graylog_delivery_dropped` count events excluded from a full queue or discarded after a transport failure or during its retry delay. On shutdown or audit reconfiguration, `graylog_shutdown_dropped` counts events still in the queue when the bounded drain ends. The `dropped` field covers events the sender explicitly discarded. Check ingestion separately in Graylog.
 
 ## Troubleshoot
 

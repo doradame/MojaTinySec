@@ -1333,13 +1333,32 @@ class Audit:
 
     def close(self, timeout=0.25):
         with self.forward_lock:
+            if self.closing:
+                return
             self.closing = True
-        if self.worker is not None and self.worker.is_alive():
-            try:
-                self.outbox.put_nowait(None)
-            except Full:
-                pass
+            worker_running = self.worker is not None and self.worker.is_alive()
+            if worker_running:
+                try:
+                    self.outbox.put_nowait(None)
+                except Full:
+                    pass
+        if worker_running:
             self.worker.join(timeout=timeout)
+        dropped = 0
+        if self.outbox is not None:
+            with self.forward_lock:
+                while True:
+                    try:
+                        payload = self.outbox.get_nowait()
+                    except Empty:
+                        break
+                    if payload is not None:
+                        dropped += 1
+                if self.worker is not None and self.worker.is_alive():
+                    # The worker may be inside get() or busy with one payload.
+                    self.outbox.put_nowait(None)
+        if dropped:
+            self.local("graylog_shutdown_dropped", 4, {"dropped": dropped})
         self.report_losses("graylog_queue_full", 0, flush=True)
         self.report_losses("graylog_delivery_dropped", 0, flush=True)
 
@@ -3967,9 +3986,16 @@ def fleet_command(args, audit):
         def ready():
             Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
 
+        def terminate(_signum, _frame):
+            raise SystemExit(0)
+
         on_ready = ready if args.reportedip or os.environ.get("FLEET_REPORTEDIP") == "1" else None
-        fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
-                    dashboard_auth=args.dashboard_auth, emit=audit.emit, trusted_edge_peer=args.trusted_edge_peer)
+        previous_handler = signal.signal(signal.SIGTERM, terminate)
+        try:
+            fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
+                        dashboard_auth=args.dashboard_auth, emit=audit.emit, trusted_edge_peer=args.trusted_edge_peer)
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
     elif args.fleet_action == "audit-test":
         return audit_test(audit, args.verification_id)
     elif args.fleet_action == "invite":

@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
+from http.client import HTTPConnection
 from io import StringIO
 import json
 from pathlib import Path
 from queue import Queue
+import secrets
 import shutil
 import socket
 import ssl
@@ -14,6 +16,7 @@ from threading import Event, Thread
 import unittest
 
 from mojatinysec import Audit
+import mojatinysec_fleet as fleet
 
 
 CLI = Path(__file__).resolve().parents[1] / "mojatinysec.py"
@@ -125,7 +128,7 @@ class GraylogTLSTest(unittest.TestCase):
         self.assertEqual([event["dropped"] for event in events if event["event"] == "graylog_delivery_dropped"], [1, 2])
         self.assertFalse(audit.sent)
 
-    def test_queue_full_warnings_report_the_number_of_discarded_events(self):
+    def test_full_queue_and_shutdown_report_separate_loss_counts(self):
         with socket.socket(type=socket.SOCK_DGRAM) as receiver, redirect_stdout(StringIO()) as output:
             receiver.bind(("127.0.0.1", 0))
             audit = Audit({})
@@ -143,10 +146,47 @@ class GraylogTLSTest(unittest.TestCase):
             audit.worker = Thread(target=forward, daemon=True)
             audit.worker.start()
             audit.close(timeout=0)
+            audit.close(timeout=0)
             drain.set()
             audit.worker.join(timeout=4)
-            self.assertFalse(audit.worker.is_alive(), "The retired worker remained alive after draining the full queue")
+            self.assertFalse(audit.worker.is_alive(), "The retired worker remained alive after shutdown")
+            self.assertFalse(audit.sent)
 
         events = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(sum(event["event"] == "ban" for event in events), 4)
         self.assertEqual([event["dropped"] for event in events if event["event"] == "graylog_queue_full"], [1, 2])
+        self.assertEqual([event["dropped"] for event in events if event["event"] == "graylog_shutdown_dropped"], [1])
+
+    def test_coordinator_sigterm_reports_events_left_during_a_stalled_tls_connection(self):
+        state = self.directory / "fleet.sqlite3"
+        fleet.initialize(state, "https://fleet.example.test:8443", 2, 600, 120)
+        _, invite = fleet.decode_invite(fleet.create_invite(state, "fixture"))
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+
+        with socket.create_server(("127.0.0.1", 0)) as collector:
+            collector.settimeout(4)
+            config = self.directory / "audit.json"
+            config.write_text(json.dumps({"graylog": self.settings(collector.getsockname()[1], "collector.example.test")}))
+            config.chmod(0o600)
+            command = [sys.executable, str(CLI), "fleet", "--state", str(state), "serve", "--port", str(port)]
+            with subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as coordinator:
+                try:
+                    stalled, _ = collector.accept()
+                    with stalled, closing(HTTPConnection("127.0.0.1", port, timeout=2)) as client:
+                        payload = json.dumps({"invite": invite, "token": secrets.token_urlsafe(32)})
+                        client.request("POST", "/v1/join", payload, {"Content-Type": "application/json"})
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.loads(response.read())["probe"], "fixture")
+                        coordinator.terminate()
+                        output, error = coordinator.communicate(timeout=3)
+                    self.assertEqual(coordinator.returncode, 0, error)
+                finally:
+                    if coordinator.poll() is None:
+                        coordinator.kill()
+
+        events = [json.loads(line) for line in output.splitlines()]
+        self.assertIn("fleet_join", {event["event"] for event in events})
+        self.assertEqual([event["dropped"] for event in events if event["event"] == "graylog_shutdown_dropped"], [1])
