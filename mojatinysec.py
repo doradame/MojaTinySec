@@ -29,6 +29,7 @@ import shlex
 import signal
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -279,10 +280,20 @@ class Config:
         if len(set(feed_paths)) != len(feed_paths) or self.geo_path in feed_paths:
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
-        self.graylog = settings(config.get("graylog", {}), "host port")
+        self.graylog = settings(config.get("graylog", {}), "host port transport ca_file server_name client_cert client_key")
         if self.graylog:
             strings([self.graylog["host"]])
             integer(self.graylog.get("port", 12201), 1, 65535)
+            transport = choice(self.graylog.get("transport", "udp"), "udp", "tls")
+            tls_fields = self.graylog.keys() & {"ca_file", "server_name", "client_cert", "client_key"}
+            if transport == "udp" and tls_fields:
+                raise ValueError("Graylog TLS settings require graylog.transport: tls")
+            for name in tls_fields - {"server_name"}:
+                absolute(self.graylog[name])
+            if "server_name" in tls_fields:
+                strings([self.graylog["server_name"]])
+            if ("client_cert" in tls_fields) != ("client_key" in tls_fields):
+                raise ValueError("Graylog client authentication requires both certificate and key")
         options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
@@ -891,7 +902,8 @@ class Audit:
         self.worker = None
         self.dropped_at = 0
         if self.outbox is not None:
-            self.worker = Thread(target=self.forward, name="graylog", daemon=True)
+            forward = self.forward_tls if graylog.get("transport") == "tls" else self.forward
+            self.worker = Thread(target=forward, name="graylog", daemon=True)
             self.worker.start()
 
     def emit(self, event, level=6, **fields):
@@ -948,6 +960,36 @@ class Audit:
                     remote = None
                 resolve_at = now + GRAYLOG_RETRY
                 self.local("graylog_unavailable", 4, {})
+
+    def forward_tls(self):
+        remote = None
+        reconnect_at = 0
+        host = self.graylog["host"]
+        while (payload := self.outbox.get()) is not None:
+            now = time.monotonic()
+            if now < reconnect_at:
+                continue
+            if remote is not None and now >= refresh_at:
+                remote.close()
+                remote = None
+            try:
+                if remote is None:
+                    context = ssl.create_default_context(cafile=self.graylog.get("ca_file"))
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
+                    if "client_cert" in self.graylog:
+                        context.load_cert_chain(self.graylog["client_cert"], self.graylog["client_key"], password=lambda: b"")
+                    with socket.create_connection((host, self.graylog.get("port", 12201)), timeout=3) as raw:
+                        remote = context.wrap_socket(raw, server_hostname=self.graylog.get("server_name", host))
+                    refresh_at = now + GRAYLOG_DNS_REFRESH
+                remote.sendall(json.dumps(payload).encode() + b"\0")
+            except (OSError, ValueError) as error:
+                if remote is not None:
+                    remote.close()
+                    remote = None
+                reconnect_at = time.monotonic() + GRAYLOG_RETRY
+                self.local("graylog_tls_unavailable", 4, {"detail": error_text(error)})
+        if remote is not None:
+            remote.close()
 
     def close(self):
         if self.outbox is not None:

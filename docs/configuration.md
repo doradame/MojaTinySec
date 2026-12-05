@@ -18,7 +18,7 @@ mojatinysec -c ./examples/config.json check
 | `geo` | Off | Allow or deny selected countries using a local database. |
 | `reputation` | Omitted | Use ReportedIP, Spamhaus DROP, CrowdSec, and an optional local IP CSV. |
 | `rules` | `[]` | Match access-log events and issue temporary bans. |
-| `graylog` | Omitted | Forward audit events to a GELF UDP input. |
+| `graylog` | Omitted | Forward audit events to Graylog via GELF UDP or TLS. |
 
 ## Traffic scope
 
