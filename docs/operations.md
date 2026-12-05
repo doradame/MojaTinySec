@@ -65,7 +65,9 @@ sudo systemctl enable mojatinysec-publish-lock.service
 sudo systemctl start mojatinysec-publish-lock.service
 ```
 
-Verify the ordering and the approved and unapproved paths when testing reboot on the target host. On a host that uses a full nftables replacement, include the output of `mojatinysec publish-lock-rules` inside the same firewall replacement transaction. Refresh that exported fragment after policy changes. A full replacement performed elsewhere can leave a gap before the daemon reconciles its table.
+Verify the ordering and the approved and unapproved paths when testing reboot on the target host. If MojaTinySec is already running when Docker starts, the bootstrap checks the live rule expressions against the installed policy's fingerprint. Complete or roll back an active policy trial before restarting Docker.
+
+On a host that uses a full nftables replacement, include the output of `mojatinysec publish-lock-rules` inside the same firewall replacement transaction. Refresh that exported fragment after policy changes. A full replacement performed elsewhere can leave a gap before the daemon reconciles its table.
 
 ## Compare, trial, confirm
 

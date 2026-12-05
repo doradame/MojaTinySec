@@ -258,6 +258,21 @@ wait_event 'publish_lock rules differ'
 must_block http://192.0.2.1:18083/probe
 request http://192.0.2.1:18081/probe
 
+rule_ref=$(nft -j list chain inet mojatinysec publish_lock | python3 -c '
+import json
+import sys
+rule = next(item["rule"] for item in json.load(sys.stdin)["nftables"] if "rule" in item)
+print(rule["handle"], rule["comment"])
+')
+handle=${rule_ref%% *}
+comment=${rule_ref#* }
+nft -f - <<RULES
+replace rule inet mojatinysec publish_lock handle $handle counter comment "$comment"
+RULES
+wait_event 'rule expressions differ'
+must_block http://192.0.2.1:18083/probe
+request http://192.0.2.1:18081/probe
+
 kill "$daemon"
 wait "$daemon"
 daemon=

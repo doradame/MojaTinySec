@@ -81,6 +81,26 @@ class OperatorTests(unittest.TestCase):
         self.assertNotIn("flush ruleset", script)
         self.assertEqual(mojatinysec.publish_lock_script(mojatinysec.Config(raw=self.base)), "")
 
+    def test_running_bootstrap_checks_expression_fingerprint(self):
+        config = mojatinysec.Config(raw=dict(self.proposed, publish_lock={"enabled": True}))
+        rules = mojatinysec.expected_rule_ids(config)
+        snapshot = [{"chain": {"name": name, "hook": hook, "prio": priority, "type": "filter", "policy": "accept"}}
+                    for name, (hook, priority) in mojatinysec.CHAINS.items()]
+        snapshot.extend({"rule": {"chain": name, "comment": tag, "expr": [{"counter": None}, {"drop": None}]}}
+                        for name, tags in rules.items() for tag in tags)
+        fingerprint = mojatinysec.firewall_expression_digest(snapshot)
+        mojatinysec.atomic_json(self.root / "active.json", mojatinysec.active_report(config, fingerprint=fingerprint))
+        audit = Mock()
+        with patch("mojatinysec.service_lock", side_effect=ValueError("in use")), patch(
+                "mojatinysec.firewall_snapshot", return_value=snapshot), patch("mojatinysec.nft") as nft:
+            mojatinysec.bootstrap_publish_lock(config, audit)
+            audit.emit.assert_called_once_with("publish_lock_bootstrap_already_loaded")
+            publish_rule = next(item["rule"] for item in snapshot if item.get("rule", {}).get("chain") == "publish_lock")
+            publish_rule["expr"].pop()
+            with self.assertRaisesRegex(ValueError, "could not verify"):
+                mojatinysec.bootstrap_publish_lock(config, audit)
+            nft.assert_not_called()
+
     def test_trial_expires_and_removes_trial_table_from_observe(self):
         runtime = self.runtime()
         with patch("mojatinysec.firewall_exists", side_effect=[False, True]), \

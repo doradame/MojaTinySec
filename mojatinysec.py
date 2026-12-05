@@ -721,8 +721,14 @@ def bootstrap_publish_lock(config, audit):
     try:
         lock = service_lock()
     except ValueError:
-        issues, _ = firewall_drift(firewall_snapshot(), expected_rule_ids(config))
-        if issues:
+        expected = expected_rule_ids(config)
+        try:
+            active = json.loads((RUN_DIR / "active.json").read_text())
+            fingerprint = active.get("rule_fingerprint") if isinstance(active, dict) else None
+            same_policy = bool(fingerprint and active.get("rule_ids") == expected and not active.get("trial_expires_at"))
+        except (OSError, ValueError):
+            same_policy = False
+        if not same_policy or firewall_drift(firewall_snapshot(), expected, fingerprint)[0]:
             raise ValueError("the running service could not verify the installed Publish Lock policy") from None
         audit.emit("publish_lock_bootstrap_already_loaded")
         return
