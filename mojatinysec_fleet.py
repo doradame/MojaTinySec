@@ -95,7 +95,7 @@ def build_version():
     if not entry.is_file():
         entry = folder / "mojatinysec"
     build = hashlib.sha256()
-    for path in (entry, Path(__file__), Path(http_guard.__file__)):
+    for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
     return "0.1.0-dev+" + build.hexdigest()[:12]
 
@@ -1203,12 +1203,15 @@ class SnapshotBudget:
         self.first_seen = first_seen
         return leases
 
-    def reputation(self, feed, now):
+    def check_reputation(self, feed, now):
         if len(feed) > self.limits["max_reportedip_ips"]:
             raise ValueError("ReportedIP snapshot exceeds the local address limit")
         prior = {ip for ip, expiry in self.reportedip.items() if expiry > now}
         if prior and len(prior.symmetric_difference(feed)) > self.limits["max_reportedip_changes"]:
             raise ValueError("ReportedIP snapshot change exceeds the local limit")
+
+    def reputation(self, feed, now):
+        self.check_reputation(feed, now)
         self.reportedip = feed
         return feed
 

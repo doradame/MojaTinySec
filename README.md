@@ -105,6 +105,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor admin sign-in and email verification for authenticator enrollment |
 | [Temporary HTTP guards](docs/http-guard.md) | Preview and pause one HTTP operation on Caddy, Nginx, or Apache until a UTC expiry |
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
+| [Process isolation](docs/privilege-separation.md) | Optional unprivileged policy engine and privileged firewall service |
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
 | [Release verification](docs/releases.md) | Verify a signed version before installing or upgrading |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |

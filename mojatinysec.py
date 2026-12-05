@@ -23,6 +23,7 @@ import math
 import os
 from pathlib import Path
 import posixpath
+import pwd
 from queue import Empty, Full, Queue
 import re
 import shlex
@@ -42,6 +43,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import zipfile
 import zlib
 
+import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
 
@@ -940,13 +942,20 @@ def firewall_drift(snapshot, expected, fingerprint=None):
 
 
 def firewall_status():
-    snapshot = firewall_snapshot()
-    if snapshot is None:
-        return {"state": "absent", "active": False, "table_present": False, "issues": [], "counters": []}
     try:
         active = json.loads((RUN_DIR / "active.json").read_text())
-        active = active if isinstance(active, dict) and active.get("mode") == "enforce" else {}
+        active = active if isinstance(active, dict) else {}
     except (OSError, ValueError):
+        active = {}
+    engine_status = {}
+    if isinstance(active.get("policy_engine"), dict):
+        last_contact = active["policy_engine"].get("last_contact")
+        status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
+        engine_status["policy_engine"] = {"state": status, "last_contact": last_contact}
+    snapshot = firewall_snapshot()
+    if snapshot is None:
+        return {"state": "absent", "active": False, "table_present": False, "issues": [], "counters": [], **engine_status}
+    if active.get("mode") != "enforce":
         active = {}
     expected, fingerprint = active.get("rule_ids"), active.get("rule_fingerprint")
     issues, _ = firewall_drift(snapshot, expected, fingerprint)
@@ -986,11 +995,13 @@ def firewall_status():
                          "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
     return {"state": state, "active": state == "active", "table_present": True,
             "rule_verification": "expressions" if fingerprint else "identifiers" if expected is not None else "unverified",
-            "set_checks": set_checks, "issues": issues, "counters": counters}
+            "set_checks": set_checks, "issues": issues, "counters": counters, **engine_status}
 
 
 def print_firewall_status(report):
     state = report["state"]
+    if engine_status := report.get("policy_engine"):
+        print(f"Policy engine: {engine_status['state']}")
     if state == "absent":
         print("MojaTinySec firewall table is absent")
         return
@@ -1889,11 +1900,15 @@ def fleet_inventory(config, trial=False):
 
 
 class Runtime:
+    reads_logs = True
+    waits_for_fleet_snapshot = False
+    audit_component = "instance"
+
     def __init__(self, config, audit):
         self.config = config
         self.audit = audit
         self.enforce = config.mode == "enforce"
-        self.followers = [Follower(source) for source in config.sources]
+        self.followers = [Follower(source) for source in config.sources] if self.reads_logs else []
         self.policy = Policy(config)
         self.counts = Counter()
         self.recent = OrderedDict()
@@ -1913,6 +1928,7 @@ class Runtime:
         self.control = None
         self.fleet_probe = None
         self.fleet_snapshot = ({}, {})
+        self.fleet_received = False
         self.fleet_applied = None
         self.fleet_retry_at = 0
         self.rule_fingerprint = None
@@ -2025,8 +2041,14 @@ class Runtime:
             return
         try:
             snapshot = self.fleet_probe.outbox.get_nowait()
+            self.fleet_received = True
         except Empty:
+            if self.waits_for_fleet_snapshot and not self.fleet_received:
+                return
             snapshot = self.fleet_snapshot
+        self.update_fleet(snapshot, monotonic)
+
+    def update_fleet(self, snapshot, monotonic):
         if snapshot != self.fleet_snapshot:
             added = snapshot[0].keys() - self.fleet_snapshot[0].keys()
             for ip in sorted(added)[:20]:
@@ -2040,16 +2062,20 @@ class Runtime:
             return
         now = time.time()
         try:
-            changes = list(fleet_elements(self.config, snapshot, now))
-            nft("-f", "-", script="\n".join(changes) + "\n", timeout=5)
+            self.install_fleet(snapshot, now)
         except (OSError, subprocess.SubprocessError) as error:
             self.fleet_retry_at = monotonic + fleet.SYNC_INTERVAL
             self.audit.emit("fleet_apply_failed", 3, detail=error_text(error))
             return
         self.fleet_applied = snapshot
         count = sum(expiry > now for expiry in snapshot[0].values())
-        self.fleet_probe.applied = count
+        if self.fleet_probe:
+            self.fleet_probe.applied = count
         self.audit.emit("fleet_applied", quarantines=count, reportedip_ips=len(snapshot[1]))
+
+    def install_fleet(self, snapshot, now):
+        changes = list(fleet_elements(self.config, snapshot, now))
+        nft("-f", "-", script="\n".join(changes) + "\n", timeout=5)
 
     def observe_fleet(self, source, event, now, monotonic):
         if not self.fleet_probe or (self.config.fleet_kernel and source.ingress == "direct"):
@@ -2071,14 +2097,16 @@ class Runtime:
             self.fleet_probe.close()
             self.fleet_probe = None
             self.fleet_snapshot = ({}, {})
+            self.fleet_received = False
         self.fleet_applied = None
         followers = {follower.source: follower for follower in self.followers}
-        self.followers = [followers.pop(source, None) or Follower(source) for source in config.sources]
+        self.followers = ([followers.pop(source, None) or Follower(source) for source in config.sources]
+                          if self.reads_logs else [])
         for follower in followers.values():
             follower.close()
         if config.graylog != self.config.graylog:
             self.audit.close()
-            self.audit = Audit(config.graylog, component="instance")
+            self.audit = Audit(config.graylog, component=self.audit_component)
         self.config = config
         self.enforce = config.mode == "enforce"
         self.policy = Policy(config)
@@ -2135,7 +2163,7 @@ class Runtime:
             raise ValueError("an existing MojaTinySec table is active in observe mode; clear it before a trial")
         versions = signature(candidate)
         data = Data(candidate)
-        if doctor(candidate, data, self.audit):
+        if self.trial_check(candidate, data):
             raise ValueError("candidate failed preflight")
         self.clear_trial_snapshot()
         state = {"active": active_report(baseline, fingerprint=self.rule_fingerprint),
@@ -2158,6 +2186,9 @@ class Runtime:
             raise
         self.audit.emit("trial_started", expires_at=trial.expires_at, seconds=seconds)
         return {"trial_expires_at": trial.expires_at, "scope": scope_report(candidate)}
+
+    def trial_check(self, candidate, data):
+        return doctor(candidate, data, self.audit)
 
     def finish_trial(self, confirm, reason):
         trial = self.trial
@@ -2214,9 +2245,7 @@ class Runtime:
             if versions != self.versions:
                 candidate = Data(config)
                 validate_data_update(config, self.data, candidate, time.time())
-                if self.enforce:
-                    apply_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial),
-                                 **self.fleet_options(config))
+                self.install_refreshed_policy(config, candidate)
                 self.data = candidate
                 self.versions = versions
                 self.audit.emit("data_reloaded",
@@ -2224,6 +2253,11 @@ class Runtime:
                                 **candidate.feed_counts())
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
             self.audit.emit("data_reload_failed", 3, detail=error_text(error))
+
+    def install_refreshed_policy(self, config, candidate):
+        if self.enforce:
+            apply_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial),
+                         **self.fleet_options(config))
     def saved_bans(self, include_trial):
         try:
             return self.store.active(include_trial) if self.store else []
@@ -2290,7 +2324,7 @@ class Runtime:
                 if rule := self.policy.match(source, event):
                     if (self.fleet_probe and not trial and source.ingress == "direct"
                             and rule.name in self.config.fleet_rules
-                            and not self.fleet_probe.signal(event.client, rule.name, event.stamp)):
+                            and not self.report_vote(source, event, rule)):
                         self.counts[(source.name, "fleet_queue_full")] += 1
                     if self.enforce and source.ingress == "direct":
                         if self.pending_count[target.version] < MAX_PENDING_BANS:
@@ -2304,6 +2338,9 @@ class Runtime:
                         self.remember(key, monotonic + rule.duration)
         self.apply_pending()
         return any(follower.more for follower in self.followers)
+
+    def report_vote(self, source, event, rule):
+        return self.fleet_probe.signal(event.client, rule.name, event.stamp)
 
     def apply_pending(self):
         if not self.pending:
@@ -2324,7 +2361,7 @@ class Runtime:
                     batch.append((trial, target, expiry))
         for group, rows in batches.items():
             try:
-                nft("-f", "-", script="\n".join(ban_statements(rows, now)) + "\n", timeout=5)
+                self.install_bans(rows, now)
             except (OSError, subprocess.SubprocessError) as error:
                 self.retry_bans[group] = monotonic + FIREWALL_CHECK
                 self.batch_sizes[group] = max(1, len(rows) // 2)
@@ -2341,16 +2378,19 @@ class Runtime:
                                     count=len(rows), detail=detail)
                 continue
             self.batch_sizes.pop(group, None)
-            if self.store:
-                try:
-                    self.store.save(rows)
-                except sqlite3.Error as error:
-                    self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
             for trial, target, expiry in rows:
                 source, event, rule, _ = self.pop_pending((trial, target))
                 emit_decision(self.audit, "ban", source, event, rule, ingress=source.ingress,
                               expires_at=expiry, trial=trial)
                 self.remember(("direct", target), monotonic + max(0, expiry - now))
+
+    def install_bans(self, rows, now):
+        nft("-f", "-", script="\n".join(ban_statements(rows, now)) + "\n", timeout=5)
+        if self.store:
+            try:
+                self.store.save(rows)
+            except sqlite3.Error as error:
+                self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
 
     def pop_pending(self, key):
         self.pending_count[key[1].version] -= 1
@@ -2430,6 +2470,322 @@ class Runtime:
                 follower.close()
             self.audit.emit("stopped")
             self.audit.close()
+
+
+class FirewallRuntime(Runtime):
+    reads_logs = False
+    audit_component = "firewall"
+
+    def __init__(self, config, audit, account):
+        super().__init__(config, audit)
+        self.account = account
+        self.engine_socket = None
+        self.engine_seen = 0
+        self.engine_seen_at = None
+        self.engine_report_at = 0
+        self.engine_generation = fleet.secrets.token_hex(16)
+        self.last_engine_unban = None
+        self.engine_fleet_budget = fleet.SnapshotBudget(config.fleet_limits)
+        self.engine_fleet_after = 0
+
+    def run(self):
+        self.engine_socket = engine.FirewallSocket(RUN_DIR / "engine.sock", self.account.pw_uid, self.account.pw_gid)
+        try:
+            super().run()
+        finally:
+            self.engine_socket.close()
+
+    def start_fleet(self):
+        # The unprivileged process holds the credentials and owns all Fleet sessions.
+        return
+
+    def trial_check(self, candidate, data):
+        return doctor(candidate, data, self.audit, inspect_sources=False)
+
+    def switch(self, config, data, versions):
+        if config.fleet_snapshot_settings != self.config.fleet_snapshot_settings:
+            self.fleet_snapshot = ({}, {})
+            self.engine_fleet_budget = fleet.SnapshotBudget(config.fleet_limits)
+        super().switch(config, data, versions)
+        self.engine_generation = fleet.secrets.token_hex(16)
+        self.last_engine_unban = None
+        self.engine_fleet_after = 0
+
+    def finish_trial(self, confirm, reason):
+        result = super().finish_trial(confirm, reason)
+        self.engine_generation = fleet.secrets.token_hex(16)
+        self.last_engine_unban = None
+        return result
+
+    def command(self, request):
+        result = super().command(request)
+        if request["action"] == "unban":
+            self.last_engine_unban = (self.engine_generation, str(ban_target(address(request["ip"]))), request["trial"])
+            self.engine_generation = fleet.secrets.token_hex(16)
+        return result
+
+    def process(self):
+        self.engine_socket.poll(self.engine_command)
+        now = time.monotonic()
+        if now >= self.engine_report_at:
+            self.engine_report_at = now + 5
+            try:
+                self.write_active_state()
+            except OSError as error:
+                self.audit.emit("firewall_status_write_failed", 4, detail=error_text(error))
+        return False
+
+    def write_active_state(self):
+        report = active_report(self.config, self.trial.expires_at if self.trial else None, self.rule_fingerprint)
+        atomic_json(RUN_DIR / "active.json", {**report, "set_checks": self.set_checks,
+                                             "policy_engine": {"last_contact": self.engine_seen_at}})
+
+    def sync_fleet(self, monotonic):
+        if self.fleet_applied is not None or any(self.fleet_snapshot):
+            self.update_fleet(self.fleet_snapshot, monotonic)
+
+    def engine_command(self, request):
+        action = request.get("action")
+        generation = request.get("generation")
+        if action == "policy":
+            settings(request, "action generation")
+            if time.monotonic() - self.engine_seen > 10:
+                self.audit.emit("policy_engine_connected")
+            self.engine_seen = time.monotonic()
+            self.engine_seen_at = int(time.time())
+            if self.last_engine_unban and generation == self.last_engine_unban[0]:
+                _, target, trial = self.last_engine_unban
+                return {"generation": self.engine_generation, "trial": bool(self.trial), "unban": [target, trial]}
+            return {"generation": self.engine_generation, "trial": bool(self.trial),
+                    **({"config": self.config.raw} if generation != self.engine_generation else {})}
+        if generation != self.engine_generation:
+            raise ValueError("the policy changed; read the current policy before submitting decisions")
+        if action == "trial-unavailable":
+            settings(request, "action generation")
+            if self.trial:
+                try:
+                    self.finish_trial(False, "policy_engine_preflight_failed")
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    raise OSError(error_text(error)) from None
+            return {}
+        if action == "bans":
+            settings(request, "action generation rows")
+            if not self.enforce:
+                raise ValueError("local enforcement is disabled")
+            self.install_engine_bans(request.get("rows"))
+            return {}
+        if action == "fleet":
+            settings(request, "action generation leases reportedip")
+            if not self.config.fleet_kernel:
+                raise ValueError("Fleet enforcement is disabled")
+            self.install_engine_fleet(request.get("leases"), request.get("reportedip"))
+            return {}
+        raise ValueError("unknown policy engine operation")
+
+    def install_engine_bans(self, raw):
+        if not isinstance(raw, list) or not 1 <= len(raw) <= BAN_BATCH:
+            raise ValueError("invalid policy engine ban batch")
+        now = time.time()
+        sources = {source.name: source for source in self.config.sources if source.ingress == "direct"}
+        rules = {rule.name: rule for rule in self.config.rules}
+        rows = {}
+        for item in raw:
+            if not isinstance(item, list) or len(item) != 4:
+                raise ValueError("invalid policy engine ban record")
+            client, source, rule, expiry = item
+            if (not all(isinstance(value, str) for value in (client, source, rule)) or source not in sources
+                    or rule not in rules or rules[rule].sources and source not in rules[rule].sources
+                    or len(client) > 45
+                    or type(expiry) not in (int, float) or not 0 < expiry <= now + rules[rule].duration):
+                raise ValueError("ban must match a configured direct source and rule duration")
+            ip = address(client)
+            if (self.policy.allowed(ip) or ip in self.local_peers
+                    or not sources[source].allow_private_clients and any(ip in prefix for prefix in PRIVATE_RANGES)):
+                raise ValueError("ban target is exempt from direct enforcement")
+            if expiry > now:
+                rows[ban_target(ip)] = expiry
+        if rows:
+            try:
+                self.install_bans([(bool(self.trial), ip, expiry) for ip, expiry in rows.items()], now)
+            except subprocess.SubprocessError as error:
+                raise OSError(error_text(error)) from None
+            self.audit.emit("policy_engine_bans_applied", count=len(rows), trial=bool(self.trial))
+
+    def engine_addresses(self, raw, now, label, count_limit, lifetime):
+        if not isinstance(raw, dict) or len(raw) > count_limit:
+            raise ValueError(f"{label} exceeds the local Fleet address limit")
+        result = {}
+        for ip, expiry in raw.items():
+            if len(ip) > 45:
+                raise ValueError(f"invalid {label} address")
+            ip = fleet.public_ip(ip)
+            if type(expiry) is not int or not 0 < expiry <= now + lifetime:
+                raise ValueError(f"invalid {label} expiry")
+            if expiry > now:
+                result[ip] = expiry
+        return result
+
+    def install_engine_fleet(self, raw_leases, raw_feed):
+        monotonic = time.monotonic()
+        if monotonic < self.engine_fleet_after:
+            raise ValueError("Fleet snapshot retry is too soon")
+        self.engine_fleet_after = monotonic + 1
+        now = int(time.time())
+        budget = self.engine_fleet_budget
+        limits = budget.limits
+        leases = self.engine_addresses(raw_leases, now, "quarantines", limits["max_quarantines"],
+                                       limits["max_quarantine_ttl"] + 30)
+        leases = {ip: min(expiry, now + limits["max_quarantine_ttl"]) for ip, expiry in leases.items()}
+        feed = self.engine_addresses(raw_feed, now, "ReportedIP",
+                                     limits["max_reportedip_ips"] if self.config.fleet_reportedip else 0, 3 * 86400)
+        # Check both parts before advancing either accepted baseline.
+        if self.config.fleet_reportedip:
+            budget.check_reputation(feed, now)
+        budget.quarantine(leases, now, now, monotonic)
+        budget.reportedip = feed
+        snapshot = (leases, feed)
+        self.update_fleet(snapshot, monotonic)
+        if self.fleet_applied != snapshot:
+            raise OSError("the firewall service is retrying this Fleet snapshot")
+
+
+class RemoteRuntime(Runtime):
+    waits_for_fleet_snapshot = True
+
+    def __init__(self, message, firewall):
+        config = Config(raw=message["config"])
+        super().__init__(config, Audit(config.graylog, component="instance"))
+        self.firewall = firewall
+        self.generation = message["generation"]
+        self.trial = message["trial"]
+        self.votes = []
+        self.warn_at = 0
+
+    def report_vote(self, source, event, rule):
+        if len(self.votes) == fleet.MAX_SIGNALS:
+            return False
+        self.votes.append((source, event, rule))
+        return True
+
+    def send_votes(self):
+        if not self.votes:
+            return
+        votes, self.votes = self.votes, []
+        generation = self.generation
+        if not self.poll_policy() or self.trial or generation != self.generation:
+            return
+        for source, event, rule in votes:
+            if not super().report_vote(source, event, rule):
+                self.counts[(source.name, "fleet_queue_full")] += 1
+
+    def install_bans(self, rows, now):
+        messages = []
+        for trial, target, expiry in rows:
+            source, event, rule, _ = self.pending[(trial, target)]
+            messages.append([str(event.client), source.name, rule.name, expiry])
+        self.firewall.request("bans", generation=self.generation, rows=messages)
+
+    def install_fleet(self, snapshot, now):
+        self.firewall.request("fleet", generation=self.generation, leases=snapshot[0], reportedip=snapshot[1])
+
+    def install_refreshed_policy(self, config, candidate):
+        # The firewall service reads the local data independently.
+        return
+
+    def policy_update(self):
+        message = self.firewall.request("policy", generation=self.generation)
+        if message["generation"] == self.generation:
+            return
+        if "unban" in message:
+            target, trial = message["unban"]
+            ip = address(target)
+            self.recent.pop(("direct", ip), None)
+            if (trial, ip) in self.pending:
+                self.pop_pending((trial, ip))
+            self.generation = message["generation"]
+            return
+        candidate = Config(raw=message["config"])
+        try:
+            data = Data(candidate)
+            versions = signature(candidate)
+            self.check_trial_sources(candidate, message, data)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error):
+            if message["trial"]:
+                self.firewall.request("trial-unavailable", generation=message["generation"])
+            raise
+        self.trial = message["trial"]
+        self.switch(candidate, data, versions)
+        self.generation = message["generation"]
+
+    def check_trial_sources(self, config, message, data):
+        if message["trial"] and doctor(config, data, self.audit, inspect_kernel=False):
+            raise ValueError("the policy engine could not read the trial inputs")
+
+    def poll_policy(self):
+        try:
+            self.policy_update()
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error) as error:
+            now = time.monotonic()
+            if now >= self.warn_at:
+                self.audit.emit("policy_engine_sync_failed", 4, detail=error_text(error))
+                self.warn_at = now + 30
+            return False
+        return True
+
+    def run(self):
+        signal.signal(signal.SIGINT, self.stop)
+        signal.signal(signal.SIGTERM, self.stop)
+        self.local_peers = local_addresses()
+        self.start_fleet()
+        self.audit.emit("policy_engine_started", mode=self.config.mode, sources=len(self.followers))
+        policy_at = refresh_at = 0
+        try:
+            while self.running:
+                start = time.monotonic()
+                if start >= policy_at:
+                    policy_at = start + 1
+                    self.poll_policy()
+                if start >= refresh_at:
+                    self.refresh()
+                    for (source, event), count in self.counts.items():
+                        self.audit.emit(event, 4, source=source, count=count)
+                    self.counts.clear()
+                    if self.policy.saturated:
+                        self.audit.emit("tracking_limit", 4, evicted=self.policy.saturated)
+                        self.policy.saturated = 0
+                    refresh_at = start + REFRESH
+                self.sync_fleet(start)
+                more = self.process()
+                self.send_votes()
+                if not more:
+                    time.sleep(max(0, POLL - (time.monotonic() - start)))
+        finally:
+            if self.fleet_probe:
+                self.fleet_probe.close()
+            for follower in self.followers:
+                follower.close()
+            self.audit.close()
+
+
+def run_policy_engine(check_only):
+    with open("/proc/self/status", encoding="ascii") as status:
+        capabilities = next(line for line in status if line.startswith("CapEff:")).split()[1]
+    if not os.geteuid() or int(capabilities, 16):
+        raise ValueError("the policy engine requires an unprivileged user without effective capabilities")
+    firewall = engine.FirewallClient(RUN_DIR / "engine.sock")
+    message = firewall.request("policy", generation=None)
+    if check_only:
+        config = Config(raw=message["config"])
+        return doctor(config, Data(config), Audit({}), inspect_kernel=False)
+    try:
+        runtime = RemoteRuntime(message, firewall)
+        runtime.check_trial_sources(runtime.config, message, runtime.data)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error):
+        if message["trial"]:
+            firewall.request("trial-unavailable", generation=message["generation"])
+        raise
+    runtime.run()
+    return 0
 
 
 def replay(config, source, audit):
@@ -2562,7 +2918,7 @@ def preview(current, candidate, minutes, limit):
 def recent_audit(ip):
     targets = {str(ip), ban_label(ban_target(ip))}
     result = subprocess.run(
-        ["journalctl", "-u", "mojatinysec.service", "--since", "7 days ago", "--no-pager",
+        ["journalctl", "-u", "mojatinysec.service", "-u", "mojatinysec-engine.service", "--since", "7 days ago", "--no-pager",
          "-o", "cat", "--grep", "|".join(re.escape(json.dumps(target)) for target in sorted(targets)), "-n", "30"],
         capture_output=True, text=True, timeout=10
     )
@@ -2689,20 +3045,22 @@ def error_text(error):
     return detail.strip()[:600]
 
 
-def doctor(config, data, audit):
+def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
     errors = 0
-    if config.fleet_quorum is not None:
+    if inspect_sources and config.fleet_credentials:
         try:
-            fleet.QuorumProof(config.fleet_quorum)
+            fleet.credentials(config.fleet_credentials)
+            if config.fleet_quorum is not None:
+                fleet.QuorumProof(config.fleet_quorum)
         except (OSError, ValueError) as error:
-            audit.emit("fleet_quorum_config_invalid", 3, detail=error_text(error))
+            audit.emit("fleet_config_invalid", 3, detail=error_text(error))
             errors += 1
     interfaces = {name for _, name in socket.if_nameindex()}
     peers = local_addresses()
     for name in sorted(set(config.interfaces) - interfaces):
         audit.emit("interface_missing", 3, interface=name)
         errors += 1
-    for source in config.sources:
+    for source in config.sources if inspect_sources else ():
         follower = Follower(source)
         try:
             follower.open()
@@ -2722,7 +3080,7 @@ def doctor(config, data, audit):
             errors += 1
         finally:
             follower.close()
-    if config.mode == "enforce":
+    if inspect_kernel and config.mode == "enforce":
         try:
             nft("-c", "-f", "-", script=data.ruleset(config))
         except (OSError, subprocess.SubprocessError) as error:
@@ -3439,7 +3797,10 @@ def main():
     update_cmd.add_argument("--credentials-file", type=absolute, help="use a protected CrowdSec credentials file")
     update_cmd.add_argument("--approve-large-change", action="store_true", help="publish a reviewed feed change beyond local update limits")
     commands.add_parser("ruleset", help="print the generated nftables transaction")
-    commands.add_parser("run", help="start the service")
+    run_cmd = commands.add_parser("run", help="start the service")
+    run_cmd.add_argument("--engine-user", help="delegate log processing and Fleet to this unprivileged system user")
+    engine_cmd = commands.add_parser("engine", help="run the unprivileged policy engine")
+    engine_cmd.add_argument("--check", action="store_true", help="verify access to the active policy inputs")
     status_cmd = commands.add_parser("status", help="show live firewall counters")
     status_formats = status_cmd.add_mutually_exclusive_group()
     status_formats.add_argument("--full", action="store_true", help="dump the full nftables table")
@@ -3528,6 +3889,8 @@ def main():
             else:
                 control_request(action=args.command)
             return 0
+        if args.command == "engine":
+            return run_policy_engine(args.check)
         config = Config(args.config)
         if args.command == "check-feed":
             check_feed_replacement(config, args.provider, args.candidate, args.approve_large_change)
@@ -3567,15 +3930,22 @@ def main():
                 print("Doctor: loading policy data. Large GeoIP databases may take a while.",
                       file=sys.stderr, flush=True)
             data = Data(config)
-            if config.fleet_credentials:
-                fleet.credentials(config.fleet_credentials)
             if config.mode == "enforce":
                 print("Doctor: checking log access, interfaces, and nftables.",
                       file=sys.stderr, flush=True)
             return doctor(config, data, audit)
         elif args.command == "run":
-            audit = Audit(config.graylog, component="instance")
-            if config.mode == "enforce" or os.environ.get("NOTIFY_SOCKET"):
+            audit = Audit(config.graylog, component="firewall" if args.engine_user else "instance")
+            if args.engine_user:
+                try:
+                    account = pwd.getpwnam(args.engine_user)
+                except KeyError:
+                    raise ValueError("create the unprivileged policy engine account before enabling isolation") from None
+                if os.geteuid() != 0 or not account.pw_uid or not account.pw_gid:
+                    raise ValueError("the firewall service requires root and a separate unprivileged engine account")
+                with service_lock():
+                    FirewallRuntime(config, audit, account).run()
+            elif config.mode == "enforce" or os.environ.get("NOTIFY_SOCKET"):
                 with service_lock():
                     Runtime(config, audit).run()
             else:

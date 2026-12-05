@@ -1,0 +1,30 @@
+[Unit]
+Description=MojaTinySec unprivileged policy engine
+Requires=mojatinysec.service
+After=mojatinysec.service
+PartOf=mojatinysec.service
+
+[Service]
+Type=simple
+User=mojatinysec-engine
+Group=mojatinysec-engine
+ExecStart=/usr/local/sbin/mojatinysec engine
+Restart=on-failure
+RestartSec=2s
+StateDirectory=mojatinysec-engine
+StateDirectoryMode=0700
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes

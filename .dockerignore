@@ -2,5 +2,6 @@
 !mojatinysec.py
 !mojatinysec_fleet.py
 !mojatinysec_http.py
+!mojatinysec_engine.py
 !examples/
 !examples/fleet.Dockerfile
