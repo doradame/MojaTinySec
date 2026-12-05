@@ -29,6 +29,7 @@ https://{$FLEET_FQDN}:8443 {
 			request_buffers 32KiB
 			header_up -X-MojaTinySec-Admin
 			header_up -Cookie
+			header_up X-MojaTinySec-Edge-Peer {http.request.remote.host}
 		}
 	}
 
@@ -43,6 +44,7 @@ https://{$FLEET_FQDN}:8443 {
 			}
 			reverse_proxy 127.0.0.1:8878 {
 				header_up -Cookie
+				header_up X-MojaTinySec-Edge-Peer {http.request.remote.host}
 			}
 		}
 	}

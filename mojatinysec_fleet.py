@@ -2,7 +2,7 @@
 """Fleet Guard coordinator, enrollment, and probe transport."""
 
 import base64
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import closing, contextmanager
 import csv
 from datetime import datetime, timezone
@@ -51,6 +51,11 @@ TLS_HANDSHAKE_TIMEOUT = 5
 HTTP_DEADLINE = 8
 MAX_CONNECTIONS = 16
 MAX_PEER_CONNECTIONS = 8
+MAX_GATEWAY_PEER_CONNECTIONS = 12
+PEER_REQUEST_RATE = 40
+PEER_REQUEST_BURST = 80
+MAX_PEER_BUDGETS = 2048
+ADMISSION_LOG_INTERVAL = 30
 MAX_RESPONSE = 2 * 1024 * 1024
 SIGNAL_LIFETIME = 3600
 INVITE_LIFETIME = 600
@@ -87,6 +92,7 @@ VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
 CAPABILITY = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 ADMIN_PROXY_HEADER = "X-MojaTinySec-Admin"
 ADMIN_IDENTITY = re.compile(r"[A-Za-z0-9_.@+:-]{1,128}")
+EDGE_PEER_HEADER = "X-MojaTinySec-Edge-Peer"
 
 
 def build_version():
@@ -887,11 +893,33 @@ def dashboard_heartbeats(data, now):
             + headings + '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div></section>')
 
 
+def peer_network(value):
+    ip = ipaddress.ip_address(value)
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (ip.version, int(ip) if ip.version == 4 else int(ip) >> 64)
+
+
+class PeerRate:
+    def __init__(self):
+        self.budgets = OrderedDict()
+
+    def accept(self, peer, now):
+        credit, previous = self.budgets.pop(peer, (PEER_REQUEST_BURST, now))
+        credit = min(PEER_REQUEST_BURST, credit + (now - previous) * PEER_REQUEST_RATE)
+        allowed = credit >= 1
+        self.budgets[peer] = (credit - 1 if allowed else credit, now)
+        if len(self.budgets) > MAX_PEER_BUDGETS:
+            self.budgets.popitem(last=False)
+        return allowed
+
+
 class Coordinator(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, port, path, bind="127.0.0.1", tls=None, dashboard_auth="basic", *, emit=None):
+    def __init__(self, port, path, bind="127.0.0.1", tls=None, dashboard_auth="basic", *, emit=None,
+                 trusted_edge_peer=False):
         interface = ipaddress.ip_address(bind)
         if not interface.is_loopback and tls is None:
             raise ValueError("native TLS is required when binding Fleet Guard outside loopback")
@@ -899,30 +927,61 @@ class Coordinator(ThreadingHTTPServer):
             raise ValueError("unknown Fleet Guard dashboard authentication mode")
         if dashboard_auth == "authelia" and (not interface.is_loopback or tls is not None):
             raise ValueError("Authelia dashboard authentication requires a private loopback listener behind Caddy")
+        if trusted_edge_peer and dashboard_auth != "authelia":
+            raise ValueError("gateway peer validation requires the private Authelia listener")
         if interface.version == 6:
             self.address_family = socket.AF_INET6
         self.path = path
         self.tls = tls
         self.dashboard_auth = dashboard_auth
+        self.trusted_edge_peer = trusted_edge_peer
         self.emit = emit or audit
         self.slots = BoundedSemaphore(MAX_CONNECTIONS)
         self.peer_lock = Lock()
         self.peers = Counter()
+        self.rate = PeerRate()
+        self.admission_limited = Counter()
+        self.admission_log_at = 0
         super().__init__((bind, port), Handler)
+
+    def note_admission_limit(self, reason):
+        now = time.monotonic()
+        with self.peer_lock:
+            self.admission_limited[reason] += 1
+            if now < self.admission_log_at:
+                return
+            self.admission_log_at = now + ADMISSION_LOG_INTERVAL
+            counts = dict(self.admission_limited)
+            self.admission_limited.clear()
+        self.emit("fleet_admission_limited", **counts)
+
+    def admit_peer(self, peer, max_connections):
+        with self.peer_lock:
+            if self.peers[peer] >= max_connections:
+                reason = "peer_concurrency"
+            elif not self.rate.accept(peer, time.monotonic()):
+                reason = "peer_rate"
+            else:
+                self.peers[peer] += 1
+                return True
+        self.note_admission_limit(reason)
+        return False
+
+    def release_peer(self, peer):
+        with self.peer_lock:
+            self.peers[peer] -= 1
+            if not self.peers[peer]:
+                del self.peers[peer]
 
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
+            self.note_admission_limit("global_concurrency")
             return
-        if self.tls:
-            with self.peer_lock:
-                available = self.peers[address[0]] < MAX_PEER_CONNECTIONS
-                if available:
-                    self.peers[address[0]] += 1
-            if not available:
-                self.slots.release()
-                self.shutdown_request(request)
-                return
+        if self.tls and not self.admit_peer(peer_network(address[0]), MAX_PEER_CONNECTIONS):
+            self.slots.release()
+            self.shutdown_request(request)
+            return
         try:
             super().process_request(request, address)
         except BaseException:
@@ -931,11 +990,7 @@ class Coordinator(ThreadingHTTPServer):
 
     def release_slot(self, address):
         if self.tls:
-            with self.peer_lock:
-                peer = address[0]
-                self.peers[peer] -= 1
-                if not self.peers[peer]:
-                    del self.peers[peer]
+            self.release_peer(peer_network(address[0]))
         self.slots.release()
 
     def process_request_thread(self, request, address):
@@ -990,10 +1045,39 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
 
     def setup(self):
+        self.edge_peer = None
         super().setup()
         self.deadline = time.monotonic() + HTTP_DEADLINE
         self.rfile.close()
         self.rfile = io.BufferedReader(DeadlineInput(self.connection, self.deadline))
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if not self.server.trusted_edge_peer or not ipaddress.ip_address(self.client_address[0]).is_loopback:
+            return True
+        peers = self.headers.get_all(EDGE_PEER_HEADER) or []
+        if not peers:
+            return True
+        try:
+            if len(peers) != 1 or len(peers[0]) > 45 or "%" in peers[0]:
+                raise ValueError
+            peer = peer_network(peers[0])
+        except ValueError:
+            self.respond(400, {"error": "invalid gateway peer"})
+            return False
+        if not self.server.admit_peer(peer, MAX_GATEWAY_PEER_CONNECTIONS):
+            self.respond(429, {"error": "gateway peer limit reached"}, headers=(("Retry-After", "1"),))
+            return False
+        self.edge_peer = peer
+        return True
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            if self.edge_peer is not None:
+                self.server.release_peer(self.edge_peer)
 
     def log_message(self, *_):
         pass
@@ -1121,7 +1205,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(503, {"error": "coordinator unavailable"})
 
 
-def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None):
+def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None, trusted_edge_peer=False):
     if bool(cert) != bool(key):
         raise ValueError("provide both --tls-cert and --tls-key")
     tls = None
@@ -1133,7 +1217,7 @@ def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *,
         db.execute("BEGIN IMMEDIATE")
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
         ensure_history(db)
-    with Coordinator(port, path, bind, tls, dashboard_auth, emit=emit) as server:
+    with Coordinator(port, path, bind, tls, dashboard_auth, emit=emit, trusted_edge_peer=trusted_edge_peer) as server:
         server.emit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls),
                     dashboard_auth=dashboard_auth, **identity())
         if on_ready:

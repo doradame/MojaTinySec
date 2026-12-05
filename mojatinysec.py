@@ -3615,7 +3615,7 @@ def fleet_command(args, audit):
 
         on_ready = ready if args.reportedip or os.environ.get("FLEET_REPORTEDIP") == "1" else None
         fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
-                    dashboard_auth=args.dashboard_auth, emit=audit.emit)
+                    dashboard_auth=args.dashboard_auth, emit=audit.emit, trusted_edge_peer=args.trusted_edge_peer)
     elif args.fleet_action == "audit-test":
         return audit_test(audit, args.verification_id)
     elif args.fleet_action == "invite":
@@ -3660,6 +3660,8 @@ def fleet_arguments(commands):
     serve.add_argument("--tls-cert", type=absolute, help="certificate chain in PEM format")
     serve.add_argument("--tls-key", type=absolute, help="certificate private key in PEM format")
     serve.add_argument("--reportedip", action="store_true", help="refresh the public ReportedIP snapshot daily")
+    serve.add_argument("--trusted-edge-peer", action="store_true",
+                       help="use the source address overwritten by the trusted loopback Authelia gateway")
     for command in (initialize, serve):
         command.add_argument("--dashboard-auth", choices=("basic", "authelia"),
                              default=os.environ.get("FLEET_DASHBOARD_AUTH", "basic"),

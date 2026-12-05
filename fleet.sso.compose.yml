@@ -44,7 +44,7 @@ services:
       FLEET_PUBLIC_URL: "https://${FLEET_FQDN:?Set FLEET_FQDN}:${FLEET_HTTPS_PORT:-8443}"
       FLEET_DASHBOARD_AUTH: authelia
       FLEET_REPORTEDIP: "${FLEET_REPORTEDIP:-0}"
-    command: [serve, --bind, 127.0.0.1, --port, "8878"]
+    command: [serve, --bind, 127.0.0.1, --port, "8878", --trusted-edge-peer]
     volumes:
       - type: bind
         source: "${FLEET_STATE_DIR:?Set FLEET_STATE_DIR}"

@@ -127,6 +127,51 @@ class FleetTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in connection.settimeout.call_args_list], [8, 0.5])
         self.assertEqual(connection.recv_into.call_count, 2)
 
+    def test_peer_rate_tracks_ipv6_prefixes_with_a_bounded_budget(self):
+        quota = fleet.PeerRate()
+        peer = fleet.peer_network("2001:db8:61::1")
+        self.assertEqual(peer, fleet.peer_network("2001:db8:61::2"))
+        self.assertNotEqual(peer, fleet.peer_network("2001:db8:62::1"))
+        self.assertEqual(fleet.peer_network("::ffff:192.0.2.1"), fleet.peer_network("192.0.2.1"))
+        with patch.object(fleet, "PEER_REQUEST_BURST", 2), patch.object(fleet, "PEER_REQUEST_RATE", 1), patch.object(
+            fleet, "MAX_PEER_BUDGETS", 2
+        ):
+            self.assertTrue(quota.accept(peer, 10))
+            self.assertTrue(quota.accept(peer, 10))
+            self.assertFalse(quota.accept(peer, 10.5))
+            self.assertTrue(quota.accept(peer, 11))
+            self.assertTrue(quota.accept(fleet.peer_network("192.0.2.1"), 11))
+            self.assertTrue(quota.accept(fleet.peer_network("192.0.2.2"), 11))
+        self.assertEqual(len(quota.budgets), 2)
+
+    def test_gateway_peer_limit_keeps_other_probe_syncs_available(self):
+        _, node = self.enroll("alpha")
+        payload = json.dumps({"signals": [], "mode": "observe", "applied": 0, "feed_version": None})
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, dashboard_auth="authelia", trusted_edge_peer=True, emit=audit) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            occupied = fleet.peer_network("2001:db8:61::10")
+            try:
+                server.admit_peer(occupied, 1)
+                for peer, expected in (("2001:db8:61::11", 429), ("2001:db8:62::11", 200), (None, 200)):
+                    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + node}
+                    if peer:
+                        headers[fleet.EDGE_PEER_HEADER] = peer
+                    with patch.object(fleet, "MAX_GATEWAY_PEER_CONNECTIONS", 1), contextlib.closing(
+                        HTTPConnection(*server.server_address, timeout=2)
+                    ) as client:
+                        client.request("POST", "/v1/sync", payload, headers)
+                        response = client.getresponse()
+                        self.assertEqual(response.status, expected)
+                        if expected == 200:
+                            self.assertEqual(json.loads(response.read())["leases"], [])
+                audit.assert_called_once_with("fleet_admission_limited", peer_concurrency=1)
+            finally:
+                server.release_peer(occupied)
+                server.shutdown()
+                worker.join(timeout=3)
+
     def test_unknown_probe_is_rejected_before_body_and_without_writer(self):
         handler = object.__new__(fleet.Handler)
         handler.path = "/v1/sync"
