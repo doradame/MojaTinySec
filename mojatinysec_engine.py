@@ -60,14 +60,14 @@ class FirewallClient:
     def __init__(self, path=SOCKET_PATH):
         self.path = path
 
-    def request(self, action, **fields):
+    def request(self, action, *, deadline=None, **fields):
         with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(2)
+            connection.settimeout(2 if deadline is None else remaining(deadline))
             connection.connect(str(self.path))
             if peer_uid(connection) != 0:
                 raise PermissionError("policy engine requires a root firewall service")
-            send(connection, {"action": action, **fields}, time.monotonic() + 2)
-            response = receive(connection, time.monotonic() + 10)
+            send(connection, {"action": action, **fields}, time.monotonic() + 2 if deadline is None else deadline)
+            response = receive(connection, time.monotonic() + 10 if deadline is None else deadline)
         if response.get("ok") is not True:
             raise OSError(response.get("detail", "firewall service denied the request"))
         return response

@@ -156,6 +156,24 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(json.loads(self.installed.read_text()), self.proposed)
         self.assertFalse((self.root / "trial.json").exists())
 
+    def test_trial_rollback_restores_the_installed_fleet_voting_policy(self):
+        credentials = self.root / "fleet.json"
+        credentials.write_text(json.dumps({"url": "https://fleet.example.test", "token": "a" * 43}))
+        credentials.chmod(0o600)
+        base = dict(self.base, rules=self.proposed["rules"], fleet={"credentials": str(credentials), "rules": ["probe"]})
+        proposed = dict(self.proposed, fleet={"credentials": str(credentials)})
+        self.installed.write_text(json.dumps(base))
+        runtime = self.runtime()
+        probe = runtime.fleet_probe = Mock()
+        with patch("mojatinysec.firewall_exists", side_effect=[False, True]), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft"):
+            runtime.begin_trial(mojatinysec.Config(raw=proposed), 60)
+            probe.set_vote_policy.assert_any_call(True)
+            probe.set_vote_policy.assert_called_with(True, frozenset())
+            runtime.command({"action": "rollback"})
+        probe.set_vote_policy.assert_called_with(False, {"probe"})
+        self.assertFalse(probe.inventory["trial"])
+
     def test_trial_rejects_an_over_budget_update_to_a_shared_feed(self):
         feed = self.root / "reputation.csv"
         expiry = int(time.time()) + 600

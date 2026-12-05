@@ -390,7 +390,8 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(probe.signal_batch(self.now), ([], 0))
 
     def test_graylog_only_change_keeps_the_fleet_session_and_pending_signals(self):
-        base = {"fleet": {"credentials": str(self.path / "fleet.json")}}
+        base = {"rules": [{"name": "probe", "paths": ["/probe"]}],
+                "fleet": {"credentials": str(self.path / "fleet.json"), "rules": ["probe"]}}
         config = sec.Config(raw=base)
         older_audit, newer_audit = Mock(), Mock()
         runtime = sec.Runtime(config, older_audit)
@@ -411,6 +412,68 @@ class FleetTests(unittest.TestCase):
         self.assertIs(runtime.fleet_snapshot, snapshot)
         self.assertTrue(probe.signal_ack_required)
         self.assertEqual(probe.signal_batch(self.now), ([{"ip": "8.8.8.8", "rule": "probe", "stamp": self.now}], 0))
+
+    def test_trial_heartbeats_keep_leases_and_buffer_signals_until_voting_resumes(self):
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
+        probe.signal("8.8.8.8", "keep", self.now)
+        probe.signal("1.1.1.1", "remove", self.now)
+        probe.set_vote_policy(True)
+        expiry = self.now + 120
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            batch = list(payload["signals"])
+            batches.append(batch)
+            if len(batches) == 1:
+                probe.set_vote_policy(False, {"keep"})
+            elif len(batches) == 2:
+                self.assertEqual(probe.outbox.get_nowait(), ({"8.8.4.4": expiry}, {}))
+            else:
+                probe.close()
+            return {"coordinator": fleet.identity(), "signal_ack": fleet.signal_receipt(batch),
+                    "server_time": self.now, "leases": [{"ip": "8.8.4.4", "expires": expiry}]}
+
+        with patch.object(fleet, "request", side_effect=exchange), patch.object(probe.stopping, "wait"):
+            probe.run()
+        self.assertEqual(batches, [[], [{"ip": "8.8.8.8", "rule": "keep", "stamp": self.now}], []])
+        audit.emit.assert_any_call("fleet_signals_discarded", 4, count=1, queued=0, unconfirmed=1,
+                                   reason="vote_rules_changed")
+
+    def test_optional_fallback_does_not_send_votes_after_a_trial_pauses_them(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),
+                            inventory=sec.fleet_inventory(sec.Config(raw={})))
+        probe.coordinator_seen = True
+        probe.coordinator = dict(fleet.identity(), capabilities=[fleet.PROBE_INFO])
+        signals = [{"rule": "probe", "ip": "8.8.8.8", "stamp": self.now}]
+        base = {"signals": signals, "mode": "observe", "applied": 0, "feed_version": None}
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            batches.append(payload["signals"])
+            if len(batches) == 1:
+                probe.set_vote_policy(True)
+                raise fleet.RequestRejected(400)
+            return {"coordinator": fleet.identity()}
+
+        with patch.object(fleet, "request", side_effect=exchange):
+            _, _, transmitted = probe.exchange(base, [])
+        self.assertEqual(batches, [signals, []])
+        self.assertEqual(transmitted, [])
+
+    def test_split_probe_verifies_policy_generation_and_trial_before_sending(self):
+        firewall = Mock()
+        runtime = sec.RemoteRuntime({"config": {}, "generation": "current", "trial": False}, firewall)
+        firewall.request.side_effect = [
+            {"generation": "current", "trial": False},
+            {"generation": "next", "trial": False},
+            {"generation": "current", "trial": True},
+            TimeoutError,
+        ]
+        self.assertEqual([runtime.fleet_vote_guard() for _ in range(4)], [True, False, False, False])
+        for read in firewall.request.call_args_list:
+            self.assertEqual((read.args, read.kwargs["generation"]), (("policy",), "current"))
+            self.assertIsInstance(read.kwargs["deadline"], float)
 
     def test_stopping_during_optional_sync_skips_the_legacy_retry(self):
         probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),

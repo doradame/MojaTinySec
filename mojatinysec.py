@@ -2272,6 +2272,7 @@ class Runtime:
     reads_logs = True
     waits_for_fleet_snapshot = False
     audit_component = "instance"
+    fleet_vote_guard = None
 
     def __init__(self, config, audit):
         self.config = config
@@ -2494,7 +2495,9 @@ class Runtime:
                             trusted_keys=len(proof.keys), minimum_votes=proof.minimum_votes)
         self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
                                        fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
-                                       inventory=fleet_inventory(self.config, self.trial), quorum_proof=proof, budget=budget)
+                                       inventory=fleet_inventory(self.config, self.trial), quorum_proof=proof,
+                                       budget=budget, vote_guard=self.fleet_vote_guard)
+        self.fleet_probe.set_vote_policy(bool(self.trial), self.config.fleet_rules)
         self.fleet_probe.start()
 
     def fleet_options(self, config):
@@ -2600,6 +2603,7 @@ class Runtime:
             self.fleet_probe.applied = 0
             self.fleet_probe.http_guards = config.fleet_http_guards
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
+            self.fleet_probe.set_vote_policy(bool(self.trial), config.fleet_rules)
 
     def command(self, request):
         action = request["action"]
@@ -2655,6 +2659,8 @@ class Runtime:
         atomic_json(marker, state)
         trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds)
         self.trial = trial
+        if self.fleet_probe:
+            self.fleet_probe.set_vote_policy(True)
         try:
             self.load_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True,
                              **self.fleet_options(candidate))
@@ -2699,6 +2705,7 @@ class Runtime:
         self.trial = None
         if self.fleet_probe:
             self.fleet_probe.inventory = fleet_inventory(self.config)
+            self.fleet_probe.set_vote_policy(False, self.config.fleet_rules)
         self.recent.clear()
         self.pending.clear()
         self.pending_count.clear()
@@ -3224,6 +3231,15 @@ class RemoteRuntime(Runtime):
         # The firewall service reads the local data independently.
         return
 
+    def fleet_vote_guard(self):
+        generation = self.generation
+        try:
+            message = self.firewall.request("policy", generation=generation, deadline=time.monotonic() + 1)
+        except (OSError, ValueError, RecursionError):
+            return False
+        return (not self.trial and generation == self.generation == message.get("generation")
+                and message.get("trial") is False)
+
     def policy_update(self):
         message = self.firewall.request("policy", generation=self.generation)
         if message["generation"] == self.generation:
@@ -3236,6 +3252,8 @@ class RemoteRuntime(Runtime):
                 self.pop_pending((trial, ip))
             self.generation = message["generation"]
             return
+        if message["trial"] and self.fleet_probe:
+            self.fleet_probe.set_vote_policy(True)
         candidate = Config(raw=message["config"])
         try:
             data = Data(candidate)

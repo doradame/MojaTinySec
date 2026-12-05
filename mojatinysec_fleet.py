@@ -1360,7 +1360,7 @@ class SnapshotBudget:
 
 class Probe:
     def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None,
-                 limits=None, quorum_proof=None, budget=None):
+                 limits=None, quorum_proof=None, budget=None, vote_guard=None):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -1381,6 +1381,9 @@ class Probe:
         self.inbox = deque()
         self.pending = []
         self.signal_lock = Lock()
+        self.votes_paused = False
+        self.vote_rules = None
+        self.vote_guard = vote_guard
         self.outbox = Queue(maxsize=1)
         self.stopping = Event()
         self.proof_state_lock = Lock()
@@ -1398,9 +1401,25 @@ class Probe:
             queued, unconfirmed = len(self.inbox), len(self.pending)
             self.inbox.clear()
             self.pending.clear()
+        self.report_discarded(queued, unconfirmed, reason)
+
+    def report_discarded(self, queued, unconfirmed, reason):
         if queued or unconfirmed:
             self.audit.emit("fleet_signals_discarded", 4, count=queued + unconfirmed,
                             queued=queued, unconfirmed=unconfirmed, reason=reason)
+
+    def set_vote_policy(self, paused, rules=()):
+        with self.signal_lock:
+            self.votes_paused = paused
+            if paused:
+                return
+            self.vote_rules = rules
+            queued, unconfirmed = len(self.inbox), len(self.pending)
+            self.inbox = deque(entry for entry in self.inbox if entry["rule"] in rules)
+            self.pending = [entry for entry in self.pending if entry["rule"] in rules]
+            queued -= len(self.inbox)
+            unconfirmed -= len(self.pending)
+        self.report_discarded(queued, unconfirmed, "vote_rules_changed")
 
     def signal(self, ip, rule, stamp):
         try:
@@ -1426,7 +1445,22 @@ class Probe:
         with self.signal_lock:
             self.pending.clear()
 
+    def vote_payload(self, base):
+        if not base["signals"]:
+            return base
+        if self.votes_paused or (self.vote_guard is not None and not self.vote_guard()):
+            return {**base, "signals": []}
+        with self.signal_lock:
+            if self.votes_paused:
+                signals = []
+            elif self.vote_rules is None:
+                return base
+            else:
+                signals = [entry for entry in base["signals"] if entry["rule"] in self.vote_rules]
+        return {**base, "signals": signals}
+
     def exchange(self, base, guards):
+        base = self.vote_payload(base)
         extensions = {}
         if self.coordinator and self.coordinator["protocol"] == PROTOCOL and time.monotonic() >= self.retry_extensions_at:
             capabilities = self.coordinator["capabilities"]
@@ -1449,6 +1483,7 @@ class Probe:
         except RequestRejected as error:
             if error.status != 400 or not extensions or self.stopping.is_set():
                 raise
+            base = self.vote_payload(base)
             response = request(self.url, "/v1/sync", base, self.secret)
             self.retry_extensions_at = time.monotonic() + 60
             if self.coordinator is None:
@@ -1472,7 +1507,7 @@ class Probe:
             self.audit.emit("fleet_coordinator_identified", version=coordinator["version"] if coordinator else None,
                             protocol=coordinator["protocol"] if coordinator else None,
                             capabilities=coordinator["capabilities"] if coordinator else [])
-        return response, signatures_confirmed
+        return response, signatures_confirmed, base["signals"]
 
     def warn_snapshot_rejected(self, snapshot, error):
         now = time.monotonic()
@@ -1516,7 +1551,7 @@ class Probe:
                     guard_errors = unavailable
                 if self.stopping.is_set():
                     return
-                response, signatures_confirmed = self.exchange(payload, guards)
+                response, signatures_confirmed, signals = self.exchange(payload, guards)
                 receipt_required = self.signal_ack_required or self.vote_signature_ack_required
                 if receipt_required and signals:
                     if (response.get("signal_ack") == signal_receipt(signals)
