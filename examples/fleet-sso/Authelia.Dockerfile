@@ -51,6 +51,17 @@ RUN version_package=github.com/authelia/authelia/v4/internal/utils \
     && go mod verify \
     && go version -m /out/authelia | grep -Eq '^[[:space:]]+dep[[:space:]]+golang\.org/x/net[[:space:]]+v0\.62\.0[[:space:]]+h1:'
 
-FROM authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+FROM authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54 AS upstream
+
+# The separate base receives OS security updates between Authelia releases.
+FROM authelia/base:latest@sha256:26220175d60554380f0481a0dd19fe98534f74ccde28b269a9ffc3881e885e0a
+
+WORKDIR /app
+ENV PATH="/app:${PATH}" PUID=0 PGID=0 X_AUTHELIA_CONFIG=/config/configuration.yml
 
 COPY --from=build /out/authelia /app/authelia
+COPY --from=upstream /app/LICENSE /app/entrypoint.sh /app/healthcheck.sh /app/.healthcheck.env ./
+
+EXPOSE 9091
+ENTRYPOINT ["/app/entrypoint.sh"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=1m CMD /app/healthcheck.sh
