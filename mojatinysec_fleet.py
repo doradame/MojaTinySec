@@ -19,15 +19,16 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import secrets
+import signal
 import socket
 import sqlite3
 import ssl
 import stat
+import subprocess
+import sys
 from threading import BoundedSemaphore, Event, Lock, Thread
 import time
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import mojatinysec_http as http_guard
 
@@ -1238,31 +1239,70 @@ def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *,
         server.serve_forever()
 
 
-class RejectRedirects(HTTPRedirectHandler):
-    def redirect_request(self, *_args, **_kwargs):
-        return None
-
-
 class RequestRejected(ValueError):
     def __init__(self, status):
         super().__init__(f"Fleet Guard coordinator returned HTTP {status}")
         self.status = status
 
 
-def request(url, path, payload, secret=None):
+# Keep the worker code with the running probe so an install can replace files before the service restarts.
+HTTPS_REQUEST_WORKER = """
+import json
+import signal
+import sys
+from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+class RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+try:
+    timeout, limit, url, payload, secret = json.load(sys.stdin)
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, timeout)
     headers = {"Content-Type": "application/json"}
     if secret:
         headers["Authorization"] = "Bearer " + secret
-    message = Request(url + path, data=json.dumps(payload, separators=(",", ":")).encode(), headers=headers)
-    try:
-        with build_opener(RejectRedirects()).open(message, timeout=PROBE_REQUEST_TIMEOUT) as response:
-            content = response.read(MAX_RESPONSE + 1)
-    except HTTPError as error:
-        error.close()
-        raise RequestRejected(error.code) from None
-    if len(content) > MAX_RESPONSE:
+    message = Request(url, data=json.dumps(payload, separators=(",", ":")).encode(), headers=headers)
+    with build_opener(RejectRedirects()).open(message, timeout=timeout) as response:
+        content = response.read(limit + 1)
+    if len(content) > limit:
         raise ValueError("Fleet Guard response exceeds size limit")
-    return json.loads(content)
+except HTTPError as error:
+    error.close()
+    print(error.code, file=sys.stderr)
+    sys.exit(2)
+except (OSError, ValueError, TypeError, RecursionError, HTTPException) as error:
+    print(str(error)[:180], file=sys.stderr)
+    sys.exit(1)
+sys.stdout.buffer.write(content)
+"""
+
+
+def request(url, path, payload, secret=None):
+    # A separate process bounds DNS and the complete HTTPS exchange without replacing urllib's TLS or proxy handling.
+    if path not in ("/v1/join", "/v1/sync"):
+        raise ValueError("unrecognized Fleet Guard request path")
+    command = [sys.executable, "-I", "-S", "-c", HTTPS_REQUEST_WORKER]
+    request_data = [PROBE_REQUEST_TIMEOUT, MAX_RESPONSE, hub_url(url) + path, payload, secret]
+    message = json.dumps(request_data, separators=(",", ":")).encode()
+    timeout_detail = "Fleet Guard request exceeded the overall deadline"
+    try:
+        result = subprocess.run(command, input=message, capture_output=True, timeout=PROBE_REQUEST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(timeout_detail) from None
+    if result.returncode == -signal.SIGALRM:
+        raise TimeoutError(timeout_detail)
+    if result.returncode:
+        detail = result.stderr[:180].decode("utf-8", errors="replace").strip()
+        if result.returncode == 2 and re.fullmatch(r"[1-5][0-9]{2}", detail):
+            raise RequestRejected(int(detail))
+        raise OSError(detail or "Fleet Guard HTTPS request failed")
+    return json.loads(result.stdout)
 
 
 class SnapshotBudget:

@@ -359,6 +359,14 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(probe.outbox.get_nowait(), ({}, {}))
         self.assertNotIn("fleet_signals_discarded", [event.args[0] for event in probe.audit.emit.call_args_list])
 
+    def test_https_worker_is_bounded_even_when_it_never_replies(self):
+        worker = "import sys, time\nsys.stdin.read()\ntime.sleep(10)\n"
+        started = time.monotonic()
+        with patch.object(fleet, "HTTPS_REQUEST_WORKER", worker), patch.object(fleet, "PROBE_REQUEST_TIMEOUT", 0.2):
+            with self.assertRaisesRegex(TimeoutError, "overall deadline"):
+                fleet.request(self.url, "/v1/sync", {"signals": []}, "fixture-token")
+        self.assertLess(time.monotonic() - started, 2)
+
     def test_closing_probe_accounts_for_queued_and_unconfirmed_signals_once(self):
         audit = Mock()
         probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
