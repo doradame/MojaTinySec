@@ -5,7 +5,7 @@ import argparse
 import base64
 from bisect import bisect_right, insort
 from collections import Counter, OrderedDict
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,7 +34,7 @@ import ssl
 import stat
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryFile
 from threading import Lock, Thread
 import time
 from urllib.parse import unquote, urlsplit
@@ -79,6 +79,7 @@ GRAYLOG_DNS_REFRESH = 300
 GRAYLOG_RETRY = 30
 FIREWALL_CHECK = 2
 FIREWALL_SET_CHECK = 5
+FIREWALL_SET_TIMEOUT = 60
 SET_EXPIRY_MARGIN = 3
 BAN_SET_LOG_INTERVAL = 60
 BAN_BATCH = 128
@@ -880,15 +881,9 @@ def check_feed_coverage(label, family, previous, candidate, limit):
         raise ValueError(f"{label} IPv{family} update exceeds the configured coverage change limit")
 
 
-def kernel_set_status(name, entries, *, preserve_untracked=False):
-    started = time.time()
-    try:
-        result = nft("-j", "list", "set", *TABLE.split(), name, timeout=5)
-    except subprocess.CalledProcessError as error:
-        if "No such file or directory" in (error.stderr or ""):
-            return "missing"
-        raise
-    items = json.loads(result.stdout)["nftables"]
+def kernel_set_status(name, entries, items, started, *, preserve_untracked=False):
+    if items is None:
+        return "missing"
     definition = next((item["set"] for item in items if item.get("set", {}).get("name") == name), None)
     if definition is None:
         raise ValueError("nftables set was not returned")
@@ -930,6 +925,61 @@ def kernel_set_status(name, entries, *, preserve_untracked=False):
     if not preserve_untracked and not covers_intervals(merged_intervals(allowed), actual):
         return "contents differ"
     return "matches"
+
+
+class NftSetCheck:
+    def __init__(self, name, entries, context):
+        self.name = name
+        self.context = context
+        self.outcome = None
+        self.lock = Lock()
+        self.cancelled = False
+        self.process = None
+        self.thread = Thread(target=self.run, args=(entries,), name="nft-set-check", daemon=True)
+        self.thread.start()
+
+    def read(self):
+        args = ["nft", "-j", "list", "set", *TABLE.split(), self.name]
+        # Spool stdout to disk so the subprocess pipe does not keep a second copy of large dumps.
+        with TemporaryFile(mode="w+t", encoding="utf-8") as dump:
+            with self.lock:
+                if self.cancelled:
+                    return None
+                self.process = subprocess.Popen(args, stdout=dump, stderr=subprocess.PIPE, text=True,
+                                                env={**os.environ, "LC_ALL": "C"})
+            with self.process as process:
+                try:
+                    _, stderr = process.communicate(timeout=FIREWALL_SET_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
+                if process.returncode:
+                    if "No such file or directory" in stderr:
+                        return None
+                    raise subprocess.CalledProcessError(process.returncode, args, stderr=stderr)
+            dump.seek(0)
+            return json.load(dump)["nftables"]
+
+    def run(self, entries):
+        local_ban = self.name.startswith(("ban", "trialban"))
+        try:
+            # Snapshot local bans before listing the kernel. Later additions are allowed.
+            if local_ban:
+                entries = tuple(entries)
+            started = time.time()
+            state = kernel_set_status(self.name, entries, self.read(), started, preserve_untracked=local_ban)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+            self.outcome = "unverified", error_text(error)
+        else:
+            self.outcome = state, None
+
+    def close(self):
+        with self.lock:
+            self.cancelled = True
+            if self.process is not None and self.process.poll() is None:
+                self.process.kill()
+        self.thread.join(timeout=POLL)
 
 
 def firewall_drift(snapshot, expected, fingerprint=None):
@@ -1399,10 +1449,10 @@ def ban_statements(rows, now):
 
 class BanStore:
     def __init__(self):
-        path = RUN_DIR / "bans.sqlite3"
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.path = RUN_DIR / "bans.sqlite3"
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         os.close(fd)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(self.path)
         try:
             self.db.execute("""CREATE TABLE IF NOT EXISTS bans (
                 trial INTEGER NOT NULL, target TEXT NOT NULL, expiry REAL NOT NULL,
@@ -1423,6 +1473,16 @@ class BanStore:
         self.expire()
         return [(trial, address(ip), expiry) for trial, ip, expiry in self.db.execute(
             "SELECT trial, target, expiry FROM bans WHERE trial <= ?", (int(include_trial),))]
+
+    def kernel_entries(self, name):
+        trial = name.startswith("trialban")
+        # The verifier uses its own short-lived read-only connection.
+        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+            rows = db.execute("SELECT target, expiry FROM bans WHERE trial = ? AND expiry > ?",
+                              (int(trial), time.time())).fetchall()
+        for value, expiry in rows:
+            if ban_set(address(value), trial) == name:
+                yield value, expiry
 
     def expire(self):
         with self.db:
@@ -1966,8 +2026,13 @@ class Runtime:
         self.rule_verification_retry_at = 0
         self.set_checks = {}
         self.set_check_index = 0
+        self.set_check = None
+        self.set_check_at = 0
+        self.set_check_revision = object()
+        self.ban_check_revisions = {}
 
     def capture_firewall_rules(self, config, trial=False):
+        self.set_check_revision = object()
         self.set_checks.clear()
         self.set_check_index = 0
         if config.mode != "enforce":
@@ -1998,29 +2063,42 @@ class Runtime:
                 for label, rows in zip(fleet_set_names(self.config), self.fleet_applied):
                     yield f"{label}{family}", fleet_family_entries(rows, family)
         if self.store:
-            yield from ((name, self.monitored_bans(name)) for name in ("ban4", "ban6", "ban6net"))
+            yield from ((name, self.store.kernel_entries(name)) for name in ("ban4", "ban6", "ban6net"))
             if self.trial:
-                yield from ((name, self.monitored_bans(name)) for name in ("trialban4", "trialban6", "trialban6net"))
+                yield from ((name, self.store.kernel_entries(name)) for name in ("trialban4", "trialban6", "trialban6net"))
 
-    def monitored_bans(self, name):
-        for trial, ip, expiry in self.store.active(bool(self.trial)):
-            if ban_set(ip, trial) == name:
-                yield str(ip), expiry
+    def set_check_context(self, name):
+        fleet_state = (self.fleet_snapshot, self.fleet_applied) if name.startswith("fleet") else ()
+        return self.set_check_revision, self.data, self.trial, self.ban_check_revisions.get(name), *fleet_state
 
-    def check_firewall_sets(self):
-        if not self.enforce:
+    def check_firewall_sets(self, monotonic):
+        if self.set_check is not None:
+            job = self.set_check
+            if job.thread.is_alive():
+                return
+            self.set_check = None
+            self.set_check_at = monotonic + FIREWALL_SET_CHECK
+            if self.enforce and all(old is current for old, current in
+                                    zip(job.context, self.set_check_context(job.name))):
+                outcome = job.outcome or ("unverified", "set verifier exited without a result")
+                self.apply_set_check(job.name, *outcome)
+            return
+        if not self.enforce or monotonic < self.set_check_at:
             return
         pool = tuple(self.monitored_sets())
         name, entries = pool[self.set_check_index % len(pool)]
         self.set_check_index += 1
+        try:
+            self.set_check = NftSetCheck(name, entries, self.set_check_context(name))
+        except RuntimeError as error:
+            self.set_check_at = monotonic + FIREWALL_SET_CHECK
+            self.apply_set_check(name, "unverified", error_text(error))
+
+    def apply_set_check(self, name, state, detail):
         previous = self.set_checks.get(name, {}).get("state")
         local_ban = name.startswith(("ban", "trialban"))
-        try:
-            state = kernel_set_status(name, entries, preserve_untracked=local_ban)
-        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
-            state = "unverified"
-            if state != previous:
-                self.audit.emit("firewall_set_check_failed", 4, set_name=name, detail=error_text(error))
+        if detail is not None and state != previous:
+            self.audit.emit("firewall_set_check_failed", 4, set_name=name, detail=detail)
         if state in ("contents differ", "missing") or (state == "definition differs" and not local_ban):
             try:
                 trial = bool(self.trial)
@@ -2168,6 +2246,7 @@ class Runtime:
             if type(trial) is not bool:
                 raise ValueError("unban trial must be a boolean")
             target = remove_ban(ip, trial, self.store)
+            self.ban_check_revisions[ban_set(target, trial)] = object()
             self.recent.pop(("direct", target), None)
             if (trial, target) in self.pending:
                 self.pop_pending((trial, target))
@@ -2321,6 +2400,7 @@ class Runtime:
                 rows = self.saved_bans(trial)
                 apply_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
                              **self.fleet_options(self.config))
+                self.set_check_revision = object()
                 if self.rule_fingerprint is None:
                     self.capture_firewall_rules(self.config, trial)
                     self.write_active_state()
@@ -2472,7 +2552,7 @@ class Runtime:
                             **self.data.feed_counts())
             refresh_at = time.monotonic() + REFRESH
             firewall_at = time.monotonic() + FIREWALL_CHECK
-            set_check_at = time.monotonic() + FIREWALL_SET_CHECK
+            self.set_check_at = time.monotonic() + FIREWALL_SET_CHECK
             watchdog_at = 0
             watchdog_seconds = int(os.environ.get("WATCHDOG_USEC", "0")) / 3_000_000
             while self.running:
@@ -2496,13 +2576,13 @@ class Runtime:
                         self.policy.saturated = 0
                     refresh_at = start + REFRESH
                 self.sync_fleet(start)
-                if start >= set_check_at:
-                    self.check_firewall_sets()
-                    set_check_at = time.monotonic() + FIREWALL_SET_CHECK
+                self.check_firewall_sets(start)
                 # Under backlog, start another bounded round with control and timers before reading.
                 if not self.process():
                     time.sleep(max(0, POLL - (time.monotonic() - start)))
         finally:
+            if self.set_check is not None:
+                self.set_check.close()
             if self.fleet_probe:
                 self.fleet_probe.close()
             if self.control:
@@ -3003,12 +3083,10 @@ def remove_ban(ip, trial, store):
     if ip.version == 6:
         names.append(("trialban6" if trial else "ban6", ip))
     for name, key in names:
-        if not kernel_element(name, key):
-            continue
         try:
             nft("-f", "-", script=element("delete", name, [str(key)]) + "\n")
-        except subprocess.CalledProcessError:
-            if kernel_element(name, key):
+        except subprocess.CalledProcessError as error:
+            if "No such file or directory" not in (error.stderr or ""):
                 raise
     if store:
         store.remove(target, trial)

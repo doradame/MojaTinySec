@@ -213,6 +213,14 @@ python3 mojatinysec.py unban 192.0.2.2
 request --interface 192.0.2.2 http://192.0.2.1:18081/probe
 sleep 12
 request --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
+python3 mojatinysec.py status --json | python3 -c '
+import json
+import sys
+report = json.load(sys.stdin)
+assert report["rule_verification"] == "expressions", report
+assert any(check["state"] == "matches" for check in report["set_checks"].values()), report
+print("PASS: background verification matched a live nftables set")
+'
 
 kill "$daemon"
 wait "$daemon"

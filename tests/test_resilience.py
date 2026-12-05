@@ -120,8 +120,12 @@ class ResilienceTests(unittest.TestCase):
         runtime = self.runtime()
         runtime.store = sec.BanStore()
         self.addCleanup(runtime.store.db.close)
-        with patch.object(sec, "nft") as nft, patch.object(
-                sec, "kernel_element", side_effect=["present", None]):
+
+        def transact(*args, script, **_kwargs):
+            if "delete element inet mojatinysec ban6 {" in script:
+                raise subprocess.CalledProcessError(1, args, stderr="No such file or directory")
+
+        with patch.object(sec, "nft", side_effect=transact) as nft:
             runtime.process()
             self.write("2001:db8::5")
             runtime.process()
@@ -129,7 +133,7 @@ class ResilienceTests(unittest.TestCase):
             result = runtime.command({"action": "unban", "ip": "2001:db8::6", "trial": False})
             self.assertEqual(result["ban_target"], "2001:db8::/64")
             self.assertFalse(runtime.store.active(False))
-            self.assertIn("delete element inet mojatinysec ban6net", nft.call_args.kwargs["script"])
+            self.assertIn("delete element inet mojatinysec ban6net", nft.call_args_list[-2].kwargs["script"])
             self.write("2001:db8::7")
             runtime.process()
             self.assertIn("add element inet mojatinysec ban6net", nft.call_args.kwargs["script"])

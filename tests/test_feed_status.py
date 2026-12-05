@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
@@ -127,51 +128,140 @@ class FeedStatusTests(unittest.TestCase):
         definition = {"name": "drop4", "type": "ipv4_addr", "flags": ["interval", "timeout"],
                       "size": 200000, "elem": elements}
 
-        def result(*args, **kwargs):
-            payload = {"nftables": [{"set": definition}]}
-            return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
-
-        with patch.object(sec, "nft", side_effect=result), patch.object(sec.time, "time", return_value=100):
-            self.assertEqual(sec.kernel_set_status("drop4", desired), "matches")
+        items = [{"set": definition}]
+        with patch.object(sec.time, "time", return_value=100):
+            self.assertEqual(sec.kernel_set_status("drop4", desired, items, 100), "matches")
             definition["size"] = 10
-            self.assertEqual(sec.kernel_set_status("drop4", desired), "definition differs")
+            self.assertEqual(sec.kernel_set_status("drop4", desired, items, 100), "definition differs")
             definition["size"] = 200000
             elements[0] = {"prefix": {"addr": "192.0.2.0", "len": 25}}
-            self.assertEqual(sec.kernel_set_status("drop4", desired), "contents differ")
+            self.assertEqual(sec.kernel_set_status("drop4", desired, items, 100), "contents differ")
             elements[0] = {"prefix": {"addr": "192.0.2.0", "len": 23}}
-            self.assertEqual(sec.kernel_set_status("drop4", desired), "contents differ")
+            self.assertEqual(sec.kernel_set_status("drop4", desired, items, 100), "contents differ")
 
     def test_exact_timed_sets_match_addresses_and_preserve_untracked_bans(self):
         desired = [("2001:db8::1", 106), ("2001:db8::2", 102)]
         elements = [{"elem": {"val": "2001:db8:0:0:0:0:0:1", "expires": 5}}, "2001:db8::2"]
         definition = {"name": "ban6", "type": "ipv6_addr", "flags": "timeout", "size": 100000, "elem": elements}
 
-        def result(*args, **kwargs):
-            return subprocess.CompletedProcess(args, 0, json.dumps({"nftables": [{"set": definition}]}), "")
-
-        with patch.object(sec, "nft", side_effect=result), patch.object(sec.time, "time", return_value=100):
-            self.assertEqual(sec.kernel_set_status("ban6", desired), "matches")
+        items = [{"set": definition}]
+        with patch.object(sec.time, "time", return_value=100):
+            self.assertEqual(sec.kernel_set_status("ban6", desired, items, 100), "matches")
             elements[1] = "2001:db8::3"
-            self.assertEqual(sec.kernel_set_status("ban6", desired), "contents differ")
-            self.assertEqual(sec.kernel_set_status("ban6", desired, preserve_untracked=True), "matches")
+            self.assertEqual(sec.kernel_set_status("ban6", desired, items, 100), "contents differ")
+            self.assertEqual(sec.kernel_set_status("ban6", desired, items, 100, preserve_untracked=True), "matches")
             del elements[0]
-            self.assertEqual(sec.kernel_set_status("ban6", desired, preserve_untracked=True), "contents differ")
+            self.assertEqual(sec.kernel_set_status("ban6", desired, items, 100, preserve_untracked=True), "contents differ")
 
     def test_set_drift_reloads_and_stays_degraded_until_verified(self):
         runtime = sec.Runtime(self.config, Mock())
         runtime.rule_fingerprint = sec.firewall_expression_digest(self.snapshot(True))
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(
+                sec.NftSetCheck, "read", return_value=[]), patch.object(
                 sec, "kernel_set_status", side_effect=["contents differ", "matches"]), patch.object(sec, "apply_policy") as apply, patch.object(
                 sec, "firewall_snapshot", return_value=self.snapshot(True)):
-            runtime.check_firewall_sets()
+            runtime.check_firewall_sets(0)
+            runtime.set_check.thread.join(1)
+            runtime.check_firewall_sets(1)
             apply.assert_called_once()
             report = sec.firewall_status()
             self.assertEqual(report["state"], "degraded")
             self.assertEqual(report["set_checks"]["allow4"]["state"], "awaiting recheck")
             runtime.set_check_index = 0
-            runtime.check_firewall_sets()
+            runtime.check_firewall_sets(6)
+            runtime.set_check.thread.join(1)
+            runtime.check_firewall_sets(7)
             self.assertEqual(sec.firewall_status()["state"], "active")
             apply.assert_called_once()
+
+    def test_running_set_check_does_not_block_control_or_repair_a_replaced_policy(self):
+        runtime = sec.Runtime(self.config, Mock())
+        arrived, release = Event(), Event()
+
+        def delayed_read():
+            arrived.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the reader")
+            return None
+
+        with patch.object(sec.NftSetCheck, "read", side_effect=delayed_read), patch.object(
+                sec, "apply_policy") as apply, patch.object(sec, "remove_ban", side_effect=lambda ip, *_: ip):
+            runtime.check_firewall_sets(0)
+            job = runtime.set_check
+            self.addCleanup(job.close)
+            try:
+                self.assertTrue(arrived.wait(1))
+                runtime.check_firewall_sets(1)
+                self.assertIs(runtime.set_check, job)
+                self.assertEqual(runtime.command({"action": "unban", "ip": "192.0.2.1", "trial": False})["event"], "unban")
+                runtime.data = sec.Data(self.config)
+            finally:
+                release.set()
+            job.thread.join(1)
+            runtime.check_firewall_sets(2)
+            self.assertIsNone(runtime.set_check)
+            self.assertEqual(runtime.set_checks, {})
+            apply.assert_not_called()
+
+    def test_in_flight_ban_check_does_not_undo_an_unban(self):
+        runtime = sec.Runtime(self.config, Mock())
+        arrived, release = Event(), Event()
+
+        def delayed_read():
+            arrived.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the reader")
+            return [{"set": {"name": "ban4", "type": "ipv4_addr", "flags": ["timeout"], "size": 100000}}]
+
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec.NftSetCheck, "read", side_effect=delayed_read), patch.object(
+                sec, "apply_policy") as apply, patch.object(sec, "nft"):
+            runtime.store = sec.BanStore()
+            self.addCleanup(runtime.store.db.close)
+            runtime.store.save([(False, sec.address("192.0.2.1"), sec.time.time() + 60)])
+            runtime.set_check_index = [name for name, _ in runtime.monitored_sets()].index("ban4")
+            runtime.check_firewall_sets(0)
+            job = runtime.set_check
+            self.addCleanup(job.close)
+            try:
+                self.assertTrue(arrived.wait(1))
+                runtime.command({"action": "unban", "ip": "192.0.2.1", "trial": False})
+            finally:
+                release.set()
+            job.thread.join(1)
+            self.assertEqual(job.outcome, ("contents differ", None))
+            runtime.check_firewall_sets(1)
+            self.assertEqual(runtime.set_checks, {})
+            self.assertEqual(runtime.store.active(False), [])
+            apply.assert_not_called()
+
+    def test_set_read_timeout_marks_the_set_unverified_without_repair(self):
+        runtime = sec.Runtime(self.config, Mock())
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec.NftSetCheck, "read", side_effect=
+                subprocess.TimeoutExpired("nft", sec.FIREWALL_SET_TIMEOUT)), patch.object(sec, "apply_policy") as apply:
+            runtime.check_firewall_sets(0)
+            runtime.set_check.thread.join(1)
+            runtime.check_firewall_sets(1)
+        self.assertEqual(runtime.set_checks["allow4"]["state"], "unverified")
+        self.assertIn("firewall_set_check_failed", [event.args[0] for event in runtime.audit.emit.call_args_list])
+        apply.assert_not_called()
+
+    def test_shutdown_stops_an_in_flight_set_reader(self):
+        started = Event()
+        start_process = subprocess.Popen
+
+        def delayed_nft(_args, **kwargs):
+            child = start_process([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+            started.set()
+            return child
+
+        with patch.object(sec.subprocess, "Popen", side_effect=delayed_nft):
+            job = sec.NftSetCheck("allow4", (), ())
+            self.addCleanup(job.close)
+            self.assertTrue(started.wait(1))
+            job.close()
+            self.assertLess(job.process.wait(timeout=1), 0)
+            job.thread.join(1)
+            self.assertFalse(job.thread.is_alive())
 
     def test_doctor_in_observation_rejects_missing_feed(self):
         config = self.directory / "config.json"
