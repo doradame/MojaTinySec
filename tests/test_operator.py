@@ -68,6 +68,19 @@ class OperatorTests(unittest.TestCase):
                 self.assertEqual(report["decision"], "exempt")
                 self.assertEqual(member.call_count, 1)
 
+    def test_publish_lock_bootstrap_loads_only_the_publication_chain(self):
+        config = mojatinysec.Config(raw=dict(self.proposed, publish_lock={"enabled": True}))
+        audit = Mock()
+        with patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
+            mojatinysec.bootstrap_publish_lock(config, audit)
+        nft.assert_called_once()
+        script = nft.call_args.kwargs["script"]
+        self.assertIn("add chain inet mojatinysec publish_lock", script)
+        self.assertIn("ct original proto-dst != { 443, 8443 }", script)
+        self.assertNotIn("ingress", script)
+        self.assertNotIn("flush ruleset", script)
+        self.assertEqual(mojatinysec.publish_lock_script(mojatinysec.Config(raw=self.base)), "")
+
     def test_trial_expires_and_removes_trial_table_from_observe(self):
         runtime = self.runtime()
         with patch("mojatinysec.firewall_exists", side_effect=[False, True]), \

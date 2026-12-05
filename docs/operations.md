@@ -55,6 +55,18 @@ Select only the host ports that should be externally reachable. For example, sel
 
 From an external test client, check an approved mapping, an unapproved mapping, and a native service before confirming. Test IPv4 and IPv6 separately if both are exposed. Docker's userspace proxy can accept a connection on the host instead of using forwarded DNAT, including IPv6-to-IPv4 proxying. Direct routing to a container IP, host networking, and Swarm are outside this guard. Keep those paths restricted separately and verify the actual packet path on the target. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
+### Load Publish Lock before Docker
+
+After confirming an enforced Publish Lock policy, enable the optional systemd bootstrap on hosts that should require the guard before starting Docker. It applies the publication chain from the installed configuration, independently of logs, feed loading, and the long-running MojaTinySec service. A bootstrap failure prevents `docker.service` from starting. Keep management access available for the first reboot check.
+
+```sh
+sudo mojatinysec publish-lock-rules
+sudo systemctl enable mojatinysec-publish-lock.service
+sudo systemctl start mojatinysec-publish-lock.service
+```
+
+Verify the ordering and the approved and unapproved paths when testing reboot on the target host. On a host that uses a full nftables replacement, include the output of `mojatinysec publish-lock-rules` inside the same firewall replacement transaction. Refresh that exported fragment after policy changes. A full replacement performed elsewhere can leave a gap before the daemon reconciles its table.
+
 ## Compare, trial, confirm
 
 1. Copy the installed configuration, make the changes in the copy, and run `preview`. The default window is 60 minutes. Use `--minutes` from 1 to 1440 and `--limit` from 0 to 1000 to control the report. The report identifies unreadable logs and samples truncated by size. Feed comparisons use today's configured data, and the output lists observed direct sites separately from the port scope. A log line without listener information cannot prove which site shares which port.

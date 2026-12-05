@@ -616,6 +616,38 @@ def publication_rules(config):
                 yield f"add rule {TABLE} publish_lock {match} counter drop"
 
 
+def publish_lock_script(config, replace=False):
+    if config.mode != "enforce" or not config.publish_lock:
+        return ""
+    name = "publish_lock"
+    hook, priority = CHAINS[name]
+    script = [f"add table {TABLE}"]
+    if replace:
+        script.extend((f"flush chain {TABLE} {name}", f"delete chain {TABLE} {name}"))
+    script.extend((f"add chain {TABLE} {name} {{ type filter hook {hook} priority {priority}; policy accept; }}",
+                   f"flush chain {TABLE} {name}"))
+    script.extend(f'{rule} comment "{rule_id(rule)}"' for rule in publication_rules(config))
+    return "\n".join(script) + "\n"
+
+
+def bootstrap_publish_lock(config, audit):
+    if not publish_lock_script(config):
+        audit.emit("publish_lock_bootstrap_inactive")
+        return
+    try:
+        lock = service_lock()
+    except ValueError:
+        issues, _ = firewall_drift(firewall_snapshot(), expected_rule_ids(config))
+        if issues:
+            raise ValueError("the running service could not verify the installed Publish Lock policy") from None
+        audit.emit("publish_lock_bootstrap_already_loaded")
+        return
+    with lock:
+        _, replace = firewall_drift(firewall_snapshot(), None)
+        nft("-f", "-", script=publish_lock_script(config, replace="publish_lock" in replace))
+    audit.emit("publish_lock_bootstrap_loaded")
+
+
 def element(verb, name, entries):
     joined = ", ".join(entries)
     return f"{verb} element {TABLE} {name} {{ {joined} }}"
@@ -3131,6 +3163,8 @@ def main():
     publications_cmd = commands.add_parser("publications", help="compare Docker mappings with the configured allowlist")
     publications_cmd.add_argument("--docker-socket", type=absolute, default=Path("/var/run/docker.sock"),
                                   help="local Docker Unix socket")
+    boot_cmd = commands.add_parser("publish-lock-rules", help="print or apply the static Publish Lock chain")
+    boot_cmd.add_argument("--apply", action="store_true", help="apply the installed static policy before Docker starts")
     args = parser.parse_args()
     audit = Audit({})
     try:
@@ -3193,6 +3227,11 @@ def main():
             update_reputation(config, args.provider, audit, args.if_configured, args.credentials_file)
         elif args.command == "publications":
             print(json.dumps(publication_inventory(config, args.docker_socket), indent=2))
+        elif args.command == "publish-lock-rules":
+            if args.apply:
+                bootstrap_publish_lock(config, audit)
+            else:
+                print(publish_lock_script(config), end="")
         elif args.command == "replay":
             source = next((source for source in config.sources if source.name == args.source), None)
             if not source:
