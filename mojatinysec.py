@@ -923,20 +923,29 @@ def host_feed_delta(previous, candidate, limit):
     return feed_delta(len(previous), len(candidate), len(set(previous).intersection(candidate)), limit)
 
 
-def validate_data_update(config, previous, candidate, now):
+def validate_data_update(config, previous, candidate, now, *, previous_config=None):
+    previous_config = previous_config or config
     if limit := config.refresh_limits.get("reputation_changes"):
         for label in ("reputation", "reportedip", "crowdsec"):
+            if (getattr(config, label) != getattr(previous_config, label)
+                    or (label == "reputation" and config.min_score != previous_config.min_score)):
+                continue
             before = {ip for ip, expiry in getattr(previous, label).items() if expiry > now}
             after = {ip for ip, expiry in getattr(candidate, label).items() if expiry > now}
             check_feed_hosts(label, before, after, limit)
     if limit := config.refresh_limits.get("cidr_coverage_percent"):
+        same_geo = (config.geo_path, config.geo_format, config.countries) == (
+            previous_config.geo_path, previous_config.geo_format, previous_config.countries)
+        same_drop = config.spamhaus_drop == previous_config.spamhaus_drop
         for family in (4, 6):
-            old_drop, old_expiry = previous.drop.get(family, ((), 0))
-            new_drop, new_expiry = candidate.drop.get(family, ((), 0))
-            for label, old, new in (("geo", previous.geo[family], candidate.geo[family]),
-                                    ("spamhaus_drop", map(str, old_drop) if old_expiry > now else (),
-                                     map(str, new_drop) if new_expiry > now else ())):
-                check_feed_coverage(label, family, old, new, limit)
+            if same_geo:
+                check_feed_coverage("geo", family, previous.geo[family], candidate.geo[family], limit)
+            if same_drop:
+                old_drop, old_expiry = previous.drop.get(family, ((), 0))
+                new_drop, new_expiry = candidate.drop.get(family, ((), 0))
+                check_feed_coverage("spamhaus_drop", family,
+                                    map(str, old_drop) if old_expiry > now else (),
+                                    map(str, new_drop) if new_expiry > now else (), limit)
 
 
 def check_feed_hosts(label, previous, candidate, limit):
@@ -2600,6 +2609,7 @@ class Runtime:
             raise ValueError("an existing MojaTinySec table is active in observe mode; clear it before a trial")
         versions = signature(candidate)
         data = Data(candidate)
+        validate_data_update(candidate, self.data, data, time.time(), previous_config=baseline)
         if self.trial_check(candidate, data):
             raise ValueError("candidate failed preflight")
         self.clear_trial_snapshot()
@@ -2633,6 +2643,8 @@ class Runtime:
         if confirm:
             if Config(CONFIG_PATH).raw != trial.config.raw:
                 raise ValueError("installed configuration changed during the trial")
+            if signature(self.config) != self.versions:
+                raise ValueError("policy data changed during the trial. Check the service journal and wait for a successful reload")
             # Trial bans are isolated. Confirmation retains the policy and existing production bans.
             self.load_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True,
                              **self.fleet_options(self.config))

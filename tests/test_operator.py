@@ -156,6 +156,61 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(json.loads(self.installed.read_text()), self.proposed)
         self.assertFalse((self.root / "trial.json").exists())
 
+    def test_trial_rejects_an_over_budget_update_to_a_shared_feed(self):
+        feed = self.root / "reputation.csv"
+        expiry = int(time.time()) + 600
+        header = "ip,score,expires_at\n"
+        feed.write_text(header + f"192.0.2.4,100,{expiry}\n")
+        base = dict(self.base, reputation={"file": str(feed)}, refresh_limits={"reputation_changes": 1})
+        proposed = dict(self.proposed, reputation=base["reputation"], refresh_limits=base["refresh_limits"])
+        self.installed.write_text(json.dumps(base))
+        runtime = self.runtime()
+        replacement = header + f"192.0.2.5,100,{expiry}\n"
+        feed.write_text(replacement)
+
+        with patch("mojatinysec.firewall_exists", return_value=False), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
+            with self.assertRaisesRegex(ValueError, "address change limit"):
+                runtime.begin_trial(mojatinysec.Config(raw=proposed), 60)
+            nft.assert_not_called()
+            self.assertFalse((self.root / "trial.json").exists())
+
+            new_feed = self.root / "new-source.csv"
+            new_feed.write_text(replacement)
+            runtime.begin_trial(mojatinysec.Config(raw=dict(proposed, reputation={"file": str(new_feed)})), 60)
+            self.assertIn("192.0.2.5 timeout", nft.call_args.kwargs["script"])
+
+    def test_confirmation_waits_for_a_successfully_reloaded_feed(self):
+        feed = self.root / "reputation.csv"
+        expiry = int(time.time()) + 600
+        initial = f"ip,score,expires_at\n192.0.2.4,100,{expiry}\n"
+        feed.write_text(initial)
+        base = dict(self.base, reputation={"file": str(feed)}, refresh_limits={"reputation_changes": 1})
+        proposed = dict(self.proposed, reputation=base["reputation"], refresh_limits=base["refresh_limits"])
+        self.installed.write_text(json.dumps(base))
+        runtime = self.runtime()
+
+        with patch("mojatinysec.firewall_exists", return_value=False), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.local_addresses"), \
+                patch("mojatinysec.nft") as nft:
+            runtime.begin_trial(mojatinysec.Config(raw=proposed), 60)
+            nft.reset_mock()
+            feed.write_text(initial.replace("192.0.2.4", "192.0.2.5"))
+            runtime.refresh()
+            self.assertEqual(runtime.audit.emit.call_args.args[0], "data_reload_failed")
+            with self.assertRaisesRegex(ValueError, "policy data changed during the trial"):
+                runtime.command({"action": "confirm"})
+            nft.assert_not_called()
+            self.assertEqual(json.loads(self.installed.read_text()), base)
+            self.assertTrue((self.root / "trial.json").exists())
+
+            feed.write_text(initial + f"192.0.2.5,100,{expiry}\n")
+            runtime.refresh()
+            self.assertEqual(runtime.audit.emit.call_args.args[0], "data_reloaded")
+            self.assertEqual(runtime.command({"action": "confirm"})["event"], "trial_confirmed")
+        self.assertEqual(json.loads(self.installed.read_text()), proposed)
+        self.assertEqual(runtime.data.reputation[mojatinysec.address("192.0.2.4")], expiry)
+
     def test_service_stop_recovers_previous_enforced_policy(self):
         baseline = self.proposed | {"scope": self.base["scope"]}
         self.installed.write_text(json.dumps(baseline))

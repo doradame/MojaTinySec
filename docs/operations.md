@@ -78,6 +78,8 @@ On a host that uses a full nftables replacement, include the output of `mojatiny
 
 Keep edits in the candidate file until confirmation. MojaTinySec retains bans already in its regular sets. Bans generated during a trial use separate sets and are removed at confirmation or rollback. The installed configuration is written atomically on confirmation.
 
+When a trial keeps an existing feed source and selection, the configured feed change limits apply to its data. A different feed path, country selection, or CSV score threshold is evaluated as part of the proposed policy. If a feed file changes during a trial, confirmation waits until the running service successfully reloads the current file. Check the journal for a rejected update, restore the last valid file or stage a validated replacement, then retry confirmation while the trial is active. [Feed change budgets](configuration.md#reputation)
+
 ## Read the audit output
 
 ```sh
