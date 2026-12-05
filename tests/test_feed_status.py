@@ -57,12 +57,29 @@ class FeedStatusTests(unittest.TestCase):
             apply.assert_called_once()
             self.assertEqual(sec.firewall_status()["state"], "active")
 
-    def test_status_does_not_dump_set_entries(self):
-        fixture = self.snapshot(True)
-        completed = subprocess.CompletedProcess([], 0, json.dumps({"nftables": fixture}), "")
-        with patch.object(sec, "nft", return_value=completed) as nft:
-            self.assertEqual(sec.firewall_snapshot(), fixture)
-        nft.assert_called_once_with("-j", "-t", "list", "table", "inet", "mojatinysec", check=False, timeout=5)
+    def test_snapshot_lists_only_the_managed_chains_to_avoid_loading_set_entries(self):
+        replies = []
+        expected = []
+        for chain, fixture in zip(sec.CHAINS, self.snapshot(False)[1:]):
+            rule = {"rule": {"chain": chain, "expr": []}}
+            replies.append(subprocess.CompletedProcess([], 0, json.dumps({"nftables": [fixture, rule]}), ""))
+            expected.extend([fixture, rule])
+        with patch.object(sec, "nft", side_effect=replies) as nft:
+            self.assertEqual(sec.firewall_snapshot(), expected)
+        self.assertEqual([call.args for call in nft.call_args_list], [
+            ("-j", "-t", "list", "chain", "inet", "mojatinysec", chain) for chain in sec.CHAINS
+        ])
+
+    def test_snapshot_distinguishes_a_missing_table_and_one_without_managed_chains(self):
+        missing = subprocess.CompletedProcess([], 1, "", "No such file or directory")
+        with patch.object(sec, "nft", return_value=missing), patch.object(sec, "firewall_exists") as exists:
+            exists.return_value = True
+            self.assertEqual(sec.firewall_snapshot(), [])
+            exists.return_value = False
+            self.assertIsNone(sec.firewall_snapshot())
+        denied = subprocess.CompletedProcess([], 1, "", "Operation not permitted")
+        with patch.object(sec, "nft", return_value=denied), self.assertRaises(subprocess.CalledProcessError):
+            sec.firewall_snapshot()
 
     def test_rule_verification_ignores_counters_and_checks_expressions(self):
         baseline = self.snapshot(True)

@@ -103,7 +103,7 @@ On a live nftables error, `ban_batch_failed` or `ban_set_full` indicates a retry
 
 ### Firewall status and recovery
 
-The service checks the table and its managed chains about every two seconds in enforcement mode. It reloads the policy and unexpired bans saved under `/run/mojatinysec` if the table disappears, a managed chain is flushed, or its expected rule IDs differ. Traffic can pass during the recovery interval. The saved bans survive service restarts within the same boot and are cleared by reboot or `mojatinysec clear`.
+The service reads the managed chains directly about every two seconds in enforcement mode. Large sets are checked separately. It reloads the policy and unexpired bans saved under `/run/mojatinysec` if the table disappears, a managed chain is flushed, or its expected rules differ. Traffic can pass during the recovery interval. The saved bans survive service restarts within the same boot and are cleared by reboot or `mojatinysec clear`.
 
 The `status --json` field `state` is `active` when loaded rule expressions match and the completed set checks found no issues. It is `degraded` when the service detects drift or fails to capture its expression baseline, `unverified` for a table without a current baseline record, and `absent` if the table is missing. The `rule_verification` field still identifies expression-level and identifier-only checks. The service captures rule expressions after a successful policy load, excludes packet and byte counters from the comparison, and retries baseline capture after reapplying the policy. The boolean `table_present` reports existence separately. Packet counters can reset when the chains are rebuilt.
 

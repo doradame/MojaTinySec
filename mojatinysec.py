@@ -774,13 +774,17 @@ def firewall_exists():
 
 
 def firewall_snapshot():
-    # A terse snapshot lists chains and rules without dumping potentially huge set contents.
-    result = nft("-j", "-t", "list", "table", *TABLE.split(), check=False, timeout=5)
-    if result.returncode:
-        if "No such file or directory" in result.stderr and not firewall_exists():
-            return None
+    # Older nft versions can load large sets even for a terse table listing.
+    snapshot = []
+    for name in CHAINS:
+        result = nft("-j", "-t", "list", "chain", *TABLE.split(), name, check=False, timeout=5)
+        if result.returncode and "No such file or directory" in result.stderr:
+            continue
         result.check_returncode()
-    return json.loads(result.stdout)["nftables"]
+        snapshot.extend(json.loads(result.stdout)["nftables"])
+    if snapshot or firewall_exists():
+        return snapshot
+    return None
 
 
 def firewall_expression_digest(snapshot):
