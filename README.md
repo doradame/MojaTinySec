@@ -12,7 +12,7 @@ Start by observing your traffic. Preview a proposed policy against recent logs, 
 
 ## Quick start
 
-You need Python 3.10 or newer, nftables, systemd, and administrative access to the host. Run these commands from a checkout of this repository.
+You need Python 3.10 or newer, nftables, systemd, and administrative access to the host. For a signed deployment, prepare the verified source before running the installer. To evaluate the development branch, run it from your checkout. [Release verification](docs/releases.md)
 
 ```sh
 sudo apt install python3 nftables iproute2
@@ -40,7 +40,7 @@ Look for `would_ban` and `would_block` events. The starter config ships with geo
 
 ## Agent-assisted installation
 
-1. **Clone the repository.** Work on the Debian or Ubuntu target, or give your agent an authorized SSH session to that host so it can inspect the actual listeners, Docker mappings, and proxy logs.
+1. **Prepare the source.** For a signed deployment, use the verified source directory. To evaluate the development branch, clone the repository. Work on the Debian or Ubuntu target, or give your agent an authorized SSH session to that host so it can inspect the actual listeners, Docker mappings, and proxy logs. [Release verification](docs/releases.md)
 
    ```sh
    git clone https://github.com/doradame/MojaTinySec.git

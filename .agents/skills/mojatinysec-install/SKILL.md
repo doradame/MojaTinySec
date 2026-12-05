@@ -6,7 +6,7 @@ description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or U
 
 # Install MojaTinySec
 
-Use the MojaTinySec checkout containing `install.sh`, `mojatinysec.py`, and `examples/config.json`. Read the [quick start](../../../README.md) for installation, the [logging guide](../../../docs/logging.md) for the selected proxy, and the [operations guide](../../../docs/operations.md) for a live trial or rollback.
+Use the MojaTinySec source directory containing `install.sh`, `mojatinysec.py`, and `examples/config.json`. For signed installations, verify the release with the operator's trusted keyring and use the prepared source before running project code. Read the [release verification guide](../../../docs/releases.md), the [quick start](../../../README.md), the [logging guide](../../../docs/logging.md) for the selected proxy, and the [operations guide](../../../docs/operations.md) for a live trial or rollback.
 
 For a request to check for updates, install them, or demonstrate new features, follow [Upgrade an existing deployment](references/upgrade.md). It covers both the host service and Fleet Guard, and links to the workflows for new capabilities.
 

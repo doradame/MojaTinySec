@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Prepare an installation tree from a trusted SSH-signed Git tag."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ORIGIN = "https://github.com/doradame/MojaTinySec.git"
+OBJECT_ID = re.compile(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})")
+
+
+def prepare(args):
+    signers = args.signers.resolve(strict=True)
+    if not signers.is_file():
+        raise ValueError("the allowed-signers path must be a regular file")
+    if args.commit and not OBJECT_ID.fullmatch(args.commit):
+        raise ValueError("the expected commit must be a full Git object ID")
+
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(PATH="/usr/bin:/bin", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https:ssh:file")
+    ref = f"refs/tags/{args.tag}"
+    local_source = Path(args.source)
+    source_url = str(local_source.resolve()) if local_source.exists() else args.source
+    with tempfile.TemporaryDirectory(prefix="mojatinysec-verify-") as directory:
+        work = Path(directory)
+        repo = work / "repo"
+        repo.mkdir()
+
+        def git(operation, *command):
+            result = subprocess.run(["git", "-C", str(repo), *command], env=env, capture_output=True)
+            if result.returncode:
+                raise ValueError(operation)
+            return result.stdout
+
+        git("the release tag is invalid", "check-ref-format", ref)
+        git("could not initialize a private Git repository", "init", "--bare", "--template=")
+        git("could not fetch the requested release tag", "-c", "fetch.fsckObjects=true",
+            "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", source_url, f"{ref}:{ref}")
+        tag = git("the release must be an annotated Git tag", "cat-file", "tag", ref)
+        header = tag.split(b"\n\n", 1)[0].splitlines()
+        if len(header) < 3 or header[1:3] != [b"type commit", b"tag " + args.tag.encode("utf-8")]:
+            raise ValueError("the annotated tag must name the requested release and point directly to a commit")
+        # Verify against a private copy of the operator's keyring.
+        trusted = work / "allowed-signers"
+        shutil.copyfile(signers, trusted)
+        git("the release tag did not pass SSH signature verification",
+            "-c", f"gpg.ssh.allowedSignersFile={trusted}", "-c", "gpg.ssh.program=/usr/bin/ssh-keygen",
+            "-c", "gpg.openpgp.program=/bin/false", "-c", "gpg.x509.program=/bin/false",
+            "verify-tag", "--", ref)
+        commit = git("could not resolve the verified release commit", "rev-parse", "--verify", f"{ref}^{{commit}}")
+        commit = commit.decode("ascii").strip()
+        if args.commit and args.commit.lower() != commit:
+            raise ValueError("the signed tag does not match the expected commit")
+
+        archive = work / "source.tar"
+        git("could not archive the verified commit", "-c", "tar.umask=0022",
+            "archive", "--format=tar", f"--output={archive}", commit)
+        deployment = Path(tempfile.mkdtemp(prefix="mojatinysec-release-", dir=args.directory)).resolve()
+        try:
+            source = deployment / "source"
+            source.mkdir()
+            subprocess.run(["tar", "--extract", "--file", str(archive), "--directory", str(source),
+                            "--no-same-owner", "--same-permissions"], check=True, env=env)
+            receipt = {"tag": args.tag, "commit": commit}
+            (deployment / "release.json").write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+        except BaseException:
+            shutil.rmtree(deployment)
+            raise
+        print(f"Verified {args.tag} at {commit}", file=sys.stderr)
+        return deployment
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", required=True, help="expected signed release tag")
+    parser.add_argument("--signers", required=True, type=Path, help="trusted SSH allowed-signers file")
+    parser.add_argument("--commit", help="expected full Git commit ID, if available")
+    parser.add_argument("--source", default=ORIGIN, help="Git remote URL or path to a local mirror")
+    parser.add_argument("--directory", type=Path, help="parent directory for the private installation tree")
+    args = parser.parse_args()
+    try:
+        print(prepare(args))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"Release preparation failed. {error}\n")
+
+
+if __name__ == "__main__":
+    main()

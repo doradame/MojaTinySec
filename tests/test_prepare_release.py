@@ -1,0 +1,101 @@
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+PREPARE = Path(__file__).resolve().parents[1] / "examples/prepare-release"
+
+
+class PrepareReleaseTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.repo = self.root / "mirror"
+        self.repo.mkdir()
+        self.deployments = self.root / "deployments"
+        self.deployments.mkdir()
+        self.env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "--template=")
+        self.git("config", "user.name", "Release Fixture")
+        self.git("config", "user.email", "release@example.test")
+        self.key = self.root / "fixture-signing"
+        self.keygen(self.key)
+        self.signers = self.root / "signers"
+        self.signers.write_text("release@example.test " + self.key.with_suffix(".pub").read_text())
+
+        installer = self.repo / "install.sh"
+        installer.write_text("#!/bin/sh\nexit 0\n")
+        installer.chmod(0o755)
+        config = self.repo / "Caddyfile"
+        config.write_text("fixture from signed release\n")
+        self.git("add", "install.sh", "Caddyfile")
+        self.git("commit", "-m", "signed fixture")
+        self.commit = self.git("rev-parse", "HEAD")
+        self.git("-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key}",
+                 "tag", "-s", "v1.2.3", "-m", "local verification fixture")
+        config.write_text("fixture from another commit\n")
+        self.git("commit", "-am", "another fixture revision")
+        self.other_commit = self.git("rev-parse", "HEAD")
+
+    def keygen(self, path):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path)],
+                       env=self.env, check=True, capture_output=True)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], env=self.env,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def prepare(self, tag, *, signers=None, commit=None, extra_env=None):
+        args = [sys.executable, str(PREPARE), "--source", "mirror", "--tag", tag,
+                "--signers", str(signers or self.signers), "--directory", str(self.deployments)]
+        if commit:
+            args.extend(["--commit", commit])
+        return subprocess.run(args, cwd=self.root, env={**self.env, **(extra_env or {})},
+                              text=True, capture_output=True, umask=0o077)
+
+    def test_prepares_only_the_verified_source_with_installable_modes(self):
+        (self.repo / "private.txt").write_text("untracked fixture")
+        result = self.prepare("v1.2.3", commit=self.commit, extra_env={
+            "GIT_DIR": str(self.root / "missing"),
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "never",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment = Path(result.stdout.strip())
+        self.assertEqual(deployment.parent, self.deployments)
+        self.assertEqual(stat.S_IMODE(deployment.stat().st_mode), 0o700)
+        self.assertEqual(json.loads((deployment / "release.json").read_text()),
+                         {"tag": "v1.2.3", "commit": self.commit})
+        source = deployment / "source"
+        self.assertEqual((source / "Caddyfile").read_text(), "fixture from signed release\n")
+        self.assertEqual(stat.S_IMODE((source / "Caddyfile").stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((source / "install.sh").stat().st_mode), 0o755)
+        self.assertFalse((source / "private.txt").exists())
+
+    def test_rejects_unsigned_untrusted_and_mismatched_tags(self):
+        self.git("tag", "v2-lightweight")
+        self.git("tag", "-a", "v2-unsigned", "-m", "unsigned fixture")
+        self.git("update-ref", "refs/tags/v2-relabeled", self.git("rev-parse", "refs/tags/v1.2.3"))
+        other_key = self.root / "untrusted-fixture-signing"
+        self.keygen(other_key)
+        other_signers = self.root / "other-signers"
+        other_signers.write_text("other@example.test " + other_key.with_suffix(".pub").read_text())
+        for tag, options, diagnostic in (
+            ("v2-lightweight", {}, "annotated Git tag"),
+            ("v2-unsigned", {}, "SSH signature verification"),
+            ("v2-relabeled", {}, "name the requested release"),
+            ("v1.2.3", {"signers": other_signers}, "SSH signature verification"),
+            ("v1.2.3", {"commit": self.other_commit}, "expected commit"),
+        ):
+            with self.subTest(tag=tag, diagnostic=diagnostic):
+                result = self.prepare(tag, **options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(list(self.deployments.iterdir()), [])

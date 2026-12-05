@@ -2,25 +2,54 @@
 
 For production, choose a release tag and verify it against a release signing key you received through a trusted channel. The signing key and the expected release tag or commit must come from outside the Git checkout being verified. Keep the allowed-signers file outside the checkout, under operator control. An SSH allowed-signers entry contains a principal and its public key. [Git SSH signature verification](https://git-scm.com/docs/git-config#Documentation/git-config.txt-gpgsshallowedSignersFile)
 
-Use the following from the deployment checkout. Replace the sample tag with the release you intend to deploy.
+## Prepare a signed upgrade
+
+Use the `mojatinysec-prepare-release` command from your existing trusted installation. It verifies the requested SSH-signed Git tag in a private repository and writes `source/` and `release.json` into a new private directory. Use Git 2.34 or later and OpenSSH's `ssh-keygen` (`sudo apt install git openssh-client` on Debian or Ubuntu).
 
 ```sh
-set -eu
 release=vX.Y.Z
 signers=/etc/mojatinysec/release-signers
-git fetch origin "refs/tags/$release"
-tag_object=$(git rev-parse --verify 'FETCH_HEAD^{tag}')
-git -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$tag_object"
-test "$(git cat-file tag "$tag_object" | sed -n '3s/^tag //p')" = "$release"
-commit=$(git rev-parse --verify "$tag_object^{commit}")
-printf 'Verified release %s at %s\n' "$release" "$commit"
-deployment=$(mktemp -d)
-git archive --format=tar --output="$deployment/source.tar" "$commit"
-tar -xf "$deployment/source.tar" -C "$deployment"
-rm "$deployment/source.tar"
+deployment=$(mojatinysec-prepare-release --tag "$release" --signers "$signers")
 ```
 
-Inspect the archived files and record the commit before running the installer from `$deployment`. For Compose, keep the deployment's original project name, env-file and persistent mounts. Resolve relative paths before switching to an archived tree. Validate the candidate with the same configuration as the live deployment. Keep the previous verified commit or built image for rollback. If you have an expected commit from the operator, compare it with `$commit` before using the archive.
+If the release channel publishes a full commit ID, pass it with `--commit` to require both the signature and the expected commit. Use `--directory` to prepare a copy under an operator-owned directory you retain across reboots. Stop the upgrade if the command fails and keep the last verified build when no signed release is available.
+
+Validate the candidate using the existing deployment configuration. For the host service, run `sudo ./install.sh` from `$deployment/source`. For Compose, use the bundle files in that directory and the original project name, environment file, overrides and persistent mounts. Resolve deployment-specific relative paths to their original locations before starting Compose. Keep `release.json` with the deployment record and record the running `mojatinysec --version` or the coordinator build and image IDs after the upgrade. Retain the previous verified source or images with their matching configuration for rollback. [Upgrade an existing deployment](../.agents/skills/mojatinysec-install/references/upgrade.md)
+
+## Verify the first signed installation
+
+If the trusted verifier is unavailable, use system Git in a clean login shell. Choose the expected release tag, keep the signers file outside the new repository, and verify the tag before extracting and running the source. When you have the full expected commit ID, set `expected_commit` in the block below.
+
+```sh
+(
+  set -eu
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+  release=vX.Y.Z
+  signers=/path/to/trusted/release-signers
+  expected_commit=
+  git check-ref-format "refs/tags/$release"
+  deployment=$(mktemp -d)
+  repo="$deployment/repo"
+  git init --bare --template= "$repo"
+  git -C "$repo" -c fetch.fsckObjects=true fetch --no-tags --no-recurse-submodules --depth=1 \
+    https://github.com/doradame/MojaTinySec.git "refs/tags/$release"
+  tag_object=$(git -C "$repo" rev-parse --verify 'FETCH_HEAD^{tag}')
+  git -C "$repo" -c gpg.ssh.allowedSignersFile="$signers" -c gpg.ssh.program=/usr/bin/ssh-keygen \
+    -c gpg.openpgp.program=/bin/false -c gpg.x509.program=/bin/false verify-tag "$tag_object"
+  test "$(git -C "$repo" cat-file tag "$tag_object" | sed -n '2p')" = 'type commit'
+  test "$(git -C "$repo" cat-file tag "$tag_object" | sed -n '3p')" = "tag $release"
+  commit=$(git -C "$repo" rev-parse --verify "$tag_object^{commit}")
+  test -z "$expected_commit" || test "$commit" = "$expected_commit"
+  mkdir "$deployment/source"
+  git -C "$repo" -c tar.umask=0022 archive --format=tar --output="$deployment/source.tar" "$commit"
+  tar -xf "$deployment/source.tar" -C "$deployment/source" --no-same-owner --same-permissions
+  printf 'Verified %s at %s\nSource: %s\n' "$release" "$commit" "$deployment/source"
+)
+```
+
+Record the printed tag and commit, then use the verified source for the service or Compose deployment. The host installer makes the verifier available for subsequent upgrades.
+
+## Sign a release
 
 Maintainers can create a signed annotated tag after verifying the checks for its commit. Use a dedicated release signing key whose public key has already been shared with operators, then publish the tag and commit ID. An example signing command follows.
 
@@ -28,8 +57,6 @@ Maintainers can create a signed annotated tag after verifying the checks for its
 git -c gpg.format=ssh -c user.signingkey=/private/release-signing-key \
   tag -s vX.Y.Z -m 'MojaTinySec vX.Y.Z' COMMIT
 ```
-
-An existing installation can keep its current development rollout procedure until it adopts signed releases. Deployments configured to require signed releases should keep the last verified build when verification fails or when no signed release is available.
 
 ## Maintain the release checks
 
