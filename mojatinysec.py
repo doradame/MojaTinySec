@@ -910,7 +910,21 @@ def kernel_set_status(name, entries, *, preserve_untracked=False):
             allowed.append(value)
         if expires is None or expires > finished + SET_EXPIRY_MARGIN:
             required.append(value)
-    actual = merged_intervals(definition.get("elem", []))
+    elements = definition.get("elem", [])
+    if flags == {"timeout"}:
+        # Host-only sets contain exact addresses. Compare their binary values so
+        # equivalent IPv6 spellings match without sorting or expanding networks.
+        kind = socket.AF_INET6 if family == 6 else socket.AF_INET
+        actual = {socket.inet_pton(kind, row["elem"]["val"] if isinstance(row, dict) else row)
+                  for row in elements}
+        wanted = {socket.inet_pton(kind, value) for value in required}
+        if not wanted <= actual:
+            return "contents differ"
+        if not preserve_untracked and actual != wanted:
+            if not actual <= {socket.inet_pton(kind, value) for value in allowed}:
+                return "contents differ"
+        return "matches"
+    actual = merged_intervals(elements)
     if not covers_intervals(actual, merged_intervals(required)):
         return "contents differ"
     if not preserve_untracked and not covers_intervals(merged_intervals(allowed), actual):
@@ -965,9 +979,11 @@ def firewall_status():
         active = {}
     expected, fingerprint = active.get("rule_ids"), active.get("rule_fingerprint")
     issues, _ = firewall_drift(snapshot, expected, fingerprint)
+    if expected is not None and not fingerprint and "rule_fingerprint" in active:
+        issues.append("rule expression verification unavailable")
     set_checks = active.get("set_checks") or {}
     issues.extend(f"{name} set {check['state']}" for name, check in set_checks.items() if check["state"] != "matches")
-    state = "degraded" if issues else "active" if expected is not None else "unverified"
+    state = "degraded" if issues else "active" if expected is not None and fingerprint else "unverified"
     counters = []
     labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
               "fleet": "Fleet quarantine", "fleetrep": "Fleet ReportedIP",
@@ -1947,6 +1963,7 @@ class Runtime:
         self.fleet_applied = None
         self.fleet_retry_at = 0
         self.rule_fingerprint = None
+        self.rule_verification_retry_at = 0
         self.set_checks = {}
         self.set_check_index = 0
 
@@ -1964,6 +1981,7 @@ class Runtime:
             self.rule_fingerprint = firewall_expression_digest(snapshot)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
             self.rule_fingerprint = None
+            self.rule_verification_retry_at = time.monotonic() + REFRESH
             self.audit.emit("firewall_rule_verification_unavailable", 4, detail=error_text(error))
 
     def write_active_state(self):
@@ -2295,11 +2313,21 @@ class Runtime:
         try:
             trial = bool(self.trial)
             issues, replace = firewall_drift(firewall_snapshot(), expected_rule_ids(self.config, trial), self.rule_fingerprint)
-            if issues:
+            now = time.monotonic()
+            needs_baseline = self.rule_fingerprint is None and now >= self.rule_verification_retry_at
+            if issues or needs_baseline:
+                if needs_baseline:
+                    self.rule_verification_retry_at = now + REFRESH
                 rows = self.saved_bans(trial)
                 apply_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
                              **self.fleet_options(self.config))
-                self.audit.emit("firewall_restored", 4, bans=len(rows), detail=", ".join(issues))
+                if self.rule_fingerprint is None:
+                    self.capture_firewall_rules(self.config, trial)
+                    self.write_active_state()
+                    if self.rule_fingerprint:
+                        self.audit.emit("firewall_rule_verification_restored")
+                if issues:
+                    self.audit.emit("firewall_restored", 4, bans=len(rows), detail=", ".join(issues))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self.audit.emit("firewall_check_failed", 3, detail=error_text(error))
 

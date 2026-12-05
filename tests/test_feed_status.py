@@ -37,8 +37,10 @@ class FeedStatusTests(unittest.TestCase):
 
     def test_status_and_recovery_detect_missing_rules_with_existing_chains(self):
         active = self.directory / "active.json"
-        active.write_text(json.dumps(sec.active_report(self.config)))
+        fingerprint = sec.firewall_expression_digest(self.snapshot(True))
+        active.write_text(json.dumps(sec.active_report(self.config, fingerprint=fingerprint)))
         runtime = sec.Runtime(self.config, Mock())
+        runtime.rule_fingerprint = fingerprint
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(
                 sec, "firewall_snapshot", side_effect=[self.snapshot(False), self.snapshot(False),
                                                       self.snapshot(True), self.snapshot(True)]), patch.object(
@@ -79,30 +81,85 @@ class FeedStatusTests(unittest.TestCase):
             self.assertEqual(current["state"], "degraded")
             self.assertIn("rule expressions differ", current["issues"])
 
+    def test_missing_expression_baseline_is_degraded_until_policy_is_reapplied(self):
+        runtime = sec.Runtime(self.config, Mock())
+        baseline = self.snapshot(True)
+        observed = self.snapshot(True)
+        next(item["rule"] for item in observed if "rule" in item)["expr"][1] = {"return": None}
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec.time, "monotonic") as clock, patch.object(
+                sec, "firewall_snapshot") as snapshot, patch.object(sec, "apply_policy") as apply:
+            clock.return_value = 100
+            snapshot.side_effect = subprocess.TimeoutExpired("nft", 5)
+            runtime.capture_firewall_rules(self.config)
+            runtime.write_active_state()
+
+            snapshot.side_effect = None
+            snapshot.return_value = observed
+            report = sec.firewall_status()
+            self.assertEqual(report["state"], "degraded")
+            self.assertEqual(report["rule_verification"], "identifiers")
+            self.assertIn("rule expression verification unavailable", report["issues"])
+            runtime.check_firewall()
+            apply.assert_not_called()
+
+            clock.return_value += sec.REFRESH
+            snapshot.side_effect = [observed, baseline, baseline]
+            runtime.check_firewall()
+            apply.assert_called_once()
+            self.assertEqual(runtime.rule_fingerprint, sec.firewall_expression_digest(baseline))
+            self.assertEqual(sec.firewall_status()["state"], "active")
+
+    def test_legacy_identifiers_only_status_is_unverified(self):
+        active = sec.active_report(self.config)
+        del active["rule_fingerprint"]
+        (self.directory / "active.json").write_text(json.dumps(active))
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(
+                sec, "firewall_snapshot", return_value=self.snapshot(True)):
+            report = sec.firewall_status()
+        self.assertEqual(report["state"], "unverified")
+        self.assertFalse(report["active"])
+        self.assertEqual(report["rule_verification"], "identifiers")
+
     def test_set_verification_checks_coverage_and_tolerates_expiring_entries(self):
         desired = [("192.0.2.0/25", None), ("192.0.2.128/25", None),
                    ("198.51.100.1", 102), ("198.51.100.2", 106)]
         elements = [{"range": ["192.0.2.0", "192.0.2.255"]}, {"elem": {"val": "198.51.100.2", "expires": 5}}]
-        definition = {"name": "rep4", "type": "ipv4_addr", "flags": ["timeout"], "size": 200000, "elem": elements}
+        definition = {"name": "drop4", "type": "ipv4_addr", "flags": ["interval", "timeout"],
+                      "size": 200000, "elem": elements}
 
         def result(*args, **kwargs):
             payload = {"nftables": [{"set": definition}]}
             return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
 
         with patch.object(sec, "nft", side_effect=result), patch.object(sec.time, "time", return_value=100):
-            self.assertEqual(sec.kernel_set_status("rep4", desired), "matches")
-            definition["flags"] = "timeout"
-            self.assertEqual(sec.kernel_set_status("rep4", desired), "matches")
+            self.assertEqual(sec.kernel_set_status("drop4", desired), "matches")
             definition["size"] = 10
-            self.assertEqual(sec.kernel_set_status("rep4", desired), "definition differs")
+            self.assertEqual(sec.kernel_set_status("drop4", desired), "definition differs")
             definition["size"] = 200000
             elements[0] = {"prefix": {"addr": "192.0.2.0", "len": 25}}
-            self.assertEqual(sec.kernel_set_status("rep4", desired), "contents differ")
+            self.assertEqual(sec.kernel_set_status("drop4", desired), "contents differ")
             elements[0] = {"prefix": {"addr": "192.0.2.0", "len": 23}}
-            self.assertEqual(sec.kernel_set_status("rep4", desired), "contents differ")
+            self.assertEqual(sec.kernel_set_status("drop4", desired), "contents differ")
+
+    def test_exact_timed_sets_match_addresses_and_preserve_untracked_bans(self):
+        desired = [("2001:db8::1", 106), ("2001:db8::2", 102)]
+        elements = [{"elem": {"val": "2001:db8:0:0:0:0:0:1", "expires": 5}}, "2001:db8::2"]
+        definition = {"name": "ban6", "type": "ipv6_addr", "flags": "timeout", "size": 100000, "elem": elements}
+
+        def result(*args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, json.dumps({"nftables": [{"set": definition}]}), "")
+
+        with patch.object(sec, "nft", side_effect=result), patch.object(sec.time, "time", return_value=100):
+            self.assertEqual(sec.kernel_set_status("ban6", desired), "matches")
+            elements[1] = "2001:db8::3"
+            self.assertEqual(sec.kernel_set_status("ban6", desired), "contents differ")
+            self.assertEqual(sec.kernel_set_status("ban6", desired, preserve_untracked=True), "matches")
+            del elements[0]
+            self.assertEqual(sec.kernel_set_status("ban6", desired, preserve_untracked=True), "contents differ")
 
     def test_set_drift_reloads_and_stays_degraded_until_verified(self):
         runtime = sec.Runtime(self.config, Mock())
+        runtime.rule_fingerprint = sec.firewall_expression_digest(self.snapshot(True))
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(
                 sec, "kernel_set_status", side_effect=["contents differ", "matches"]), patch.object(sec, "apply_policy") as apply, patch.object(
                 sec, "firewall_snapshot", return_value=self.snapshot(True)):
