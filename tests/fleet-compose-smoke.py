@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Verify the bundled SSO profile using images already loaded in Docker."""
 
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hmac
 import json
 import os
 from pathlib import Path
@@ -11,9 +14,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mojatinysec_fleet import decode_invite
+from mojatinysec_fleet import HTTP_DEADLINE, decode_invite, identity, signal_receipt
 
 
 def smoke(images, work):
@@ -27,6 +31,9 @@ def smoke(images, work):
     tls, state, auth_state, auth_private = (work / name for name in ("tls", "fleet", "auth", "private"))
     for path in (tls, state, auth_state, auth_private):
         path.mkdir(mode=0o700)
+    local_images = {service: f"{images}-{service}:latest" for service in ("gateway", "authelia", "coordinator")}
+    subprocess.run(["docker", "image", "inspect", *local_images.values()],
+                   check=True, stdout=subprocess.DEVNULL, timeout=10)
 
     cert = tls / "fullchain.pem"
     subprocess.run([
@@ -38,11 +45,16 @@ def smoke(images, work):
     shutil.copyfile(cert, client_ca)
     for name in ("session-secret", "storage-key", "resend-key"):
         (auth_private / name).write_text(secrets.token_hex(32) + "\n")
-    # This fixture only checks an anonymous browser and the token-authenticated probe.
+    credentials = subprocess.check_output([
+        "docker", "run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "/app/authelia",
+        local_images["authelia"],
+        "crypto", "hash", "generate", "argon2", "--random", "--random.length", "24", "--random.charset", "alphanumeric",
+    ], text=True, timeout=30)
+    fixture_credentials = dict(line.split(": ", 1) for line in credentials.splitlines() if ": " in line)
     (auth_private / "users.yml").write_text(json.dumps({
         "users": {"fixture": {
             "displayname": "Fixture", "email": "fixture@example.test",
-            "password": "$argon2id$v=19$m=65536,t=3,p=4$Zml4dHVyZXNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "password": fixture_credentials["Digest"],
             "groups": ["fleet-admins"],
         }},
     }))
@@ -51,8 +63,7 @@ def smoke(images, work):
 
     override = work / "images.json"
     override.write_text(json.dumps({"services": {
-        service: {"image": f"{images}-{service}:latest"}
-        for service in ("gateway", "authelia", "coordinator")
+        service: {"image": image, "pull_policy": "never"} for service, image in local_images.items()
     }}))
     env = {
         **os.environ,
@@ -68,20 +79,109 @@ def smoke(images, work):
             "docker", "compose", "-p", work.name.lower(), "-f", "fleet.sso.compose.yml", "-f", str(override), *args,
         ], check=check, env=env, text=True, stdout=subprocess.PIPE if capture else None).stdout
 
-    def request(host, path, *, body=None, token=None):
+    cookies = work / "browser-cookies"
+
+    def request(host, path, *, body=None, auth_header=None, session=False, save_session=False):
         command = [
             "curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "12",
             "--cacert", str(client_ca), "--resolve", f"{host}:{port}:127.0.0.1",
-            "--dump-header", "-", "--output", str(work / "response"), f"https://{host}:{port}{path}",
+            "--include", f"https://{host}:{port}{path}",
         ]
         if body is not None:
             command += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
-        if token:
-            header = work / "probe-header"
-            header.write_text(f"Authorization: Bearer {token}\n")
-            command += ["--header", f"@{header}"]
+        if auth_header is not None:
+            command += ["--header", f"@{auth_header}"]
+        if session:
+            command += ["--cookie", str(cookies)]
+        if save_session:
+            command += ["--cookie-jar", str(cookies)]
         response = subprocess.run(command, input=json.dumps(body), check=True, capture_output=True, text=True).stdout
-        return int(response.splitlines()[0].split()[1]), response
+        headers, _, content = response.partition("\n\n")
+        return int(headers.splitlines()[0].split()[1]), headers, content
+
+    def dashboard_status(expected, *, session=False):
+        status, headers, content = request(fleet, "/", session=session)
+        return (status == expected and (expected != 302 or f"location: {portal_url}/" in headers.lower())
+                and (expected != 200 or "Fleet Guard" in content))
+
+    def sign_in(key, previous_counter=None):
+        cookies.unlink(missing_ok=True)
+        cookies.touch(mode=0o600)
+        status, _, content = request(portal, "/api/firstfactor", body={
+            "username": "fixture", "password": fixture_credentials["Random Password"],
+            "targetURL": fleet_url + "/", "keepMeLoggedIn": False,
+        }, session=True, save_session=True)
+        if status != 200 or json.loads(content).get("status") != "OK" or not dashboard_status(302, session=True):
+            raise RuntimeError("The password did not establish a session requiring a second factor")
+
+        now = time.time()
+        next_slot = (previous_counter + 1) * 30 + 1 if previous_counter is not None else now
+        if now % 30 >= 27:
+            next_slot = max(next_slot, (int(now) // 30 + 1) * 30 + 1)
+        time.sleep(max(0, next_slot - now))
+        counter = int(time.time()) // 30
+        digest = hmac.digest(key, counter.to_bytes(8, "big"), "sha1")
+        offset = digest[-1] & 15
+        otp = (int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff) % 1000000
+        status, _, content = request(portal, "/api/secondfactor/totp", body={
+            "token": f"{otp:06d}", "targetURL": fleet_url + "/",
+        }, session=True, save_session=True)
+        if status != 200 or json.loads(content).get("status") != "OK":
+            raise RuntimeError("The dashboard fixture could not complete its second factor")
+        return counter
+
+    probes = []
+    build = identity()
+
+    def enroll(name, modern):
+        output = compose("exec", "-T", "coordinator", "python3", "mojatinysec.py", "fleet", "invite", name, capture=True)
+        url, invite = decode_invite(output.splitlines()[-1])
+        if url != fleet_url:
+            raise RuntimeError("The invitation advertised an unexpected URL")
+        token = secrets.token_urlsafe(32)
+        status, _, content = request(fleet, "/v1/join", body={"invite": invite, "token": token})
+        if status != 200 or json.loads(content) != {"probe": name}:
+            raise RuntimeError(f"{name} could not enroll through the gateway")
+        header = work / f"{name}.header"
+        header.touch(mode=0o600)
+        header.write_text(f"Authorization: Bearer {token}\n")
+        probes.append((name, header, modern))
+
+    def sync_round(phase, expected_dashboard):
+        def sync_probe(probe):
+            name, header, modern = probe
+            payload = {"signals": [], "feed_version": None, "mode": "observe", "applied": 0}
+            if modern:
+                payload["probe_info"] = {"identity": build, "inventory": {
+                    "policy_mode": "observe", "trial": False,
+                    "sources": [{"name": "fixture", "format": "json", "ingress": "direct"}], "source_count": 1,
+                    "local_rules": ["fixture"], "local_rule_count": 1, "vote_rules": ["fixture"], "vote_rule_count": 1,
+                    "reportedip": False, "http_guard_sources": 0,
+                }}
+                payload["quorum_proof"] = True
+                if name == "current-1":
+                    payload["signals"] = [{"ip": "8.8.8.8", "rule": "fixture", "stamp": int(time.time())}]
+            started = time.monotonic()
+            status, _, content = request(fleet, "/v1/sync", body=payload, auth_header=header)
+            elapsed = time.monotonic() - started
+            if status != 200:
+                raise RuntimeError(f"{name} received HTTP {status} during {phase}")
+            answer = json.loads(content)
+            if answer.get("coordinator") != build or answer.get("leases") != []:
+                raise RuntimeError(f"{name} received an unexpected snapshot during {phase}")
+            if modern and (answer.get("quorum_proof") is not True
+                           or answer.get("signal_ack") != signal_receipt(payload["signals"])):
+                raise RuntimeError(f"{name} received an unexpected sync receipt during {phase}")
+            return elapsed
+
+        with ThreadPoolExecutor(max_workers=len(probes) + 1) as clients:
+            dashboard = clients.submit(dashboard_status, expected_dashboard, session=True)
+            longest = max(clients.map(sync_probe, probes))
+            if not dashboard.result():
+                raise RuntimeError(f"Unexpected dashboard response during {phase}")
+        if longest >= HTTP_DEADLINE:
+            raise RuntimeError(f"A probe took {longest:.2f}s during {phase} and exceeded the {HTTP_DEADLINE}s budget")
+        print(f"{phase}: {len(probes)} probe syncs succeeded, slowest {longest:.3f}s.", flush=True)
 
     try:
         compose("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "90", "authelia")
@@ -92,13 +192,12 @@ def smoke(images, work):
         if read_only != "true":
             raise RuntimeError("Authelia started with a writable root filesystem")
         compose("up", "-d", "--no-build", "--pull", "never", "gateway")
-        compose("run", "-T", "--rm", "--pull", "never", "--no-deps", "coordinator", "init")
+        compose("run", "-T", "--rm", "--no-deps", "coordinator", "init")
         compose("up", "-d", "--no-build", "--pull", "never", "coordinator")
         deadline = time.monotonic() + 30
         while True:
             try:
-                status, headers = request(fleet, "/")
-                if status == 302 and f"location: {portal_url}/" in headers.lower():
+                if dashboard_status(302):
                     break
             except subprocess.CalledProcessError:
                 pass
@@ -107,20 +206,39 @@ def smoke(images, work):
             time.sleep(0.5)
         if request(portal, "/")[0] != 200:
             raise RuntimeError("The Authelia login page did not load")
-        code = compose("run", "-T", "--rm", "--pull", "never", "--no-deps", "coordinator", "invite", "fixture", capture=True)
-        url, invite = decode_invite(code.splitlines()[-1])
-        if url != fleet_url:
-            raise RuntimeError("The invitation advertised an unexpected URL")
-        credential = secrets.token_urlsafe(32)
-        if request(fleet, "/v1/join", body={"invite": invite, "token": credential})[0] != 200:
-            raise RuntimeError("The probe could not enroll through the gateway")
+        compose("exec", "-T", "authelia", "/app/authelia", "storage", "user", "totp", "generate", "fixture", capture=True)
+        uri_output = compose("exec", "-T", "authelia", "/app/authelia", "storage", "user", "totp", "export", "uri",
+                             capture=True)
+        uri = next(value for value in uri_output.split() if value.startswith("otpauth://"))
+        seed = parse_qs(urlsplit(uri).query)["secret"][0]
+        key = base64.b32decode(seed + "=" * (-len(seed) % 8))
+        previous_counter = sign_in(key)
+        for number in range(1, 6):
+            enroll(f"legacy-{number}", modern=False)
+            enroll(f"current-{number}", modern=True)
+        sync_round("Authelia healthy", 200)
         compose("stop", "authelia")
-        if request(fleet, "/")[0] != 502:
-            raise RuntimeError("The gateway did not deny dashboard access during the Authelia outage")
-        payload = {"signals": [], "feed_version": None, "mode": "observe", "applied": 0}
-        if request(fleet, "/v1/sync", body=payload, token=credential)[0] != 200:
-            raise RuntimeError("The enrolled probe could not sync during the Authelia outage")
-        print("Authelia health and login, Fleet enrollment, and probe sync during SSO outage passed.")
+        sync_round("Authelia stopped", 502)
+        compose("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "90", "authelia")
+        sign_in(key, previous_counter)
+        recovered_at = int(time.time())
+        sync_round("Authelia recovered", 200)
+        probe_dump = compose("exec", "-T", "coordinator", "python3", "-c", """
+import json
+import time
+
+from mojatinysec_fleet import STATE, dashboard_data
+
+print(json.dumps(dashboard_data(STATE, int(time.time()))["probes"]))
+""", capture=True)
+        recorded = {probe["name"]: probe for probe in json.loads(probe_dump)}
+        if set(recorded) != {name for name, _, _ in probes}:
+            raise RuntimeError("The dashboard inventory did not contain all enrolled probes")
+        for name, _, modern in probes:
+            entry = recorded[name]
+            version = entry["info"]["identity"] if entry["info"] else None
+            if entry["seen"] < recovered_at or version != (build if modern else None):
+                raise RuntimeError(f"{name} had an outdated heartbeat or an unexpected reported build")
     except Exception:
         compose("logs", "--tail", "30", check=False)
         raise
