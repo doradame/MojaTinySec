@@ -373,6 +373,12 @@ class FeedStatusTests(unittest.TestCase):
         with patch.object(sec, "MAX_GEO_BYTES", 128), self.assertRaisesRegex(ValueError, "decompressed CSV"):
             sec.dbip_blocks(archive, {"IT"})
 
+    def test_compressed_csv_decoder_errors_are_reported_as_invalid_feed_data(self):
+        source = Mock()
+        source.readinto.side_effect = sec.zlib.error("invalid compressed input")
+        with self.assertRaisesRegex(ValueError, "invalid compressed CSV data"):
+            list(sec.bounded_csv_lines(source, 128))
+
     def test_data_reload_limits_use_address_and_prefix_coverage_changes(self):
         config = sec.Config(raw={"refresh_limits": {"reputation_changes": 1, "cidr_coverage_percent": 20}})
         baseline = sec.Data(config)

@@ -373,7 +373,10 @@ class BoundedFeed(io.RawIOBase):
         return True
 
     def readinto(self, buffer):
-        read = self.source.readinto(memoryview(buffer)[:self.remaining + 1])
+        try:
+            read = self.source.readinto(memoryview(buffer)[:self.remaining + 1])
+        except zlib.error as error:
+            raise ValueError("invalid compressed CSV data") from error
         self.remaining -= read
         if self.remaining < 0:
             raise ValueError("decompressed CSV exceeds the feed size limit")
