@@ -33,6 +33,14 @@ For a release candidate, also verify the following on a disposable host. Record 
 4. Verify IPv6 where exposed. Verify against the intended Docker firewall backend. Collect packet-counter and audit evidence for both allowed and blocked requests.
 5. With a Graylog GELF UDP input, compare a ban decision in Graylog with the local journal. Use the local audit record to diagnose delivery failures.
 6. With Publish Lock active, publish a new TCP or UDP port on a real Docker bridge. Verify from an external test client that the new mapping is blocked and the approved mapping remains reachable. Exercise both address families in use and test a native host listener outside the approval list.
+7. With the optional Publish Lock bootstrap enabled, probe those same endpoints during reboot, Docker restart, daemon failure, package update, and coordinated nftables reload. Record the bootstrap exit time and Docker start time for the same boot. Verify approved and native management endpoints recover after the transition.
+8. For the isolated systemd profile, verify the policy engine's empty effective capability set and access to its selected inputs. Exercise a real temporary ban and rollback of an interrupted trial while both units are in use. [Process isolation](docs/privilege-separation.md)
+
+### Reference security run
+
+The `7de2d34` build and its preceding firewall changes were exercised in a disposable Debian 13.8 VM using Linux 6.12.118, nftables 1.1.3, systemd 257, and Docker 26.1.5 with `iptables-nft`. IPv6 Docker forwarding was enabled explicitly. The kernel smoke test covered native and forwarded IPv4 and IPv6, timed bans, allowlist precedence, and table recovery. The Docker and systemd integration also covered the split engine, real ban and unban decisions, rule and set reconciliation, and rollback after the service exited during a trial.
+
+The unapproved Docker HTTP port stayed blocked in 560 external samples across reboot, Docker restart, daemon failure, package upgrade, and a full atomic nftables reload that included Publish Lock. The approved endpoint recovered after the transitions, the installed policy was preserved during upgrade, and the boot journal placed the Publish Lock bootstrap exit before Docker's start. These are isolated verification results for that build and profile.
 
 ## Reports and pull requests
 
