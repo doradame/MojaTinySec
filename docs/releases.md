@@ -4,7 +4,7 @@ For production, choose a release tag and verify it against a release signing key
 
 ## Prepare a signed upgrade
 
-Use the `mojatinysec-prepare-release` command from your existing trusted installation. It verifies the requested SSH-signed Git tag in a private repository and writes `source/` and `release.json` into a new private directory. Use Git 2.34 or later and OpenSSH's `ssh-keygen` (`sudo apt install git openssh-client` on Debian or Ubuntu).
+Use the `mojatinysec-prepare-release` command from your existing trusted installation. It verifies the requested SSH-signed Git tag in a private repository and writes `source/` and `release.json` into a new private directory. The deployment tree preserves the signed source files by disabling Git's archive exclusions and substitutions. Use Git 2.34 or later and OpenSSH's `ssh-keygen` (`sudo apt install git openssh-client` on Debian or Ubuntu). [Git archive attributes](https://git-scm.com/docs/git-archive#_attributes)
 
 ```sh
 release=vX.Y.Z
@@ -40,7 +40,8 @@ If the trusted verifier is unavailable, use system Git in a clean login shell. C
   test "$(git -C "$repo" cat-file tag "$tag_object" | sed -n '3p')" = "tag $release"
   commit=$(git -C "$repo" rev-parse --verify "$tag_object^{commit}")
   test -z "$expected_commit" || test "$commit" = "$expected_commit"
-  mkdir "$deployment/source"
+  mkdir -p "$deployment/source" "$repo/info"
+  printf '%s\n' '* -export-ignore -export-subst' > "$repo/info/attributes"
   git -C "$repo" -c tar.umask=0022 archive --format=tar --output="$deployment/source.tar" "$commit"
   tar -xf "$deployment/source.tar" -C "$deployment/source" --no-same-owner --same-permissions
   printf 'Verified %s at %s\nSource: %s\n' "$release" "$commit" "$deployment/source"

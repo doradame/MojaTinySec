@@ -61,6 +61,10 @@ def prepare(args):
         if args.commit and args.commit.lower() != commit:
             raise ValueError("the signed tag does not match the expected commit")
 
+        # Preserve the signed tree even if a generic source archive uses export attributes.
+        attributes = repo / "info" / "attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("* -export-ignore -export-subst\n", encoding="ascii")
         archive = work / "source.tar"
         git("could not archive the verified commit", "-c", "tar.umask=0022",
             "archive", "--format=tar", f"--output={archive}", commit)

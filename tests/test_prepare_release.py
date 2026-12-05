@@ -78,6 +78,24 @@ class PrepareReleaseTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((source / "install.sh").stat().st_mode), 0o755)
         self.assertFalse((source / "private.txt").exists())
 
+    def test_prepares_signed_files_with_their_original_contents(self):
+        (self.repo / ".gitattributes").write_text("units export-ignore\n")
+        units = self.repo / "units"
+        units.mkdir()
+        (units / ".gitattributes").write_text("*.service export-subst\n")
+        original = b"[Unit]\nDescription=Release $Format:%H$\n"
+        (units / "fixture.service").write_bytes(original)
+        self.git("add", ".gitattributes", "units")
+        self.git("commit", "-m", "test release archive attributes")
+        self.git("-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key}",
+                 "tag", "-s", "v1.2.4", "-m", "local archive fixture")
+
+        result = self.prepare("v1.2.4", commit=self.git("rev-parse", "HEAD"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source = Path(result.stdout.strip()) / "source"
+        self.assertTrue((source / "units/fixture.service").is_file())
+        self.assertEqual((source / "units/fixture.service").read_bytes(), original)
+
     def test_rejects_unsigned_untrusted_and_mismatched_tags(self):
         self.git("tag", "v2-lightweight")
         self.git("tag", "-a", "v2-unsigned", "-m", "unsigned fixture")
