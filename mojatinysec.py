@@ -1003,6 +1003,7 @@ class Audit:
         self.output_lock = Lock()
         self.worker = None
         self.dropped_at = 0
+        self.sent = False
         if self.outbox is not None:
             forward = self.forward_tls if graylog.get("transport") == "tls" else self.forward
             self.worker = Thread(target=forward, name="graylog", daemon=True)
@@ -1058,6 +1059,7 @@ class Audit:
                 continue
             try:
                 remote.sendto(json.dumps(payload).encode(), target)
+                self.sent = True
             except OSError:
                 if remote:
                     remote.close()
@@ -1086,6 +1088,7 @@ class Audit:
                         remote = context.wrap_socket(raw, server_hostname=self.graylog.get("server_name", host))
                     refresh_at = now + GRAYLOG_DNS_REFRESH
                 remote.sendall(json.dumps(payload).encode() + b"\0")
+                self.sent = True
             except (OSError, ValueError) as error:
                 if remote is not None:
                     remote.close()
@@ -1096,7 +1099,7 @@ class Audit:
             remote.close()
 
     def close(self, timeout=0.25):
-        if self.outbox is not None:
+        if self.worker is not None and self.worker.is_alive():
             try:
                 self.outbox.put_nowait(None)
             except Full:
@@ -3084,6 +3087,8 @@ def fleet_feed_worker(path, audit):
 
 
 def fleet_audit_settings(state, path=None):
+    if path is None and state.name == "audit.json":
+        return {}
     try:
         raw = json.loads(fleet.read_secret(path or state.with_name("audit.json")))
     except FileNotFoundError:
@@ -3093,10 +3098,26 @@ def fleet_audit_settings(state, path=None):
     return graylog_settings(settings(raw, "graylog").get("graylog", {}))
 
 
+def fleet_audit(args):
+    try:
+        graylog = fleet_audit_settings(args.state, args.audit_config)
+    except (OSError, ValueError, KeyError, RecursionError):
+        if args.fleet_action == "audit-test":
+            raise ValueError("invalid Fleet Guard audit configuration") from None
+        audit = Audit({}, component="fleet_coordinator")
+        audit.emit("fleet_audit_config_invalid", 3)
+        return audit
+    return Audit(graylog, component="fleet_coordinator")
+
+
 def audit_test(audit, verification_id):
     if not audit.graylog:
         raise ValueError("Graylog forwarding is not configured")
     audit.emit("graylog_test", verification_id=verification_id)
+    audit.close(timeout=7)
+    if not audit.sent:
+        audit.local("graylog_test_send_failed", 3, {"verification_id": verification_id})
+        return 1
     return 0
 
 
@@ -3344,7 +3365,7 @@ def main():
     try:
         if args.command == "fleet":
             if args.fleet_action != "join":
-                audit = Audit(fleet_audit_settings(args.state, args.audit_config), component="fleet_coordinator")
+                audit = fleet_audit(args)
             return fleet_command(args, audit)
         if args.command == "http-guard":
             return http_guard_command(args, audit)
@@ -3402,7 +3423,7 @@ def main():
                 raise ValueError("a reputation file cannot be the configuration file")
             if args.credentials_file and args.provider != "crowdsec":
                 raise ValueError("--credentials-file is only used by the CrowdSec updater")
-            audit = Audit(config.graylog)
+            audit = Audit(config.graylog, component="instance")
             update_reputation(config, args.provider, audit, args.if_configured, args.credentials_file)
         elif args.command == "publications":
             print(json.dumps(publication_inventory(config, args.docker_socket), indent=2))
@@ -3456,8 +3477,8 @@ def main():
         audit.emit("error", 3, detail=error_text(error))
         return 1
     finally:
-        fleet_admin = args.command == "fleet" and args.fleet_action not in ("serve", "join")
-        audit.close(timeout=7 if fleet_admin or args.command == "audit-test" else 0.25)
+        fleet_admin = args.command == "fleet" and args.fleet_action not in ("serve", "join", "audit-test")
+        audit.close(timeout=7 if fleet_admin or args.command == "update-reputation" else 0.25)
     return 0
 
 

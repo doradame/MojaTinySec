@@ -67,6 +67,13 @@ class FleetTests(unittest.TestCase):
             audit_path.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "0600"):
                 sec.fleet_audit_settings(self.state)
+            args = SimpleNamespace(state=self.state, audit_config=None, fleet_action="serve")
+            with contextlib.redirect_stdout(io.StringIO()) as local:
+                self.assertEqual(sec.fleet_audit(args).graylog, {})
+            self.assertEqual(json.loads(local.getvalue())["event"], "fleet_audit_config_invalid")
+            args.fleet_action = "audit-test"
+            with self.assertRaisesRegex(ValueError, "invalid Fleet Guard audit configuration"):
+                sec.fleet_audit(args)
 
     def test_coordinator_forwards_enrollment_without_credentials(self):
         _, invite = fleet.decode_invite(fleet.create_invite(self.state, "node"))
