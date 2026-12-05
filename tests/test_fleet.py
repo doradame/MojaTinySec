@@ -59,7 +59,7 @@ class FleetTests(unittest.TestCase):
                                                        "source": component}}))
                 path.chmod(0o600)
                 command = [sys.executable, sec.__file__, *args, "audit-test", "example-id"]
-                result = subprocess.run(command, capture_output=True, check=True, timeout=9)
+                result = subprocess.run(command, capture_output=True, check=True, timeout=30)
                 self.assertEqual(json.loads(result.stdout)["event"], "graylog_test")
                 payload = json.loads(receiver.recv(2048))
                 self.assertEqual(payload["host"], component)

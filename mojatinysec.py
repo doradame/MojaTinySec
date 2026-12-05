@@ -3300,6 +3300,16 @@ def port_selection(value, choices, suggested):
     return selected
 
 
+def setup_file_status(path):
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        print(f"Could not check {path} from setup: {error.strerror or error}. Check it before enforcement.")
+        return None
+
+
 def setup_sources(raw):
     sources = {source["name"]: source for source in raw.get("sources", [])}
     while True:
@@ -3320,7 +3330,7 @@ def setup_sources(raw):
             print("This log path is already assigned to another source.")
             continue
         sources[name] = {**previous, "name": name, "path": path, "format": format_name, "ingress": ingress}
-        if not Path(path).is_file():
+        if setup_file_status(Path(path)) is False:
             print("Log file is not present yet. Configure the proxy and run doctor before enforcement.")
 
 
@@ -3372,16 +3382,16 @@ def print_feed_setup(config, output):
         if not path:
             continue
         timers.append(f"mojatinysec-reputation-update@{provider}.timer")
-        if not path.is_file():
+        if setup_file_status(path) is False:
             print(f"Seed {provider}: sudo mojatinysec -c {config_arg} update-reputation {provider}")
     if config.crowdsec:
         timers.append("mojatinysec-crowdsec-update.timer")
-        if not config.crowdsec.is_file():
+        if setup_file_status(config.crowdsec) is False:
             print("For CrowdSec, save the Raw IP List credentials locally in /etc/mojatinysec/crowdsec.json with mode 0600.")
             print(f"Seed CrowdSec: sudo mojatinysec -c {config_arg} update-reputation crowdsec")
     if config.reputation == ABUSEIPDB_FILE:
         timers.append("mojatinysec-abuseipdb-update.timer")
-        if not ABUSEIPDB_FILE.is_file():
+        if setup_file_status(ABUSEIPDB_FILE) is False:
             print("For AbuseIPDB, store the key locally in /etc/mojatinysec/abuseipdb.key with mode 0600.")
             print(f"Seed AbuseIPDB: sudo mojatinysec-update-abuseipdb -c {config_arg}")
     if timers:
