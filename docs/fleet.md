@@ -16,6 +16,8 @@ Open **Monitoring** on a probe to see the capabilities shared with the coordinat
 
 Upgrades can be rolled out one node at a time. The first sync uses the original v1 payload. The coordinator advertises its capabilities on the authenticated response, and the probe sends compatible inventory and guard details in later syncs. A probe that uses the original payload displays **Unreported** in the version column and continues to exchange votes and quarantines. Older coordinators continue to handle the original payload. A historical coordinator that already accepts HTTP guard reports can still receive them.
 
+Coordinators advertising signal acknowledgments confirm the exact batch after processing it. Probes that support acknowledgments can retire confirmed signals even when the lease or feed snapshot needs a retry. Probes talking to an earlier coordinator retire the batch after validating its response. Normal timestamp and event expiry checks apply in both cases.
+
 For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).
 
 ## Public HTTPS deployments
@@ -100,6 +102,8 @@ For a persistent deployment, use a fixed private state directory and supervise t
 Fleet settings live in the same policy JSON. The coordinator receives the IP, rule name, and observation time from explicitly selected rules on direct-ingress logs. Feed matches, Wazuh alerts, proxied sources, and trial events stay out of fleet votes. A probe in `observe` can still vote when its operator has selected fleet rules. On the receiver, `fleet.mode: "observe"` logs matches without adding fleet firewall rules. Use a normal policy trial with `fleet.mode` and the main `mode` both set to `enforce` to test activation. The nftables timeouts still expire when the coordinator is unreachable.
 
 Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token and retract its active quarantines. Use `fleet release IP` to end a specific quarantine and clear its recorded votes. Connected probes reconcile with the coordinator on their next sync. Keep abandoned local probe credentials protected until removed.
+
+Coordinator-side voting permission is independent of the probe's local rules. Existing enrolled probes retain their default permission during upgrades. Use `fleet invite --observer vps-staging` to enroll a probe that can sync and receive quarantines with its outgoing votes disabled. Use `fleet vote-permission vps-staging deny` to withdraw a probe's votes and quarantines issued with its evidence while keeping its enrollment. Use `allow` to restore permission. Check **Voting** in the dashboard. Deploy a coordinator build with voting permissions before using this feature. During coordinator rollback, a build that predates the feature requires other controls for observer-only probes.
 
 ## Select and review probe rules
 

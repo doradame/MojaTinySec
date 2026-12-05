@@ -100,6 +100,44 @@ class FleetTests(unittest.TestCase):
         with self.assertRaises(fleet.Denied):
             self.send(a, event, offset=125)
 
+    def test_coordinator_can_disable_votes_without_breaking_legacy_sync(self):
+        _, voter = self.enroll("voter")
+        _, invite = fleet.decode_invite(fleet.create_invite(self.state, "observer", self.now, observer=True))
+        observer = secrets.token_urlsafe(32)
+        self.assertEqual(fleet.redeem(self.state, invite, observer, self.now), "observer")
+        signal = {"ip": "8.8.8.8", "rule": "probe", "stamp": self.now}
+        self.send(voter, signal)
+        self.assertEqual(self.send(observer, signal, offset=1)[1:], ([], []))
+        self.assertEqual(fleet.set_vote_permission(self.state, "observer", True, self.now + 2), 0)
+        self.assertEqual(len(self.send(observer, signal, offset=2)[1]), 1)
+        self.assertEqual(fleet.set_vote_permission(self.state, "observer", False, self.now + 3), 1)
+        self.assertEqual(self.send(observer, signal, offset=4)[1:], ([], []))
+        data = fleet.dashboard_data(self.state, self.now + 4)
+        row = next(probe for probe in data["probes"] if probe["name"] == "observer")
+        self.assertEqual(row["seen"], self.now + 4)
+        self.assertFalse(row["can_vote"])
+        self.assertEqual(data["archived"][0]["reason"], "voting disabled")
+
+    def test_probe_retries_unacknowledged_signals_and_accepts_separate_receipts(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock())
+        probe.signal("8.8.8.8", "probe", self.now)
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            batch = list(payload["signals"])
+            batches.append(batch)
+            ack = "unconfirmed" if len(batches) == 1 else fleet.signal_receipt(batch)
+            leases = None if len(batches) == 2 else []
+            if len(batches) == 3:
+                probe.close()
+            return {"coordinator": fleet.identity(), "signal_ack": ack, "server_time": int(time.time()), "leases": leases}
+
+        with patch.object(fleet, "request", side_effect=exchange), patch.object(probe.stopping, "wait"):
+            probe.run()
+        self.assertEqual(len(batches[0]), 1)
+        self.assertEqual(batches, [batches[0], batches[0], []])
+        self.assertEqual(probe.outbox.get_nowait(), ({}, {}))
+
     def test_sources_must_be_public_exact_addresses_within_window(self):
         _, a = self.enroll("alpha")
         _, b = self.enroll("beta")

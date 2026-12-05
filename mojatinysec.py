@@ -2922,9 +2922,13 @@ def fleet_command(args, audit):
         fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
                     dashboard_auth=args.dashboard_auth)
     elif args.fleet_action == "invite":
-        invite = fleet.create_invite(state, args.name)
+        invite = fleet.create_invite(state, args.name, observer=args.observer)
         audit.emit("fleet_invite_created", probe=args.name, lifetime=fleet.INVITE_LIFETIME)
         print(invite)
+    elif args.fleet_action == "vote-permission":
+        allowed = args.permission == "allow"
+        withdrawn = fleet.set_vote_permission(state, args.name, allowed)
+        audit.emit("fleet_vote_permission_changed", probe=args.name, allowed=allowed, quarantines_removed=withdrawn)
     elif args.fleet_action == "revoke":
         withdrawn = fleet.revoke(state, args.name)
         audit.emit("fleet_probe_revoked", probe=args.name, quarantines_removed=withdrawn)
@@ -2959,7 +2963,12 @@ def fleet_arguments(commands):
         command.add_argument("--dashboard-auth", choices=("basic", "authelia"),
                              default=os.environ.get("FLEET_DASHBOARD_AUTH", "basic"),
                              help="built-in Basic authentication or the private Authelia gateway")
-    actions.add_parser("invite", help="generate a one-use invitation").add_argument("name")
+    invite = actions.add_parser("invite", help="generate a one-use invitation")
+    invite.add_argument("name")
+    invite.add_argument("--observer", action="store_true", help="enroll a probe without Fleet voting permission")
+    votes = actions.add_parser("vote-permission", help="allow or deny an enrolled probe's Fleet votes")
+    votes.add_argument("name")
+    votes.add_argument("permission", choices=("allow", "deny"))
     actions.add_parser("revoke", help="revoke a probe").add_argument("name")
     actions.add_parser("release", help="release a quarantined IP across the fleet").add_argument("ip")
     actions.add_parser("refresh-reportedip", help="download the public ReportedIP snapshot for fleet probes")

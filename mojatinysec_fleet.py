@@ -54,13 +54,15 @@ MAX_QUARANTINE_HISTORY = 8192
 PROTOCOL = 1
 PROBE_INFO = "probe-info-v1"
 HTTP_GUARDS = "http-guards-v1"
-CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO)
+SIGNAL_ACK = "signal-ack-v1"
+CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK)
 CAPABILITY_LABELS = {
     "quarantines-v1": "Fleet quarantines",
     "signals-v1": "Rule votes",
     "reportedip-v1": "ReportedIP snapshots",
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
+    SIGNAL_ACK: "Signal acknowledgments",
 }
 MAX_INVENTORY = 24
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
@@ -125,6 +127,11 @@ def probe_info(raw):
 
 def hash_token(value):
     return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
+def signal_receipt(signals):
+    encoded = json.dumps(signals, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hash_token(encoded)
 
 
 def token(value):
@@ -215,6 +222,7 @@ HISTORY_SCHEMA = (
 def ensure_history(db):
     db.execute("CREATE TABLE IF NOT EXISTS http_guard_reports (probe TEXT PRIMARY KEY, guards TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS probe_info_reports (probe TEXT PRIMARY KEY, info TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS probe_vote_blocks (probe TEXT PRIMARY KEY)")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='probe_history'").fetchone():
         return
     for statement in HISTORY_SCHEMA:
@@ -256,7 +264,7 @@ def initialize(path, url, quorum, window, ttl):
     return password
 
 
-def create_invite(path, probe, now=None):
+def create_invite(path, probe, now=None, *, observer=False):
     now = int(time.time()) if now is None else now
     name(probe)
     secret = secrets.token_urlsafe(32)
@@ -268,6 +276,9 @@ def create_invite(path, probe, now=None):
         if db.execute("SELECT COUNT(*) FROM invites").fetchone()[0] >= MAX_PROBES:
             raise ValueError("too many pending Fleet Guard invites")
         db.execute("INSERT OR REPLACE INTO invites VALUES (?, ?, ?, NULL)", (hash_token(secret), probe, now + INVITE_LIFETIME))
+        if observer:
+            ensure_history(db)
+            db.execute("INSERT OR IGNORE INTO probe_vote_blocks VALUES (?)", (probe,))
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
     encoded = base64.urlsafe_b64encode(json.dumps({"url": url, "invite": secret}, separators=(",", ":")).encode())
     return "mts1." + encoded.decode().rstrip("=")
@@ -321,6 +332,32 @@ def invite_row(db, digest, now):
     return row
 
 
+def withdraw_votes(db, probe, now, reason):
+    db.execute("DELETE FROM signals WHERE probe=?", (probe,))
+    leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>?", (now,))
+    retract = [(row["ip"], row["created"]) for row in leases
+               if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
+    db.executemany("UPDATE quarantine_history SET ended=?, reason=? WHERE ip=? AND created=? AND ended IS NULL",
+                   ((now, reason, ip, created) for ip, created in retract))
+    db.executemany("DELETE FROM leases WHERE ip=? AND created=?", retract)
+    return len(retract)
+
+
+def set_vote_permission(path, probe, allowed, now=None):
+    now = int(time.time()) if now is None else now
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        ensure_history(db)
+        if db.execute("SELECT 1 FROM probes WHERE name=? UNION ALL "
+                      "SELECT 1 FROM invites WHERE name=? AND expires>?", (name(probe), probe, now)).fetchone() is None:
+            raise ValueError("unknown probe")
+        if allowed:
+            db.execute("DELETE FROM probe_vote_blocks WHERE probe=?", (probe,))
+            return 0
+        db.execute("INSERT OR IGNORE INTO probe_vote_blocks VALUES (?)", (probe,))
+        return withdraw_votes(db, probe, now, "voting disabled")
+
+
 def revoke(path, probe, now=None):
     now = int(time.time()) if now is None else now
     with database(path) as db:
@@ -329,17 +366,9 @@ def revoke(path, probe, now=None):
             raise ValueError("unknown or already revoked probe")
         ensure_history(db)
         db.execute("DELETE FROM invites WHERE name=?", (probe,))
-        db.execute("DELETE FROM signals WHERE probe=?", (probe,))
         db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
-        leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>?", (now,))
-        retract = [(row["ip"], row["created"]) for row in leases
-                   if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
-        db.executemany("UPDATE quarantine_history SET ended=?, reason='probe revoked' "
-                       "WHERE ip=? AND created=? AND ended IS NULL",
-                       ((now, ip, created) for ip, created in retract))
-        db.executemany("DELETE FROM leases WHERE ip=? AND created=?", retract)
-    return len(retract)
+        return withdraw_votes(db, probe, now, "probe revoked")
 
 
 def release(path, ip, now=None):
@@ -388,6 +417,8 @@ def sync(path, node_token, payload, now):
         events, guards, info = validated_sync(payload, now)
         db.execute("BEGIN IMMEDIATE")
         probe = authorized_probe(db, digest)
+        if events and db.execute("SELECT 1 FROM probe_vote_blocks WHERE probe=?", (probe,)).fetchone():
+            events = []
         db.execute("UPDATE probes SET seen=?, mode=?, applied=? WHERE name=?", (now, payload["mode"], payload["applied"], probe))
         if info is not None:
             db.execute("INSERT INTO probe_info_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET info=excluded.info "
@@ -452,7 +483,9 @@ def dashboard_data(path, now, days=1):
     with database(path) as db:
         db.execute("BEGIN")
         probes = [dict(row) for row in db.execute(
-            "SELECT name,seen,mode,applied,revoked,info FROM probes LEFT JOIN probe_info_reports ON name=probe "
+            "SELECT name,seen,mode,applied,revoked,info,"
+            "NOT EXISTS (SELECT 1 FROM probe_vote_blocks WHERE probe=name) AS can_vote "
+            "FROM probes LEFT JOIN probe_info_reports ON name=probe "
             "ORDER BY (revoked!=0),name LIMIT 256")]
         for probe in probes:
             probe["info"] = json.loads(probe["info"]) if probe["info"] is not None else None
@@ -543,8 +576,9 @@ def dashboard(data, now):
         online += state == "Online"
         info = row.get("info")
         version = f'<code>{esc(info["identity"]["version"])}</code>' if info else "Unreported"
+        votes = "Enabled" if row.get("can_vote", True) and not row["revoked"] else "Disabled"
         probes.append((esc(row["name"]), f'<span class="state {state.lower()}">{state}</span>',
-                       version, esc(row["mode"]), inventory_cell(info), clock(row["seen"]), esc(row["applied"])))
+                       version, esc(row["mode"]), votes, inventory_cell(info), clock(row["seen"]), esc(row["applied"])))
     leases = [(address_cell(row), evidence(row), clock(row["created"]), clock(row["expires"])) for row in data["leases"]]
     archive = [(address_cell(row), esc(row["reason"].capitalize()), clock(row["created"]), clock(row["finished"]), evidence(row))
                for row in data["archived"]]
@@ -559,7 +593,7 @@ def dashboard(data, now):
                        esc(f'{detail["host"]} · {detail["method"]} {detail["path"]}'), state, clock(expiry)))
     path = "/" if data["days"] == 1 else "/?range=7d"
     content = dashboard_heartbeats(data, now)
-    content += table("Probes", ("Probe", "Status", "Version", "Fleet mode", "Monitoring", "Last sync UTC", "Fleet bans applied"),
+    content += table("Probes", ("Probe", "Status", "Version", "Fleet mode", "Voting", "Monitoring", "Last sync UTC", "Fleet bans applied"),
                     probes, "No probes enrolled.")
     content += table("Temporary HTTP guards", ("Probe", "Proxy", "Guard", "Revision", "Request", "Status", "Expires UTC"),
                      guards, "No HTTP guard configuration reported by probes.")
@@ -855,6 +889,7 @@ class Handler(BaseHTTPRequestHandler):
                 for entry in created:
                     audit("fleet_quarantine", **entry)
                 answer = {"server_time": now, "leases": leases, "coordinator": identity(),
+                          "signal_ack": signal_receipt(payload["signals"]),
                           **self.server.reportedip(payload["feed_version"])}
             self.respond(200, answer)
         except Denied:
@@ -1010,7 +1045,11 @@ class Probe:
                         self.audit.emit("http_guard_status_unavailable", 4, path=str(path))
                     guard_errors = unavailable
                 response = self.exchange(payload, guards)
-                pending.clear()
+                if (self.coordinator and self.coordinator["protocol"] == PROTOCOL
+                        and SIGNAL_ACK in self.coordinator["capabilities"]):
+                    if response.get("signal_ack") != signal_receipt(pending):
+                        raise ValueError("Fleet Guard did not acknowledge the signal batch")
+                    pending.clear()
                 stamp = response["server_time"]
                 current = int(time.time())
                 rows = response["leases"]
@@ -1035,6 +1074,7 @@ class Probe:
                         else:
                             feed = {}
                         version = incoming
+                pending.clear()
                 try:
                     self.outbox.get_nowait()
                 except Empty:
