@@ -105,7 +105,15 @@ Local GeoIP CSV readers cap each decompressed input at 128 MiB and limit the num
 
 Set `refresh_limits.reputation_changes` to an address change budget for each active CSV feed. Set `refresh_limits.cidr_coverage_percent` to limit the address-space change in each address family for GeoIP and Spamhaus DROP. The coverage comparison measures the address space added or removed as a percentage of the previous coverage. For example, two adjacent IPv4 prefixes that cover exactly the same range as one larger prefix have zero coverage change. An empty or expired previous feed establishes a new baseline.
 
-The bundled ReportedIP, CrowdSec, Spamhaus DROP, DB-IP and AbuseIPDB updaters check the relevant limits before replacing the active file. A rejected update leaves the previous file and its original expiries available across a service restart. Audit output records upstream timestamps or SHA-256 values where available. To validate a manually supplied replacement without publishing it, run `sudo mojatinysec check-feed geo /path/to/candidate.csv.gz` for geographic data or use `check-feed local-csv` for a generic reputation CSV.
+The bundled ReportedIP, CrowdSec, Spamhaus DROP, DB-IP and AbuseIPDB updaters check the relevant limits before replacing the active file. A rejected update leaves the previous file and its original expiries available across a service restart. Rejections include the counts and limit that blocked the change. Audit output records upstream timestamps or SHA-256 values where available. To validate a manually supplied replacement without publishing it, run `sudo mojatinysec check-feed geo /path/to/candidate.csv.gz` for geographic data or use `check-feed local-csv` for a generic reputation CSV.
+
+Add `--report` to see the proposed change against the active file on disk.
+
+```sh
+sudo mojatinysec check-feed local-csv /path/to/candidate.csv --report
+```
+
+The JSON shows the previous and proposed counts, additions, removals, configured limit and candidate overlap with the local `allow` networks. CSV comparisons count active hosts. GeoIP and DROP comparisons count distinct addresses for IPv4 and IPv6 separately, and the limit applies to the sum of additions and removals as a percentage of previous coverage. The local allowlist takes precedence in enforcement. The report still exits with code 1 when the configured budget rejects the candidate. Keep a checksum of the exact candidate when reviewing a manual exception.
 
 A rejected live reload keeps the last accepted in-memory policy. Startup validates the files and establishes its baseline from disk. For feed publishers outside the bundled updaters, use `check-feed` before an atomic replacement so the same limits apply across restarts. After reviewing an exceptional change, use the updater's `--approve-large-change` option or validate the specific candidate with that option before publishing it. Restart the service through the normal rollout workflow to use the approved file as the new live baseline. CrowdSec's download interval still applies.
 

@@ -451,16 +451,16 @@ def dbip_blocks(path, countries):
     return blocks
 
 
-def reputation_entries(path, min_score):
+def reputation_entries(path, min_score, *, now=None):
     if path:
         with feed_file(path, MAX_LOCAL_FEED_BYTES) as file:
-            return parse_reputation(bounded_csv_lines(file, MAX_LOCAL_FEED_BYTES), min_score, str(path))
+            return parse_reputation(bounded_csv_lines(file, MAX_LOCAL_FEED_BYTES), min_score, str(path), now=now)
     return {}
 
 
-def parse_reputation(file, min_score, origin):
+def parse_reputation(file, min_score, origin, *, now=None):
     active = {}
-    now = time.time()
+    now = time.time() if now is None else now
     rows = csv.DictReader(dropwhile(lambda line: line.startswith("#"), file))
     if set(rows.fieldnames or []) != {"ip", "score", "expires_at"}:
         raise ValueError("reputation CSV requires ip,score,expires_at")
@@ -888,7 +888,7 @@ def covers_intervals(cover, wanted):
     return True
 
 
-def coverage_change(previous, candidate):
+def coverage_counts(previous, candidate):
     baseline = merged_intervals(previous)
     desired = merged_intervals(candidate)
     old_size = sum(last - first + 1 for _, first, last in baseline)
@@ -896,14 +896,31 @@ def coverage_change(previous, candidate):
     shared = 0
     left = right = 0
     while left < len(baseline) and right < len(desired):
-        _, a, b = baseline[left]
-        _, c, d = desired[right]
-        shared += max(0, min(b, d) - max(a, c) + 1)
-        if b <= d:
+        old_family, old_start, old_end = baseline[left]
+        new_family, new_start, new_end = desired[right]
+        if old_family == new_family:
+            shared += max(0, min(old_end, new_end) - max(old_start, new_start) + 1)
+        if (old_family, old_end) <= (new_family, new_end):
             left += 1
         else:
             right += 1
-    return old_size, old_size + new_size - 2 * shared
+    return old_size, new_size, shared
+
+
+def feed_delta(previous, candidate, shared, limit, *, percentage=False):
+    added, removed = candidate - shared, previous - shared
+    changed = added + removed
+    report = {"previous": previous, "candidate": candidate, "added": added, "removed": removed, "limit": limit}
+    if percentage:
+        report["change_percent"] = 100 * changed / previous if previous else None
+        report["exceeds_limit"] = bool(limit and previous and 100 * changed > limit * previous)
+    else:
+        report["exceeds_limit"] = bool(limit and previous and changed > limit)
+    return report
+
+
+def host_feed_delta(previous, candidate, limit):
+    return feed_delta(len(previous), len(candidate), len(set(previous).intersection(candidate)), limit)
 
 
 def validate_data_update(config, previous, candidate, now):
@@ -923,14 +940,17 @@ def validate_data_update(config, previous, candidate, now):
 
 
 def check_feed_hosts(label, previous, candidate, limit):
-    if previous and len(set(previous).symmetric_difference(candidate)) > limit:
-        raise ValueError(f"{label} update exceeds the configured address change limit")
+    changes = host_feed_delta(previous, candidate, limit)
+    if changes["exceeds_limit"]:
+        raise ValueError(f"{label} update exceeds the configured address change limit "
+                         f"({changes['added']} added, {changes['removed']} removed, limit {limit})")
 
 
 def check_feed_coverage(label, family, previous, candidate, limit):
-    prior, delta = coverage_change(previous, candidate)
-    if prior and 100 * delta > limit * prior:
-        raise ValueError(f"{label} IPv{family} update exceeds the configured coverage change limit")
+    changes = feed_delta(*coverage_counts(previous, candidate), limit, percentage=True)
+    if changes["exceeds_limit"]:
+        raise ValueError(f"{label} IPv{family} update exceeds the configured coverage change limit "
+                         f"({changes['added']} added, {changes['removed']} removed, limit {limit}% of previous coverage)")
 
 
 def matching_expiry(element, deadline, started, finished, write_delay):
@@ -1934,7 +1954,7 @@ def publish_reputation(config, output, provider, approve):
             check_feed_replacement(config, provider, Path(file.name), approve)
 
 
-def check_feed_replacement(config, provider, candidate, approve):
+def check_feed_replacement(config, provider, candidate, approve, *, report=False):
     if provider in ("geo", "spamhaus-drop"):
         if provider == "geo":
             output = config.geo_path
@@ -1953,11 +1973,17 @@ def check_feed_replacement(config, provider, candidate, approve):
             raise ValueError(f"{provider} is absent from the policy")
         updated = read(candidate)
         limit = config.refresh_limits.get("cidr_coverage_percent")
-        if limit and not approve:
+        if report or (limit and not approve):
             try:
                 prior = read(output)
             except FileNotFoundError:
-                return
+                prior = {4: (), 6: ()}
+            if report:
+                allow = by_family(config.allow)
+                return {f"ipv{family}": {
+                    **feed_delta(*coverage_counts(prior[family], updated[family]), limit, percentage=True),
+                    "allowlist_overlap": coverage_counts(allow[family], updated[family])[2],
+                } for family in (4, 6)}
             for family in (4, 6):
                 check_feed_coverage(provider, family, prior[family], updated[family], limit)
     else:
@@ -1966,13 +1992,21 @@ def check_feed_replacement(config, provider, candidate, approve):
                          "reportedip": (config.reportedip, REPORTEDIP_MIN_SCORE)}[provider]
         if not output:
             raise ValueError(f"{provider} is absent from the policy")
-        updated = reputation_entries(candidate, score)
+        now = time.time()
+        updated = reputation_entries(candidate, score, now=now)
         limit = config.refresh_limits.get("reputation_changes")
-        if limit and not approve:
+        if report or (limit and not approve):
             try:
-                prior = reputation_entries(output, score)
+                prior = reputation_entries(output, score, now=now)
             except FileNotFoundError:
-                return
+                prior = {}
+            if report:
+                allow = {family: range_index(map(network, entries))
+                         for family, entries in by_family(config.allow).items()}
+                return {"hosts": {
+                    **host_feed_delta(prior, updated, limit),
+                    "allowlist_overlap": sum(in_ranges(ip, allow[ip.version]) for ip in updated),
+                }}
             check_feed_hosts(provider, prior, updated, limit)
 
 
@@ -4292,6 +4326,7 @@ def main():
     feed_check.add_argument("provider", choices=("geo", "local-csv", "reportedip", "spamhaus-drop", "crowdsec"))
     feed_check.add_argument("candidate", type=Path)
     feed_check.add_argument("--approve-large-change", action="store_true", help="approve a change beyond local update limits")
+    feed_check.add_argument("--report", action="store_true", help="show the change and local allowlist overlap as JSON")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
     update_cmd.add_argument("provider", choices=("reportedip", "spamhaus-drop", "crowdsec"))
@@ -4397,7 +4432,14 @@ def main():
             return run_policy_engine(args.check)
         config = Config(args.config)
         if args.command == "check-feed":
-            check_feed_replacement(config, args.provider, args.candidate, args.approve_large_change)
+            changes = check_feed_replacement(config, args.provider, args.candidate, args.approve_large_change,
+                                             report=args.report)
+            if args.report:
+                allowed = args.approve_large_change or not any(change["exceeds_limit"] for change in changes.values())
+                print(json.dumps({"provider": args.provider, "allowed": allowed,
+                                  "limit_unit": "percent" if "ipv4" in changes else "hosts",
+                                  "changes": changes}))
+                return int(not allowed)
             audit.emit("feed_candidate_ok", provider=args.provider, large_change_approved=args.approve_large_change)
             return 0
         if args.command == "audit-test":

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Event
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -578,6 +579,60 @@ class FeedStatusTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "address change"):
             sec.validate_data_update(config, baseline, candidate, 100)
         sec.validate_data_update(config, baseline, candidate, 201)
+
+    def test_feed_change_report_explains_a_rejected_host_list_without_publishing(self):
+        config = self.directory / "config.json"
+        output = self.directory / "current.csv"
+        candidate = self.directory / "proposed.csv"
+        now = int(time.time())
+        expiry = now + 3600
+        previous = f"ip,score,expires_at\n192.0.2.1,100,{expiry}\n192.0.2.2,100,{expiry}\n192.0.2.3,100,{now - 10}\n"
+        output.write_text(previous)
+        candidate.write_text(f"ip,score,expires_at\n192.0.2.2,100,{expiry}\n"
+                             f"203.0.113.1,100,{expiry}\n2001:db8:1::1,100,{expiry}\n")
+        config.write_text(json.dumps({"allow": ["203.0.113.0/24", "2001:db8:1::/48"],
+                                      "reputation": {"file": str(output)},
+                                      "refresh_limits": {"reputation_changes": 2}}))
+        command = [sys.executable, str(ROOT / "mojatinysec.py"), "-c", str(config), "check-feed",
+                   "local-csv", str(candidate), "--report"]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["allowed"])
+        self.assertEqual(report["limit_unit"], "hosts")
+        self.assertEqual(report["changes"]["hosts"], {
+            "previous": 2, "candidate": 3, "added": 2, "removed": 1, "limit": 2,
+            "exceeds_limit": True, "allowlist_overlap": 2,
+        })
+        approved = subprocess.run([*command, "--approve-large-change"], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(approved.stdout), {**report, "allowed": True})
+        self.assertEqual(output.read_text(), previous)
+        output.unlink()
+        seeded = subprocess.run(command, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(seeded.stdout)["changes"]["hosts"]["previous"], 0)
+        self.assertFalse(output.exists())
+
+    def test_feed_change_report_counts_distinct_cidr_addresses_per_family(self):
+        previous = self.directory / "current.csv.gz"
+        candidate = self.directory / "proposed.csv.gz"
+        with gzip.open(previous, "wt") as file:
+            file.write("192.0.2.0,192.0.2.255,IT\n2001:db8::,2001:db8::ffff:ffff:ffff:ffff,IT\n")
+        with gzip.open(candidate, "wt") as file:
+            file.write("192.0.2.0,192.0.2.127,IT\n192.0.2.128,192.0.2.255,IT\n"
+                       "198.51.100.0,198.51.100.255,IT\n2001:db8:1::,2001:db8:1:0:ffff:ffff:ffff:ffff,IT\n")
+        config = sec.Config(raw={"geo": {"mode": "deny", "format": "dbip", "countries": ["IT"],
+                                        "database": str(previous)},
+                                 "allow": ["198.51.100.128/25", "2001:db8:1::/80"],
+                                 "refresh_limits": {"cidr_coverage_percent": 100}})
+        changes = sec.check_feed_replacement(config, "geo", candidate, False, report=True)
+        self.assertEqual(changes["ipv4"], {"previous": 256, "candidate": 512, "added": 256, "removed": 0,
+                                          "limit": 100, "change_percent": 100, "exceeds_limit": False,
+                                          "allowlist_overlap": 128})
+        self.assertEqual(changes["ipv6"], {"previous": 2**64, "candidate": 2**64, "added": 2**64, "removed": 2**64,
+                                          "limit": 100, "change_percent": 200, "exceeds_limit": True,
+                                          "allowlist_overlap": 2**48})
+        with self.assertRaisesRegex(ValueError, "geo IPv6 update"):
+            sec.check_feed_replacement(config, "geo", candidate, False)
 
     def test_scheduled_feed_change_preserves_on_disk_baseline_for_restart(self):
         output = self.directory / "reported.csv"
