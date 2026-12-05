@@ -22,11 +22,31 @@ After validating the candidate, use `--install` on a host with a trusted verifie
 
 ```sh
 sudo /usr/local/sbin/mojatinysec-prepare-release --install --tag "$release" --signers "$signers"
-sudo cat /usr/local/share/mojatinysec/last-verified-release.json
+sudo /usr/local/sbin/mojatinysec-prepare-release --verify-installed
 mojatinysec --version
 ```
 
-The record identifies the last successful verified installation and includes its tag, commit and installed build. Compare its `build` with the current `mojatinysec --version` when inspecting a host. For rollback, select the previous trusted tag and commit, then use the same verified installation procedure and the matching deployment configuration. Use the first-install verification procedure on hosts whose verifier predates `--install`.
+The root-only record at `/usr/local/share/mojatinysec/last-verified-release.json` identifies the last successful verified installation. It includes the tag, commit and installed build. Releases with a host file list also record the SHA-256 digests and modes of the stock files placed by `install.sh`. This includes the executable, Python modules, verifier, shipped systemd units and updater. The installer uses the same [host file list](../examples/host-install.files) to place those files.
+
+`--verify-installed` compares the recorded contents, permissions and ownership with the files on disk without executing them. It reports changed paths and exits with status 1 for a mismatch or for an older record without the file list. The local result relies on the root-owned record from the verified installation. Review local policy, optional files installed separately, systemd overrides and the running service through the upgrade workflow.
+
+For rollback, select the previous trusted tag and commit and use the same verified installation procedure and matching deployment configuration. An installation that fails verification leaves the previous successful record in place. Use the older-verifier procedure when your installed helper can prepare a release. Use the first-install verification procedure when the helper is unavailable.
+
+### Upgrade from an older verifier
+
+If the trusted verifier can prepare a release but predates `--verify-installed`, prepare the candidate in a private directory from a root login shell. Use the verifier inside the verified source to install the candidate and create the file inventory record. Pass the same expected tag, signers file and full commit ID, when available, to both steps.
+
+```sh
+(
+  set -eu
+  stage=$(mktemp -d /tmp/mojatinysec-bootstrap.XXXXXX)
+  trap 'rm -rf -- "$stage"' EXIT
+  deployment=$(/usr/local/sbin/mojatinysec-prepare-release \
+    --tag "$release" --signers "$signers" --directory "$stage")
+  "$deployment/source/examples/prepare-release" --install --tag "$release" --signers "$signers"
+)
+sudo /usr/local/sbin/mojatinysec-prepare-release --verify-installed
+```
 
 ## Verify the first signed installation
 
@@ -60,7 +80,7 @@ If the trusted verifier is unavailable, use system Git in a clean login shell. C
 )
 ```
 
-Record the printed tag and commit. For a first native installation, perform verification in a root login shell and run `./install.sh` from the generated private `source/` directory. For Compose, use the prepared source with the deployment settings described above. The host installer makes the verifier available for subsequent upgrades.
+Record the printed tag and commit. For a first native installation, perform verification in a root login shell. If the verifier in the prepared source supports host file verification, use its `--install` mode with the verified tag, commit and signers file. Otherwise run `./install.sh` from the generated private `source/` directory and retain the recorded tag and commit. For Compose, use the prepared source with the deployment settings described above. The host installer makes the verifier available for subsequent upgrades.
 
 ## Sign a release
 

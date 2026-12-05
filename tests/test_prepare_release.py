@@ -116,8 +116,8 @@ class PrepareReleaseTests(unittest.TestCase):
         install = runpy.run_path(PREPARE)["install_release"]
         args = argparse.Namespace(tag="v1.2.4", signers=self.signers, source=str(self.repo),
                                   commit=self.other_commit, directory=None)
-        with patch("os.geteuid", return_value=0), patch.dict(install.__globals__, {
-            "INSTALLED_COMMAND": command, "RELEASE_RECORD": record,
+        with patch.dict(install.__globals__, {
+            "INSTALLED_COMMAND": command, "RELEASE_RECORD": record, "require_root": lambda _: None,
         }):
             with self.assertRaisesRegex(ValueError, "expected commit"):
                 install(args)
@@ -125,10 +125,59 @@ class PrepareReleaseTests(unittest.TestCase):
             self.assertFalse(record.exists())
             args.commit = commit
             self.assertEqual(install(args), record)
+            self.assertEqual(install.__globals__["verify_installed"]()["state"], "unverified")
 
         self.assertEqual(json.loads(record.read_text()), {"tag": "v1.2.4", "commit": commit, "build": version})
         self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
         self.assertFalse(args.directory.exists())
+
+    def test_verifies_stock_files_and_keeps_previous_record_after_a_mismatch(self):
+        executable = self.root / "installed"
+        timer = self.root / "example.timer"
+        record = self.root / "share" / "last-verified-release.json"
+        examples = self.repo / "examples"
+        examples.mkdir()
+        (examples / "host-install.files").write_text(
+            f"0755 mojatinysec.py {executable}\n0644 example.timer {timer}\n")
+        (self.repo / "mojatinysec.py").write_text("#!/usr/bin/python3\nprint('MojaTinySec fixture')\n")
+        (self.repo / "example.timer").write_text("[Timer]\nOnCalendar=daily\n")
+        installer = self.repo / "install.sh"
+        installer.write_text(f"#!/bin/sh\nset -eu\ninstall -m 0755 mojatinysec.py {shlex.quote(str(executable))}\n"
+                             f"install -m 0644 example.timer {shlex.quote(str(timer))}\n")
+        self.git("add", "examples/host-install.files", "install.sh", "mojatinysec.py", "example.timer")
+        self.git("commit", "-m", "signed fixture with a host file list")
+        signing = ("-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key}", "tag", "-s")
+        self.git(*signing, "v1.2.4", "-m", "host file verification fixture")
+        with installer.open("a") as script:
+            script.write(f"echo 'changed timer' > {shlex.quote(str(timer))}\n")
+        self.git("commit", "-am", "fixture installer produces a different timer")
+        self.git(*signing, "v1.2.5", "-m", "timer mismatch fixture")
+
+        install = runpy.run_path(PREPARE)["install_release"]
+        verify_installed = install.__globals__["verify_installed"]
+        settings = {"INSTALLED_COMMAND": executable, "RELEASE_RECORD": record,
+                    "INSTALL_DIRS": {self.root}, "require_root": lambda _: None}
+        args = argparse.Namespace(tag="v1.2.4", signers=self.signers, source=str(self.repo), commit=None, directory=None)
+        with patch.dict(install.__globals__, settings):
+            install(args)
+            first = record.read_bytes()
+            report = verify_installed()
+            self.assertEqual((report["state"], report["files_checked"]), ("verified", 2))
+            self.assertEqual(report["issues"], {})
+
+            timer.chmod(0o755)
+            self.assertEqual(verify_installed()["issues"], {str(timer): ["mode differs"]})
+            timer.chmod(0o644)
+            marker = self.root / "unexpected-execution"
+            executable.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n")
+            self.assertEqual(verify_installed()["issues"], {str(executable): ["sha256 differs"]})
+            self.assertFalse(marker.exists())
+
+            args.tag = "v1.2.5"
+            with self.assertRaisesRegex(ValueError, "installed files do not match the verified source"):
+                install(args)
+            self.assertEqual(record.read_bytes(), first)
+            self.assertEqual(verify_installed()["issues"], {str(timer): ["sha256 differs"]})
 
     def test_rejects_unsigned_untrusted_and_mismatched_tags(self):
         self.git("tag", "v2-lightweight")
