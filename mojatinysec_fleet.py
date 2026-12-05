@@ -1264,10 +1264,11 @@ class SnapshotBudget:
         limits = self.limits
         if len(leases) > limits["max_quarantines"]:
             raise ValueError("quarantine count exceeds the local limit")
+        latest_expiry = min(server_time, now) + limits["max_quarantine_ttl"]
         first_seen = {}
         changed = 0
         for ip, expires in leases.items():
-            if expires > server_time + limits["max_quarantine_ttl"]:
+            if expires > latest_expiry:
                 raise ValueError("quarantine TTL exceeds the local limit")
             previous = self.leases.get(ip, 0)
             started = self.first_seen[ip] if previous > now else now

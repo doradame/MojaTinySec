@@ -131,7 +131,7 @@ Upgraded probes limit the remote policy they accept, including when a legacy coo
 | `max_reportedip_ips` | 200,000 addresses |
 | `max_reportedip_changes` | 20,000 changed addresses when replacing a feed that still has active entries |
 
-If a snapshot exceeds a limit, review the `fleet_snapshot_rejected` audit event. The previous accepted entries keep their original expiries, and the other remote snapshot can still be accepted. Local policy and trusted exemptions continue to apply. Tune limits using the existing fleet's size and turnover before rolling out to enforcing probes.
+The TTL limit uses the earlier of the probe's clock and the coordinator timestamp. If a snapshot exceeds a limit, review the `fleet_snapshot_rejected` audit event. The previous accepted entries keep their original expiries, and the other remote snapshot can still be accepted. Local policy and trusted exemptions continue to apply. Tune limits using the existing fleet's size and turnover before rolling out to enforcing probes.
 
 Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token and retract its active quarantines. Use `fleet release IP` to end a specific quarantine and clear its recorded votes. Connected probes reconcile with the coordinator on their next sync. Keep abandoned local probe credentials protected until removed.
 

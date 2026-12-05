@@ -43,6 +43,12 @@ A separate run replaced the five original-payload fixtures with active clients f
 
 The Debian 13.8 run with the current Compose smoke test completed TOTP enrollment with the one-time code from an actual Authelia verification email. The test substitutes a loopback SMTP receiver for Resend inside Authelia's network namespace. It verifies authenticated delivery over implicit TLS with a locally trusted certificate and checks the synthetic SMTP sender and recipient. With the receiver stopped, the existing admin could sign in before and after restarting Authelia. All 30 probe syncs succeeded, with a maximum sync time of 2.02 seconds. [Compose smoke test](../tests/fleet-compose-smoke.py)
 
+## Fleet quorum and local limits
+
+On Debian 13.8, a TLS-verified coordinator and an installed systemd probe used two fixture voters with independently provisioned Ed25519 keys. A legacy-format quarantine from those voters stayed out of the signed probe's nftables set. One trusted vote plus an observer's vote did not create a quarantine. Two signed quarantines reached the probe's set, and HTTP requests confirmed the local allowlist took precedence for the exempt address.
+
+The coordinator then issued a third signed quarantine. The probe reported that its local count limit of two had been exceeded and kept the previously accepted deadlines. The client associated with the third quarantine remained reachable. After the coordinator stopped, the accepted quarantine remained effective until its original 55-second lease ended. The probe stayed on the same systemd process, and the separately imposed local ban still blocked its client. All test HTTP traffic used a private veth with no default route.
+
 ## Graylog ingestion and outage recovery
 
 The Debian 13.8 lab used Graylog Open 7.2.3 with OpenSearch 2.19.6. A GELF TCP input required client certificates. The fixture negotiated TLS 1.3 with its certificate and Graylog rejected a connection without a client certificate. The native Fleet Guard coordinator's verification marker, startup event and probe enrollment event appeared in Graylog with the expected sender and component. The enrolled test probe also synced over verified HTTPS. A mismatched collector hostname produced a local TLS error and the marker did not appear in Graylog. A separate GELF UDP input indexed verification markers from both the instance and the coordinator.

@@ -344,6 +344,16 @@ class FleetTests(unittest.TestCase):
             quota.reputation({"1.1.1.1": 2000}, 1001)
         self.assertEqual(quota.reputation({"1.1.1.1": 2000}, 1061), {"1.1.1.1": 2000})
 
+    def test_quarantine_ttl_uses_the_receiving_probes_clock(self):
+        quota = fleet.SnapshotBudget({"max_quarantine_ttl": 60})
+        original = {"8.8.8.8": 1060}
+        self.assertEqual(quota.quarantine(original, 1000, 1000, 0), original)
+        with self.assertRaisesRegex(ValueError, "TTL"):
+            quota.quarantine({"8.8.8.8": 1090}, 1030, 1001, 1)
+        self.assertEqual(quota.leases, original)
+        at_receiver_limit = {"8.8.8.8": 1061}
+        self.assertEqual(quota.quarantine(at_receiver_limit, 1030, 1001, 1), at_receiver_limit)
+
     def test_sources_must_be_public_exact_addresses_within_window(self):
         _, a = self.enroll("alpha")
         _, b = self.enroll("beta")
