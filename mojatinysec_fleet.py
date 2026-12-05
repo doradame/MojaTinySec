@@ -390,6 +390,7 @@ def ensure_history(db):
     db.execute("CREATE TABLE IF NOT EXISTS http_guard_reports (probe TEXT PRIMARY KEY, guards TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS probe_info_reports (probe TEXT PRIMARY KEY, info TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS probe_vote_blocks (probe TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE IF NOT EXISTS probe_vote_since (probe TEXT PRIMARY KEY, granted INTEGER NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS signal_attestations (probe TEXT NOT NULL, ip TEXT NOT NULL, "
                "seen INTEGER NOT NULL, signature TEXT NOT NULL, PRIMARY KEY (probe,ip)) WITHOUT ROWID")
     db.execute("CREATE INDEX IF NOT EXISTS signal_attestations_seen ON signal_attestations (seen)")
@@ -516,15 +517,17 @@ def withdraw_votes(db, probe, now, reason):
 
 
 def set_vote_permission(path, probe, allowed, now=None):
-    now = int(time.time()) if now is None else now
     with database(path) as db:
         db.execute("BEGIN IMMEDIATE")
+        now = int(time.time()) if now is None else now
         ensure_history(db)
         if db.execute("SELECT 1 FROM probes WHERE name=? UNION ALL "
                       "SELECT 1 FROM invites WHERE name=? AND expires>?", (name(probe), probe, now)).fetchone() is None:
             raise ValueError("unknown probe")
         if allowed:
-            db.execute("DELETE FROM probe_vote_blocks WHERE probe=?", (probe,))
+            if db.execute("DELETE FROM probe_vote_blocks WHERE probe=?", (probe,)).rowcount:
+                db.execute("INSERT INTO probe_vote_since VALUES (?,?) ON CONFLICT(probe) DO UPDATE "
+                           "SET granted=MAX(probe_vote_since.granted,excluded.granted)", (probe, now))
             return 0
         db.execute("INSERT OR IGNORE INTO probe_vote_blocks VALUES (?)", (probe,))
         return withdraw_votes(db, probe, now, "voting disabled")
@@ -625,8 +628,11 @@ def sync(path, node_token, payload, now):
         events, guards, info = validated_sync(payload, now)
         db.execute("BEGIN IMMEDIATE")
         probe = authorized_probe(db, digest)
-        if events and db.execute("SELECT 1 FROM probe_vote_blocks WHERE probe=?", (probe,)).fetchone():
-            events = []
+        if events:
+            if db.execute("SELECT 1 FROM probe_vote_blocks WHERE probe=?", (probe,)).fetchone():
+                events = []
+            elif grant := db.execute("SELECT granted FROM probe_vote_since WHERE probe=?", (probe,)).fetchone():
+                events = [event for event in events if event[2] > grant["granted"]]
         db.execute("UPDATE probes SET seen=?, mode=?, applied=? WHERE name=?", (now, payload["mode"], payload["applied"], probe))
         if info is not None:
             db.execute("INSERT INTO probe_info_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET info=excluded.info "
@@ -1322,6 +1328,7 @@ class Probe:
         self.coordinator = None
         self.coordinator_seen = False
         self.signal_ack_required = False
+        self.vote_signature_ack_required = False
         self.retry_extensions_at = 0
         self.legacy_guards = True
         self.inbox = Queue(maxsize=512)
@@ -1363,6 +1370,9 @@ class Probe:
                     extensions["vote_signatures"] = self.quorum_proof.sign(base["signals"])
         elif self.coordinator_seen and self.coordinator is None and self.legacy_guards and guards is not None:
             extensions["http_guards"] = guards
+        signatures = extensions.get("vote_signatures")
+        if signatures:
+            self.vote_signature_ack_required = True
         try:
             response = request(self.url, "/v1/sync", base | extensions, self.secret)
         except RequestRejected as error:
@@ -1374,12 +1384,9 @@ class Probe:
                 self.legacy_guards = False
             self.audit.emit("fleet_optional_sync_rejected", 4, extensions=sorted(extensions))
             signatures = None
-        else:
-            signatures = extensions.get("vote_signatures")
         if not isinstance(response, dict):
             raise ValueError("invalid Fleet Guard sync response")
-        if signatures and response.get("vote_signatures_ack") != signal_receipt(signatures):
-            raise ValueError("Fleet Guard did not acknowledge the vote signatures")
+        signatures_confirmed = bool(signatures and response.get("vote_signatures_ack") == signal_receipt(signatures))
         coordinator = peer_identity(response["coordinator"]) if "coordinator" in response else None
         reports_ack = (coordinator is not None and coordinator["protocol"] == PROTOCOL
                        and SIGNAL_ACK in coordinator["capabilities"])
@@ -1394,7 +1401,7 @@ class Probe:
             self.audit.emit("fleet_coordinator_identified", version=coordinator["version"] if coordinator else None,
                             protocol=coordinator["protocol"] if coordinator else None,
                             capabilities=coordinator["capabilities"] if coordinator else [])
-        return response
+        return response, signatures_confirmed
 
     def warn_snapshot_rejected(self, snapshot, error):
         now = time.monotonic()
@@ -1444,9 +1451,11 @@ class Probe:
                     for path in unavailable - guard_errors:
                         self.audit.emit("http_guard_status_unavailable", 4, path=str(path))
                     guard_errors = unavailable
-                response = self.exchange(payload, guards)
-                if self.signal_ack_required and signals:
-                    if response.get("signal_ack") == signal_receipt(signals):
+                response, signatures_confirmed = self.exchange(payload, guards)
+                receipt_required = self.signal_ack_required or self.vote_signature_ack_required
+                if receipt_required and signals:
+                    if (response.get("signal_ack") == signal_receipt(signals)
+                            and (not self.vote_signature_ack_required or signatures_confirmed)):
                         signals.clear()
                     elif (monotonic := time.monotonic()) >= ack_warning_at:
                         self.audit.emit("fleet_signal_ack_unconfirmed", 4, count=len(signals))
@@ -1499,7 +1508,7 @@ class Probe:
                     except (ValueError, KeyError, TypeError, csv.Error) as error:
                         self.warn_snapshot_rejected("reportedip", error)
                         valid_snapshot = False
-                if valid_snapshot and not self.signal_ack_required:
+                if valid_snapshot and not receipt_required:
                     signals.clear()
                 try:
                     self.outbox.get_nowait()

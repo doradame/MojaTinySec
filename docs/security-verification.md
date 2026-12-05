@@ -63,6 +63,8 @@ The loopback HTTPS test used one origin, one coordinator database and a trusted 
 
 A fresh probe connecting directly to the earlier coordinator retired its vote after accepting the legacy response. Unit tests cover pending-signal expiry, a malformed coordinator identity, and a valid receipt accompanying an invalid snapshot.
 
+A loopback HTTPS run upgraded a database initialized by `8cb20e6` and used the original sync payload against the current coordinator. A suspended observer received receipts for its requests. Its observations stamped before or during the grant's recorded second did not count toward quorum, and a fresh observation did. In a separate round the TLS fixture withheld one signature receipt while sending a valid lease. The signing probe applied the lease, retried the same signed batch, and retired it after receiving both receipts. Unit tests also cover a coordinator downgrade that acknowledges ordinary signals and omits signature support.
+
 ## Split engine privileges and trial recovery
 
 The installed systemd split profile on Debian 13.8 ran the worker with empty effective and bounding capability sets. The firewall broker had only `CAP_NET_ADMIN`. Access checks ran under the same unit settings. The worker read the configured fixture log and was denied access to a root-only fixture file and direct nftables changes. The broker was denied access to the worker-only log. A different UID in the socket group was denied the policy request. The authorized worker's requests for an unsupported operation, an allowlisted address, and an excessive ban duration were rejected.

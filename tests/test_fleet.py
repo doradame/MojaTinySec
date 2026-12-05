@@ -235,12 +235,14 @@ class FleetTests(unittest.TestCase):
         self.send(voter, signal)
         self.assertEqual(self.send(observer, signal, offset=1)[1:], ([], []))
         self.assertEqual(fleet.set_vote_permission(self.state, "observer", True, self.now + 2), 0)
-        self.assertEqual(len(self.send(observer, signal, offset=2)[1]), 1)
-        self.assertEqual(fleet.set_vote_permission(self.state, "observer", False, self.now + 3), 1)
-        self.assertEqual(self.send(observer, signal, offset=4)[1:], ([], []))
-        data = fleet.dashboard_data(self.state, self.now + 4)
+        self.assertEqual(self.send(observer, signal, dict(signal, stamp=self.now + 2), offset=3)[1:], ([], []))
+        self.assertEqual(fleet.set_vote_permission(self.state, "observer", True, self.now + 4), 0)
+        self.assertEqual(len(self.send(observer, dict(signal, stamp=self.now + 3), offset=4)[1]), 1)
+        self.assertEqual(fleet.set_vote_permission(self.state, "observer", False, self.now + 5), 1)
+        self.assertEqual(self.send(observer, signal, offset=6)[1:], ([], []))
+        data = fleet.dashboard_data(self.state, self.now + 6)
         row = next(probe for probe in data["probes"] if probe["name"] == "observer")
-        self.assertEqual(row["seen"], self.now + 4)
+        self.assertEqual(row["seen"], self.now + 6)
         self.assertFalse(row["can_vote"])
         self.assertEqual(data["archived"][0]["reason"], "voting disabled")
 
@@ -303,22 +305,37 @@ class FleetTests(unittest.TestCase):
         key_path = self.path / "alpha.key"
         fleet.generate_vote_key(key_path)
         proof = fleet.QuorumProof({"realm": "test-fleet", "signer": {"probe": "alpha", "key": str(key_path)}})
-        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(), quorum_proof=proof)
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit, quorum_proof=proof)
         probe.signal("8.8.8.8", "probe", self.now)
         requests = []
+        lease_ip = "1.1.1.1"
+        expiry = self.now + 120
+
         def sync(_url, _path, payload, _secret):
             requests.append(json.loads(json.dumps(payload)))
-            response = {"server_time": self.now, "leases": [], "coordinator": fleet.identity(),
+            response = {"server_time": self.now, "leases": [{"ip": lease_ip, "expires": expiry}],
+                        "coordinator": fleet.identity(),
                         "signal_ack": fleet.signal_receipt(payload["signals"])}
-            if len(requests) == 3:
-                probe.close()
-                response["vote_signatures_ack"] = fleet.signal_receipt(payload["vote_signatures"])
+            match len(requests):
+                case 3:
+                    self.assertEqual(probe.outbox.get_nowait(), ({lease_ip: expiry}, {}))
+                    response["coordinator"] = dict(fleet.identity(), capabilities=[fleet.SIGNAL_ACK])
+                case 5:
+                    response["vote_signatures_ack"] = fleet.signal_receipt(payload["vote_signatures"])
+                case 6:
+                    probe.close()
             return response
         with patch.object(fleet, "request", side_effect=sync), patch.object(probe.stopping, "wait"):
             probe.run()
         self.assertEqual(requests[0]["signals"], [])
         self.assertEqual(len(requests[1]["signals"]), 1)
         self.assertEqual(requests[1], requests[2])
+        self.assertEqual(requests[3]["signals"], requests[1]["signals"])
+        self.assertNotIn("vote_signatures", requests[3])
+        self.assertEqual(requests[4], requests[1])
+        self.assertEqual(requests[5]["signals"], [])
+        audit.emit.assert_any_call("fleet_signal_ack_unconfirmed", 4, count=1)
 
     def test_probe_retries_unacknowledged_signals_and_accepts_separate_receipts(self):
         probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock())
@@ -562,6 +579,7 @@ class FleetTests(unittest.TestCase):
             db.execute("DROP TABLE quarantine_history")
             db.execute("DROP TABLE http_guard_reports")
             db.execute("DROP TABLE probe_info_reports")
+            db.execute("DROP TABLE probe_vote_since")
         self.assertTrue(fleet.release(self.state, released["ip"], self.now + 2))
         revoked = dict(released, ip="2606:4700:4700::1111", stamp=self.now + 122)
         self.send(a, revoked, offset=122)
