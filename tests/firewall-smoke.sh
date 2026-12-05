@@ -235,6 +235,7 @@ import json
 import sys
 report = json.load(sys.stdin)
 assert report["rule_verification"] == "expressions", report
+assert report["set_verifier"] == "running", report
 assert any(check["state"] == "matches" for check in report["set_checks"].values()), report
 print("PASS: background verification matched a live nftables set")
 '
@@ -242,6 +243,14 @@ print("PASS: background verification matched a live nftables set")
 kill "$daemon"
 wait "$daemon"
 daemon=
+python3 mojatinysec.py status --json | python3 -c '
+import json
+import sys
+report = json.load(sys.stdin)
+assert report["state"] == "degraded" and report["set_verifier"] == "unavailable", report
+assert report["rules_loaded"] and report["rule_verification"] == "expressions", report
+print("PASS: stopped verifier reported separately from retained firewall rules")
+'
 sed 's/"mode": "deny", "countries": \["FR"\]/"mode": "allow", "countries": ["IT"]/' \
     "$scratch/config.json" > "$scratch/allow.json"
 python3 mojatinysec.py -c "$scratch/allow.json" doctor

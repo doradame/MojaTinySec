@@ -1164,6 +1164,19 @@ def firewall_drift(snapshot, expected, fingerprint=None):
     return issues, replace
 
 
+def set_verifier_state(record):
+    revision = record.get("verification_revision")
+    if not isinstance(revision, str):
+        return "unverified"
+    try:
+        reply = exchange_control({"action": "verification-status"}, timeout=1)
+    except (OSError, ValueError):
+        return "unavailable"
+    if isinstance(reply, dict) and reply.get("ok") is True and reply.get("verification_revision") == revision:
+        return "running"
+    return "unverified"
+
+
 def firewall_status():
     try:
         active = json.loads((RUN_DIR / "active.json").read_text())
@@ -1171,7 +1184,7 @@ def firewall_status():
     except (OSError, ValueError):
         active = {}
     mode = active.get("mode")
-    context = {"policy_mode": mode if mode in ("observe", "enforce") else None}
+    context = {"policy_mode": mode if mode in ("observe", "enforce") else None, "set_verifier": "unverified"}
     if isinstance(active.get("policy_engine"), dict):
         last_contact = active["policy_engine"].get("last_contact")
         status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
@@ -1182,6 +1195,8 @@ def firewall_status():
         return {"state": "degraded", "active": False, "table_present": None, "rules_loaded": None,
                 "rule_verification": "unverified", "set_checks": {},
                 "issues": [f"nftables snapshot unavailable: {error_text(error)}"], "counters": [], **context}
+    if mode == "enforce":
+        context["set_verifier"] = set_verifier_state(active)
     if snapshot is None:
         return {"state": "absent", "active": False, "table_present": False, "rules_loaded": False,
                 "issues": [], "counters": [], **context}
@@ -1203,7 +1218,13 @@ def firewall_status():
         expected_sets = []
     pending_sets = [name for name in expected_sets if name not in set_checks]
     verified = expected is not None and fingerprint and expected_sets and not pending_sets
+    verifier = context["set_verifier"]
+    if verifier == "unavailable":
+        issues.append("firewall set verifier did not respond")
     state = "degraded" if issues else "active" if verified else "unverified"
+    if state == "active" and verifier != "running":
+        state = "unverified"
+        issues.append("live firewall set verification revision unavailable")
     if fingerprint and not expected_sets:
         issues.append("set verification inventory unavailable")
     counters = []
@@ -2206,16 +2227,20 @@ class Control:
                 pass
 
 
-def control_request(**request):
+def exchange_control(request, *, timeout=75):
     payload = json.dumps(request).encode() + b"\n"
     if len(payload) > MAX_CONTROL:
         raise ValueError("trial configuration exceeds 1 MiB")
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(75)
+        connection.settimeout(timeout)
         connection.connect(str(RUN_DIR / "control.sock"))
         connection.sendall(payload)
         with connection.makefile("rb") as response:
-            result = json.loads(response.readline(MAX_LINE))
+            return json.loads(response.readline(MAX_LINE))
+
+
+def control_request(**request):
+    result = exchange_control(request)
     if not result["ok"]:
         raise ValueError(result["detail"])
     print(json.dumps(result, indent=2))
@@ -2278,6 +2303,7 @@ class Runtime:
         self.rule_fingerprint = None
         self.rule_verification_retry_at = 0
         self.rule_check_error = None
+        self.verification_revision = None
         self.set_checks = {}
         self.set_check_index = 0
         self.set_check = None
@@ -2331,7 +2357,11 @@ class Runtime:
                 "rule_check_error": self.rule_check_error}
 
     def write_active_state(self):
-        atomic_json(RUN_DIR / "active.json", self.active_state())
+        # A failed publication must leave the previous on-disk revision unconfirmed.
+        self.verification_revision = None
+        revision = fleet.secrets.token_hex(16)
+        atomic_json(RUN_DIR / "active.json", {**self.active_state(), "verification_revision": revision})
+        self.verification_revision = revision
 
     def publish_active_state(self):
         try:
@@ -2572,6 +2602,8 @@ class Runtime:
 
     def command(self, request):
         action = request["action"]
+        if action == "verification-status":
+            return {"verification_revision": self.verification_revision if self.running else None}
         if action == "trial":
             return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600))
         if action == "unban":

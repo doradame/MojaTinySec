@@ -43,6 +43,10 @@ class FeedStatusTests(unittest.TestCase):
         with patch.object(sec, "RUN_DIR", self.directory):
             runtime.store = sec.BanStore()
         self.addCleanup(runtime.store.db.close)
+        exchange = patch.object(sec, "exchange_control", side_effect=lambda request, **_: {
+            "ok": True, **runtime.command(request)})
+        exchange.start()
+        self.addCleanup(exchange.stop)
         return runtime
 
     def record_set_matches(self, runtime):
@@ -203,6 +207,33 @@ class FeedStatusTests(unittest.TestCase):
             report = sec.firewall_status()
         self.assertEqual(report["state"], "unverified")
         self.assertEqual(report["issues"], ["set verification inventory unavailable"])
+
+    def test_saved_set_checks_require_a_responsive_verifier_for_the_same_revision(self):
+        baseline = self.snapshot(True)
+        runtime = self.runtime_with_store()
+        runtime.rule_fingerprint = sec.firewall_expression_digest(baseline)
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot", return_value=baseline):
+            self.record_set_matches(runtime)
+            report = sec.firewall_status()
+            self.assertEqual((report["state"], report["set_verifier"]), ("active", "running"))
+
+            with patch.object(sec, "exchange_control", side_effect=TimeoutError):
+                stalled = sec.firewall_status()
+            self.assertEqual((stalled["state"], stalled["set_verifier"]), ("degraded", "unavailable"))
+            self.assertTrue(stalled["rules_loaded"])
+            self.assertEqual(stalled["set_checks"], report["set_checks"])
+
+            with patch.object(sec, "exchange_control", return_value={"ok": True, "verification_revision": "new"}):
+                changed = sec.firewall_status()
+            self.assertEqual((changed["state"], changed["set_verifier"]), ("unverified", "unverified"))
+
+            with patch.object(sec, "atomic_json", side_effect=OSError("cannot write status")):
+                runtime.publish_active_state()
+            self.assertEqual(sec.firewall_status()["state"], "unverified")
+
+            legacy = runtime.active_state()
+            sec.atomic_json(self.directory / "active.json", legacy)
+            self.assertEqual(sec.firewall_status()["state"], "unverified")
 
     def test_status_reports_an_inaccessible_kernel_snapshot(self):
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(
