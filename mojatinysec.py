@@ -2271,7 +2271,10 @@ class Runtime:
         local_ban = name.startswith(("ban", "trialban"))
         if detail is not None and state != previous:
             self.audit.emit("firewall_set_check_failed", 4, set_name=name, detail=detail)
-        if state in ("contents differ", "expiry differs", "missing") or (state == "definition differs" and not local_ban):
+        if local_ban and state == "definition differs":
+            if state != previous:
+                self.audit.emit("firewall_set_repair_required", 3, set_name=name, reason=state)
+        elif state in ("contents differ", "expiry differs", "missing", "definition differs"):
             try:
                 if local_ban and state == "expiry differs":
                     if not self.repair_ban_expiries(name, repairs):
@@ -2286,6 +2289,8 @@ class Runtime:
             except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
                 if state != previous:
                     self.audit.emit("firewall_set_repair_failed", 3, set_name=name, detail=error_text(error))
+        elif state == "matches" and previous not in (None, "matches"):
+            self.audit.emit("firewall_set_verified", set_name=name, previous=previous)
         self.set_checks[name] = {"state": state, "checked_at": int(time.time())}
         self.publish_active_state()
 

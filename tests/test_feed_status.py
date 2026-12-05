@@ -416,6 +416,33 @@ class FeedStatusTests(unittest.TestCase):
         self.assertIn("firewall_set_check_failed", [event.args[0] for event in runtime.audit.emit.call_args_list])
         apply.assert_not_called()
 
+    def test_ban_set_definition_change_and_recovery_report_once_per_transition(self):
+        runtime = self.runtime_with_store()
+        baseline = self.snapshot(True)
+        runtime.rule_fingerprint = sec.firewall_expression_digest(baseline)
+        expected = [("192.0.2.1", 110)]
+        drift = [{"set": {"name": "ban4", "type": "ipv4_addr", "flags": "timeout", "size": 50}}]
+        state, repairs = sec.kernel_set_status("ban4", expected, drift, 100, 100, preserve_untracked=True)
+        self.assertEqual(state, "definition differs")
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot", return_value=baseline), patch.object(
+                sec, "apply_policy") as apply, patch.object(sec, "nft") as nft:
+            self.record_set_matches(runtime)
+            self.assertEqual(sec.firewall_status()["state"], "active")
+            runtime.apply_set_check("ban4", state, None, repairs)
+            runtime.apply_set_check("ban4", state, None, repairs)
+            report = sec.firewall_status()
+            self.assertEqual(report["state"], "degraded")
+            self.assertIn("ban4 set definition differs", report["issues"])
+            runtime.audit.emit.assert_called_once_with("firewall_set_repair_required", 3, set_name="ban4", reason=state)
+
+            runtime.audit.emit.reset_mock()
+            runtime.apply_set_check("ban4", "matches", None)
+            runtime.apply_set_check("ban4", "matches", None)
+            self.assertEqual(sec.firewall_status()["state"], "active")
+            runtime.audit.emit.assert_called_once_with("firewall_set_verified", set_name="ban4", previous=state)
+            apply.assert_not_called()
+            nft.assert_not_called()
+
     def test_shutdown_stops_an_in_flight_set_reader(self):
         started = Event()
         start_process = subprocess.Popen
