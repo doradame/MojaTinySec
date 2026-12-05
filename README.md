@@ -8,7 +8,7 @@ Start by observing your traffic. Preview a proposed policy against recent logs, 
 
 **Publish Lock** is an opt-in default-deny policy for Docker bridge publications that use forwarded DNAT. Keep the host ports you approve and block new TCP or UDP publications in scope from their first packet. [Set up Publish Lock](docs/operations.md#publish-lock)
 
-> **Status:** Early development. Local tests cover log parsing, policy decisions, GELF output, and trial recovery with a simulated firewall. End-to-end enforcement with nftables, systemd, and real Docker networking still needs verification on a VPS. Start in observation mode on a test host.
+> **Early field experience.** MojaTinySec has been running on real VPSs with live traffic for a few days. So far, it appears to be working as expected in the setups we've tried. We're continuing to validate more deployment configurations. Start in observation mode on your own host.
 
 ## Quick start
 
