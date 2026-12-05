@@ -8,6 +8,9 @@ import json
 from pathlib import Path
 from queue import Empty
 import secrets
+import socket
+import subprocess
+import sys
 import tempfile
 from threading import Thread
 import time
@@ -39,6 +42,59 @@ class FleetTests(unittest.TestCase):
     def send(self, probe, *signals, offset=0):
         return fleet.sync(self.state, probe, {"signals": list(signals), "feed_version": None,
                                               "mode": "observe", "applied": 0}, self.now + offset)
+
+    def test_graylog_marker_from_instance_and_coordinator_cli(self):
+        config = self.path / "instance.json"
+        audit_path = self.path / "audit.json"
+        self.assertEqual(sec.fleet_audit_settings(self.state), {})
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(3)
+            for path, args, component in (
+                (config, ["-c", str(config)], "instance"),
+                (audit_path, ["fleet", "--state", str(self.state)], "fleet_coordinator"),
+            ):
+                path.write_text(json.dumps({"graylog": {"host": "127.0.0.1", "port": receiver.getsockname()[1],
+                                                       "source": component}}))
+                path.chmod(0o600)
+                command = [sys.executable, sec.__file__, *args, "audit-test", "example-id"]
+                result = subprocess.run(command, capture_output=True, check=True, timeout=9)
+                self.assertEqual(json.loads(result.stdout)["event"], "graylog_test")
+                payload = json.loads(receiver.recv(2048))
+                self.assertEqual(payload["host"], component)
+                self.assertEqual(payload["_component"], component)
+                self.assertEqual(payload["_verification_id"], "example-id")
+            audit_path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "0600"):
+                sec.fleet_audit_settings(self.state)
+
+    def test_coordinator_forwards_enrollment_without_credentials(self):
+        _, invite = fleet.decode_invite(fleet.create_invite(self.state, "node"))
+        probe_token = secrets.token_urlsafe(32)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(3)
+            audit = sec.Audit({"host": "127.0.0.1", "port": receiver.getsockname()[1]},
+                              component="fleet_coordinator")
+            self.addCleanup(audit.close)
+            with fleet.Coordinator(0, self.state, emit=audit.emit) as server:
+                body = json.dumps({"invite": invite, "token": probe_token})
+                request = Thread(target=server.handle_request, daemon=True)
+                request.start()
+                with contextlib.redirect_stdout(io.StringIO()) as local:
+                    with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
+                        client.request("POST", "/v1/join", body, {"Content-Type": "application/json"})
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.loads(response.read()), {"probe": "node"})
+                request.join(timeout=2)
+            message = receiver.recv(2048).decode()
+            payload = json.loads(message)
+            self.assertEqual(payload["_event"], "fleet_join")
+            self.assertEqual(payload["_probe"], "node")
+            for credential in (invite, probe_token):
+                self.assertNotIn(credential, message)
+                self.assertNotIn(credential, local.getvalue())
 
     def test_invite_is_expiring_and_reserved_after_first_use(self):
         invitation, probe = self.enroll("alpha")

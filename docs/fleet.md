@@ -80,6 +80,25 @@ mojatinysec fleet --state "$state" serve --bind 127.0.0.1 --port 8878 --reported
 
 For a persistent deployment, use a fixed private state directory and supervise the command as an unprivileged service. Forward `/`, `/v1/join` and `/v1/sync` to the loopback listener. Preserve `Authorization`, cap request bodies at 32 KiB, and avoid logging Authorization headers or request bodies. Let the proxy handle the certificate and TLS policy. The CLI accepts `--tls-cert` and `--tls-key` for a direct TLS listener on any selected IP and port.
 
+## Forward coordinator audit to Graylog
+
+The coordinator writes JSON audit events to its local service log. To enable direct GELF forwarding, place an `audit.json` file next to the SQLite state database. Both Compose profiles mount this directory at `/var/lib/mojatinysec-fleet`. On the host, use the active `FLEET_STATE_DIR` and make the file readable by the coordinator with owner and group `10001:10001` and mode `0600`. A native coordinator can select a different file with `mojatinysec fleet --audit-config /etc/mojatinysec/fleet-audit.json serve ...`.
+
+```json
+{
+  "graylog": {
+    "host": "graylog.example.net",
+    "port": 12201,
+    "transport": "tls",
+    "source": "fleet-prod"
+  }
+}
+```
+
+Use the same [TLS and client certificate settings as for an instance](operations.md#graylog). Certificate paths must be readable inside the coordinator runtime. With Compose, mount certificate material read-only or put it in a protected subdirectory of the state mount. Keep the audit file and credentials outside the source checkout. Without an audit file, the coordinator uses local logging.
+
+With the deployed Compose profile and its usual options, run `docker compose -f fleet.sso.compose.yml exec coordinator audit-test fleet-prod-check`. For a native coordinator, use `mojatinysec fleet --state /path/to/fleet.sqlite3 audit-test fleet-prod-check` with the same audit config option as the service, if applicable. Confirm `event:graylog_test AND verification_id:"fleet-prod-check"` in Graylog. Restart the coordinator to load the file and verify `fleet_coordinator_started` and a fresh probe sync. Coordinator messages include `component:fleet_coordinator` and report enrollments, quarantines and witness names, administrative changes, and refresh activity.
+
 ## Enroll one probe
 
 1. Install MojaTinySec and prepare its local ingress rules and log sources first. Choose existing rule names suitable for correlation, such as a repeated authentication attack or a path that your application never serves.

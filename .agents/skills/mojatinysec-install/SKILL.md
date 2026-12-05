@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, and Fleet Guard coordinators or probes, including Authelia and Resend.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, and Fleet Guard coordinators or probes, including Authelia and Resend.
 ---
 
 # Install MojaTinySec
@@ -9,6 +9,8 @@ description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or U
 Use the MojaTinySec checkout containing `install.sh`, `mojatinysec.py`, and `examples/config.json`. Read the [quick start](../../../README.md) for installation, the [logging guide](../../../docs/logging.md) for the selected proxy, and the [operations guide](../../../docs/operations.md) for a live trial or rollback.
 
 For a request to check for updates, install them, or demonstrate new features, follow [Upgrade an existing deployment](references/upgrade.md). It covers both the host service and Fleet Guard, and links to the workflows for new capabilities.
+
+When the operator provides Graylog input details, follow [Configure Graylog for instances and Fleet Guard](references/graylog.md) on the requested targets.
 
 ## Inspect the target
 

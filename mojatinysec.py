@@ -161,6 +161,27 @@ def absolute(value):
     return Path(value)
 
 
+def graylog_settings(raw):
+    log = settings(raw, "host port source transport ca_file server_name client_cert client_key")
+    if not log:
+        return log
+    strings([log["host"]])
+    integer(log.get("port", 12201), 1, 65535)
+    if "source" in log:
+        strings([log["source"]])
+    transport = choice(log.get("transport", "udp"), "udp", "tls")
+    tls_fields = log.keys() & {"ca_file", "server_name", "client_cert", "client_key"}
+    if transport == "udp" and tls_fields:
+        raise ValueError("Graylog TLS settings require graylog.transport: tls")
+    for name in tls_fields - {"server_name"}:
+        absolute(log[name])
+    if "server_name" in tls_fields:
+        strings([log["server_name"]])
+    if ("client_cert" in tls_fields) != ("client_key" in tls_fields):
+        raise ValueError("Graylog client authentication requires both certificate and key")
+    return log
+
+
 def normalized_path(value):
     path = unquote(value.split("?", 1)[0])
     if not path.startswith("/"):
@@ -287,20 +308,7 @@ class Config:
         if len(set(feed_paths)) != len(feed_paths) or self.geo_path in feed_paths:
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
-        self.graylog = settings(config.get("graylog", {}), "host port transport ca_file server_name client_cert client_key")
-        if self.graylog:
-            strings([self.graylog["host"]])
-            integer(self.graylog.get("port", 12201), 1, 65535)
-            transport = choice(self.graylog.get("transport", "udp"), "udp", "tls")
-            tls_fields = self.graylog.keys() & {"ca_file", "server_name", "client_cert", "client_key"}
-            if transport == "udp" and tls_fields:
-                raise ValueError("Graylog TLS settings require graylog.transport: tls")
-            for name in tls_fields - {"server_name"}:
-                absolute(self.graylog[name])
-            if "server_name" in tls_fields:
-                strings([self.graylog["server_name"]])
-            if ("client_cert" in tls_fields) != ("client_key" in tls_fields):
-                raise ValueError("Graylog client authentication requires both certificate and key")
+        self.graylog = graylog_settings(config.get("graylog", {}))
         options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
@@ -987,9 +995,10 @@ def print_firewall_status(report):
 
 
 class Audit:
-    def __init__(self, graylog):
+    def __init__(self, graylog, *, component=None):
         self.graylog = graylog
-        self.hostname = socket.gethostname()
+        self.hostname = graylog.get("source") or socket.gethostname()
+        self.component = component
         self.outbox = Queue(maxsize=1024) if graylog else None
         self.output_lock = Lock()
         self.worker = None
@@ -1000,6 +1009,8 @@ class Audit:
             self.worker.start()
 
     def emit(self, event, level=6, **fields):
+        if self.component:
+            fields["component"] = self.component
         stamp = self.local(event, level, fields)
         if self.outbox is not None:
             payload = {"version": "1.1", "host": self.hostname, "timestamp": stamp,
@@ -1084,13 +1095,13 @@ class Audit:
         if remote is not None:
             remote.close()
 
-    def close(self):
+    def close(self, timeout=0.25):
         if self.outbox is not None:
             try:
                 self.outbox.put_nowait(None)
             except Full:
                 return
-            self.worker.join(timeout=0.25)
+            self.worker.join(timeout=timeout)
 
     def local(self, event, level, fields):
         stamp = time.time()
@@ -3072,6 +3083,28 @@ def fleet_feed_worker(path, audit):
         time.sleep(3600)
 
 
+def fleet_audit_settings(state, path=None):
+    try:
+        raw = json.loads(fleet.read_secret(path or state.with_name("audit.json")))
+    except FileNotFoundError:
+        if path is not None:
+            raise
+        return {}
+    return graylog_settings(settings(raw, "graylog").get("graylog", {}))
+
+
+def audit_test(audit, verification_id):
+    if not audit.graylog:
+        raise ValueError("Graylog forwarding is not configured")
+    audit.emit("graylog_test", verification_id=verification_id)
+    return 0
+
+
+def audit_test_argument(commands):
+    command = commands.add_parser("audit-test", help="send a verification marker to the configured Graylog input")
+    command.add_argument("verification_id", type=lambda value: strings([value], IDENTIFIER)[0])
+
+
 def fleet_command(args, audit):
     state = args.state
     if args.fleet_action == "join":
@@ -3090,7 +3123,9 @@ def fleet_command(args, audit):
 
         on_ready = ready if args.reportedip or os.environ.get("FLEET_REPORTEDIP") == "1" else None
         fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
-                    dashboard_auth=args.dashboard_auth)
+                    dashboard_auth=args.dashboard_auth, emit=audit.emit)
+    elif args.fleet_action == "audit-test":
+        return audit_test(audit, args.verification_id)
     elif args.fleet_action == "invite":
         invite = fleet.create_invite(state, args.name, observer=args.observer)
         audit.emit("fleet_invite_created", probe=args.name, lifetime=fleet.INVITE_LIFETIME)
@@ -3116,7 +3151,9 @@ def fleet_arguments(commands):
     command = commands.add_parser("fleet", help="coordinate private security probes")
     command.add_argument("--version", action="version", version=f"MojaTinySec {fleet.VERSION}")
     command.add_argument("--state", type=absolute, default=fleet.STATE, help="coordinator database")
+    command.add_argument("--audit-config", type=absolute, help="private audit JSON (default: audit.json beside the database)")
     actions = command.add_subparsers(dest="fleet_action", required=True)
+    audit_test_argument(actions)
     initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
     initialize.add_argument("--url", default=os.environ.get("FLEET_PUBLIC_URL"),
                             help="public HTTPS URL using the certificate FQDN")
@@ -3259,6 +3296,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     fleet_arguments(commands)
     http_guard_arguments(commands)
+    audit_test_argument(commands)
     commands.add_parser("check", help="validate configuration and local data")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
@@ -3305,6 +3343,8 @@ def main():
     audit = Audit({})
     try:
         if args.command == "fleet":
+            if args.fleet_action != "join":
+                audit = Audit(fleet_audit_settings(args.state, args.audit_config), component="fleet_coordinator")
             return fleet_command(args, audit)
         if args.command == "http-guard":
             return http_guard_command(args, audit)
@@ -3354,6 +3394,9 @@ def main():
                 control_request(action=args.command)
             return 0
         config = Config(args.config)
+        if args.command == "audit-test":
+            audit = Audit(config.graylog, component="instance")
+            return audit_test(audit, args.verification_id)
         if args.command == "update-reputation":
             if any(path and path.resolve() == Path(args.config).resolve() for path in config.reputation_paths):
                 raise ValueError("a reputation file cannot be the configuration file")
@@ -3391,7 +3434,7 @@ def main():
                       file=sys.stderr, flush=True)
             return doctor(config, data, audit)
         elif args.command == "run":
-            audit = Audit(config.graylog)
+            audit = Audit(config.graylog, component="instance")
             if config.mode == "enforce" or os.environ.get("NOTIFY_SOCKET"):
                 with service_lock():
                     Runtime(config, audit).run()
@@ -3413,7 +3456,8 @@ def main():
         audit.emit("error", 3, detail=error_text(error))
         return 1
     finally:
-        audit.close()
+        fleet_admin = args.command == "fleet" and args.fleet_action not in ("serve", "join")
+        audit.close(timeout=7 if fleet_admin or args.command == "audit-test" else 0.25)
     return 0
 
 

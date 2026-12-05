@@ -107,9 +107,13 @@ The service checks the contents and definition of one MojaTinySec set every five
 
 `explain` checks nftables set membership and looks for matching MojaTinySec records in the past seven days of available journal history. Kernel and journal permissions are independent. A missing trigger can mean that the matching audit event is outside retention or that the kernel ban outlived the available journal.
 
-For Graylog, create a GELF UDP input and set `graylog.host` and optionally `graylog.port` (default 12201). While sending events, MojaTinySec refreshes the hostname resolution every five minutes. If a refresh fails, it retries after 30 seconds and keeps using the last known address while that socket is usable. The local log remains available independently of the UDP destination. GELF UDP is best effort. [Graylog GELF documentation](https://go2docs.graylog.org/1380099/getting_in_log_data/gelf.html)
+### Graylog
+
+For a GELF UDP input, use `graylog.host` and optionally `graylog.port` (default 12201) in the instance configuration. While sending events, MojaTinySec refreshes the hostname resolution every five minutes. If a refresh fails, it retries after 30 seconds and keeps using the last known address while that socket is usable. The local log remains available independently of the UDP destination. GELF UDP is best effort. [Graylog GELF documentation](https://go2docs.graylog.org/current/getting_in_log_data/gelf_format.html)
 
 For direct encrypted forwarding, enable TLS on a GELF TCP input and set `graylog.transport` to `tls`. The client checks the collector's certificate and hostname. It uses the system trust store or the optional absolute `ca_file` path. Set `server_name` when the address used to connect differs from the name on the certificate. For mutual TLS, give it both `client_cert` and `client_key` as absolute paths and protect the private key. TLS failures keep the audit log available in journald and appear as `graylog_tls_unavailable`. Use a journal shipper for durable remote delivery. [Graylog GELF format](https://go2docs.graylog.org/current/getting_in_log_data/gelf_format.html) · [Graylog inputs](https://go2docs.graylog.org/current/getting_in_log_data/inputs.htm)
+
+`graylog.source` sets the Graylog source label. It defaults to the machine hostname. After validating the JSON, run `sudo mojatinysec -c /etc/mojatinysec/config.json audit-test node-01-check` and look for `event:graylog_test AND verification_id:"node-01-check"` in Graylog. Confirm delivery there before relying on the input. Restart the instance to read the new configuration and confirm subsequent audit events arrive. Fleet Guard uses the same block in a separate audit file. [Coordinator setup](fleet.md#forward-coordinator-audit-to-graylog)
 
 ## Troubleshoot
 

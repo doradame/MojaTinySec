@@ -688,7 +688,7 @@ class Coordinator(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, port, path, bind="127.0.0.1", tls=None, dashboard_auth="basic"):
+    def __init__(self, port, path, bind="127.0.0.1", tls=None, dashboard_auth="basic", *, emit=None):
         interface = ipaddress.ip_address(bind)
         if not interface.is_loopback and tls is None:
             raise ValueError("native TLS is required when binding Fleet Guard outside loopback")
@@ -701,6 +701,7 @@ class Coordinator(ThreadingHTTPServer):
         self.path = path
         self.tls = tls
         self.dashboard_auth = dashboard_auth
+        self.emit = emit or audit
         self.slots = BoundedSemaphore(MAX_CONNECTIONS)
         self.peer_lock = Lock()
         self.peers = Counter()
@@ -891,12 +892,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload, dict) or set(payload) != {"invite", "token"}:
                     raise ValueError
                 probe = redeem(self.server.path, payload["invite"], payload["token"], now)
-                audit("fleet_join", probe=probe)
+                self.server.emit("fleet_join", probe=probe)
                 answer = {"probe": probe}
             else:
                 probe, leases, created = sync(self.server.path, node_token, payload, now)
                 for entry in created:
-                    audit("fleet_quarantine", **entry)
+                    evidence = entry["evidence"]
+                    self.server.emit("fleet_quarantine", **entry, witness_count=len(evidence),
+                                     witnesses=",".join(item["probe"] for item in evidence))
                 answer = {"server_time": now, "leases": leases, "coordinator": identity(),
                           "signal_ack": signal_receipt(payload["signals"]),
                           **self.server.reportedip(payload["feed_version"])}
@@ -911,7 +914,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(503, {"error": "coordinator unavailable"})
 
 
-def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic"):
+def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None):
     if bool(cert) != bool(key):
         raise ValueError("provide both --tls-cert and --tls-key")
     tls = None
@@ -923,9 +926,9 @@ def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic"):
         db.execute("BEGIN IMMEDIATE")
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
         ensure_history(db)
-    with Coordinator(port, path, bind, tls, dashboard_auth) as server:
-        audit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls), dashboard_auth=dashboard_auth,
-              **identity())
+    with Coordinator(port, path, bind, tls, dashboard_auth, emit=emit) as server:
+        server.emit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls),
+                    dashboard_auth=dashboard_auth, **identity())
         if on_ready:
             on_ready()
         server.serve_forever()
