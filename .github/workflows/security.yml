@@ -72,7 +72,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      TRIVY_IMAGE: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+      TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -105,14 +105,14 @@ jobs:
           for service in coordinator gateway authelia; do
             docker run --rm --mount "type=bind,source=$GITHUB_WORKSPACE/artifacts,target=/images,readonly" \
               --mount "type=volume,source=mojatinysec-trivy-cache,target=/root/.cache/trivy" \
-              "$TRIVY_IMAGE" image --input "/images/$service.tar" --format cyclonedx \
+              "$TRIVY_IMAGE" image --input "/images/$service.tar" --format cyclonedx --no-progress --skip-version-check \
               > "artifacts/$service.cdx.json"
           done
           result=0
           for service in coordinator gateway authelia; do
             docker run --rm --mount "type=bind,source=$GITHUB_WORKSPACE/artifacts,target=/images,readonly" \
               --mount "type=volume,source=mojatinysec-trivy-cache,target=/root/.cache/trivy" \
-              "$TRIVY_IMAGE" image --input "/images/$service.tar" --scanners vuln \
+              "$TRIVY_IMAGE" image --input "/images/$service.tar" --scanners vuln --no-progress --skip-version-check \
               --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 || result=1
           done
           exit "$result"
