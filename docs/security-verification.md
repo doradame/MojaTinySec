@@ -77,6 +77,14 @@ An amd64 Debian 13.8 VM used Docker 26.1.5, BuildKit and Compose 2.26.1 to build
 
 Local static checks on `f6fd726` found no medium or high Bandit findings in the production Python files and release verifier. Gitleaks scanned all 79 tracked commits in the same checkout and reported no secrets. [Security workflow](../.github/workflows/security.yml)
 
+## Release candidate checks
+
+The `5d99307` snapshot passed all 163 unit tests. Its firewall smoke test passed in a disposable Debian 13.8 VM using Linux 6.12.118 and nftables 1.1.3. The test verified timed IPv4 and IPv6 sets, reported the stopped verifier while the rules remained loaded, and checked native and forwarded traffic. Publish Lock dropped unapproved DNAT publications in both families while the approved publications and native listeners remained reachable. [Firewall smoke test](../tests/firewall-smoke.sh)
+
+On `5d99307`, Actionlint accepted the workflow and Gitleaks reported no secrets across the candidate's 95 commits. A local CodeQL 2.27.6 run used the default Python suite and excluded `tests`, following the workflow configuration. It reported three findings involving Fleet credentials. The SHA-256 finding concerns verifiers for credentials generated from 32 random bytes. The two output findings concern the dashboard credential printed by `fleet init` in basic-auth mode and the short-lived invitation printed by `fleet invite`. A CLI fixture confirmed that those values appeared in the expected operator output while SQLite stored digests, and that stderr, the local JSON audit and the forwarded GELF event contained no credential. Use a private terminal for those commands and keep their stdout out of log collectors and transcripts. [Security workflow](../.github/workflows/security.yml) · [Fleet setup and enrollment](fleet.md#enroll-one-probe)
+
+The public repository had no published security workflow, required branch checks, or release tags when this candidate was tested. The hosted pull request jobs, required checks on `main`, and a published release signed with the key that operators trust remain pending. [Release checks](releases.md#maintain-the-release-checks)
+
 ## Fleet quorum and local limits
 
 On Debian 13.8, a TLS-verified coordinator and an installed systemd probe used two fixture voters with independently provisioned Ed25519 keys. A legacy-format quarantine from those voters stayed out of the signed probe's nftables set. One trusted vote plus an observer's vote did not create a quarantine. Two signed quarantines reached the probe's set, and HTTP requests confirmed the local allowlist took precedence for the exempt address.
