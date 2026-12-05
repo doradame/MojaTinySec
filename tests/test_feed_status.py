@@ -123,6 +123,31 @@ class FeedStatusTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("missing.csv", json.loads(result.stdout)["detail"])
 
+    def test_dbip_rejects_input_over_the_decompressed_budget(self):
+        archive = self.directory / "fixture.csv.gz"
+        with gzip.open(archive, "wt") as file:
+            file.write("192.0.2.0,192.0.2.255,IT\n" * 8)
+        self.assertLess(archive.stat().st_size, 128)
+        with patch.object(sec, "MAX_GEO_BYTES", 128), self.assertRaisesRegex(ValueError, "decompressed CSV"):
+            sec.dbip_blocks(archive, {"IT"})
+
+    def test_data_reload_limits_use_address_and_prefix_coverage_changes(self):
+        config = sec.Config(raw={"refresh_limits": {"reputation_changes": 1, "cidr_coverage_percent": 20}})
+        baseline = sec.Data(config)
+        candidate = sec.Data(config)
+        baseline.geo[4] = ("192.0.2.0/24",)
+        candidate.geo[4] = ("192.0.2.0/25", "192.0.2.128/25")
+        sec.validate_data_update(config, baseline, candidate, 100)
+        candidate.geo[4] = ("192.0.2.0/23",)
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            sec.validate_data_update(config, baseline, candidate, 100)
+        candidate.geo[4] = baseline.geo[4]
+        baseline.reputation = {sec.address("198.51.100.10"): 200}
+        candidate.reputation = {sec.address("198.51.100.11"): 200}
+        with self.assertRaisesRegex(ValueError, "address change"):
+            sec.validate_data_update(config, baseline, candidate, 100)
+        sec.validate_data_update(config, baseline, candidate, 201)
+
     def test_dbip_can_seed_before_reputation_and_skips_existing_month(self):
         config = self.directory / "config.json"
         current = self.directory / "dbip-country-lite.csv.gz"

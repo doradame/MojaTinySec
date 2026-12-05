@@ -5,7 +5,7 @@ import argparse
 import base64
 from bisect import bisect_right, insort
 from collections import Counter, OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -62,6 +62,10 @@ REPORTEDIP_MIN_SCORE = 90
 REPORTEDIP_WEB_CATEGORIES = {15, 16, 19, 21}
 SPAMHAUS_DROP_LIFETIME = 48 * 3600
 MAX_FEED_BYTES = 8 * 1024 * 1024
+MAX_LOCAL_FEED_BYTES = 32 * 1024 * 1024
+MAX_GEO_BYTES = 128 * 1024 * 1024
+MAX_GEO_RANGES = 1000000
+MAX_GEO_LOCATIONS = 200000
 RUN_DIR = Path("/run/mojatinysec")
 MAX_LINE = 65536
 MAX_CONTROL = 1048576
@@ -196,8 +200,11 @@ class Config:
         if path is not None:
             with open(path, encoding="utf-8") as file:
                 raw = json.load(file)
-        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet")
+        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits")
         self.raw = config
+        refresh = settings(config.get("refresh_limits", {}), "reputation_changes cidr_coverage_percent")
+        self.refresh_limits = {name: integer(value, 1, 200000 if name == "reputation_changes" else 1000)
+                               for name, value in refresh.items()}
         self.mode = choice(config.get("mode", "observe"), "observe", "enforce")
         scope = settings(config.get("scope", {}), "interfaces tcp udp destinations")
         self.interfaces = strings(scope.get("interfaces", []), INTERFACE)
@@ -326,20 +333,60 @@ def by_family(blocks):
     }
 
 
+@contextmanager
+def feed_file(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path} must be a regular feed file")
+        if info.st_size > limit:
+            raise ValueError(f"{path} exceeds the feed file size limit")
+        yield file
+
+
+class BoundedFeed(io.RawIOBase):
+    def __init__(self, source, limit):
+        self.source = source
+        self.remaining = limit
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        read = self.source.readinto(memoryview(buffer)[:self.remaining + 1])
+        self.remaining -= read
+        if self.remaining < 0:
+            raise ValueError("decompressed CSV exceeds the feed size limit")
+        return read
+
+
+def bounded_csv_lines(file, limit):
+    with io.TextIOWrapper(io.BufferedReader(BoundedFeed(file, limit)), encoding="utf-8-sig", newline="") as reader:
+        while line := reader.readline(MAX_LINE + 1):
+            if len(line) > MAX_LINE:
+                raise ValueError("CSV line exceeds the feed line size limit")
+            yield line
+
+
 def geo_blocks(path, countries):
     found = set()
     blocks = []
-    with zipfile.ZipFile(path) as archive:
+    with feed_file(path, MAX_GEO_BYTES) as raw, zipfile.ZipFile(raw) as archive:
         def rows(suffix):
             matches = [name for name in archive.namelist() if name.endswith(suffix)]
             if len(matches) != 1:
                 raise ValueError(f"expected one {suffix} in {path}")
-            with archive.open(matches[0]) as file:
-                yield from csv.DictReader(io.TextIOWrapper(file, encoding="utf-8-sig"))
+            member = archive.getinfo(matches[0])
+            if member.file_size > MAX_GEO_BYTES:
+                raise ValueError("GeoIP ZIP member exceeds the decompressed feed size limit")
+            with archive.open(member) as file:
+                yield from csv.DictReader(bounded_csv_lines(file, MAX_GEO_BYTES))
 
-        locations = {
-            row["geoname_id"]: row["country_iso_code"] for row in rows("-Locations-en.csv")
-        }
+        locations = {}
+        for index, row in enumerate(rows("-Locations-en.csv")):
+            if index >= MAX_GEO_LOCATIONS:
+                raise ValueError("too many GeoIP location records")
+            locations[row["geoname_id"]] = row["country_iso_code"]
         for family in (4, 6):
             for row in rows(f"-Blocks-IPv{family}.csv"):
                 country = locations.get(row["geoname_id"] or row.get("registered_country_geoname_id"))
@@ -348,6 +395,8 @@ def geo_blocks(path, countries):
                     if block.version != family:
                         raise ValueError(f"wrong address family in {path}")
                     blocks.append(block)
+                    if len(blocks) > MAX_GEO_RANGES:
+                        raise ValueError("too many GeoIP ranges in the selected countries")
                     found.add(country)
     if missing := countries - found:
         raise ValueError("no GeoIP ranges for " + ", ".join(sorted(missing)))
@@ -357,17 +406,20 @@ def geo_blocks(path, countries):
 def dbip_blocks(path, countries):
     blocks = []
     found = set()
-    opener = gzip.open if path.suffix == ".gz" else open
     try:
-        with opener(path, "rt", encoding="utf-8-sig", newline="") as file:
-            rows = csv.reader(file)
-            for start, end, country in rows:
-                if country in countries:
-                    first, last = ipaddress.ip_address(start), ipaddress.ip_address(end)
-                    if first.version != last.version:
-                        raise ValueError(f"mixed IP address families in DB-IP file {path}, line {rows.line_num}")
-                    found.add(country)
-                    blocks.extend(ipaddress.summarize_address_range(first, last))
+        with feed_file(path, MAX_GEO_BYTES) as raw:
+            decoded = gzip.GzipFile(fileobj=raw) if path.suffix == ".gz" else nullcontext(raw)
+            with decoded as file:
+                rows = csv.reader(bounded_csv_lines(file, MAX_GEO_BYTES))
+                for start, end, country in rows:
+                    if country in countries:
+                        first, last = ipaddress.ip_address(start), ipaddress.ip_address(end)
+                        if first.version != last.version:
+                            raise ValueError(f"mixed IP address families in DB-IP file {path}, line {rows.line_num}")
+                        found.add(country)
+                        blocks.extend(ipaddress.summarize_address_range(first, last))
+                        if len(blocks) > MAX_GEO_RANGES:
+                            raise ValueError("too many DB-IP ranges in the selected countries")
     except EOFError as error:
         raise ValueError(f"incomplete DB-IP file: {path}") from error
     if missing := countries - found:
@@ -377,8 +429,8 @@ def dbip_blocks(path, countries):
 
 def reputation_entries(path, min_score):
     if path:
-        with path.open(newline="", encoding="utf-8-sig") as file:
-            return parse_reputation(file, min_score, str(path))
+        with feed_file(path, MAX_LOCAL_FEED_BYTES) as file:
+            return parse_reputation(bounded_csv_lines(file, MAX_LOCAL_FEED_BYTES), min_score, str(path))
     return {}
 
 
@@ -458,7 +510,11 @@ class Data:
         self.crowdsec = reputation_entries(config.crowdsec, 100)
         self.drop = {}
         if config.spamhaus_drop:
-            snapshot = settings(json.loads(config.spamhaus_drop.read_text(encoding="utf-8")), "ipv4 ipv6")
+            with feed_file(config.spamhaus_drop, MAX_LOCAL_FEED_BYTES) as file:
+                payload = file.read(MAX_LOCAL_FEED_BYTES + 1)
+            if len(payload) > MAX_LOCAL_FEED_BYTES:
+                raise ValueError("Spamhaus snapshot exceeds the local feed size limit")
+            snapshot = settings(json.loads(payload), "ipv4 ipv6")
             now = time.time()
             self.drop = {family: drop_networks(snapshot[f"ipv{family}"], family, now) for family in (4, 6)}
         self.geo_ranges = {family: range_index(map(network, entries)) for family, entries in self.geo.items()}
@@ -754,6 +810,43 @@ def covers_intervals(cover, wanted):
         if current is None or current[0] != family or current[1] > first or current[2] < last:
             return False
     return True
+
+
+def coverage_change(previous, candidate):
+    baseline = merged_intervals(previous)
+    desired = merged_intervals(candidate)
+    old_size = sum(last - first + 1 for _, first, last in baseline)
+    new_size = sum(last - first + 1 for _, first, last in desired)
+    shared = 0
+    left = right = 0
+    while left < len(baseline) and right < len(desired):
+        _, a, b = baseline[left]
+        _, c, d = desired[right]
+        shared += max(0, min(b, d) - max(a, c) + 1)
+        if b <= d:
+            left += 1
+        else:
+            right += 1
+    return old_size, old_size + new_size - 2 * shared
+
+
+def validate_data_update(config, previous, candidate, now):
+    if limit := config.refresh_limits.get("reputation_changes"):
+        for label in ("reputation", "reportedip", "crowdsec"):
+            before = {ip for ip, expiry in getattr(previous, label).items() if expiry > now}
+            after = {ip for ip, expiry in getattr(candidate, label).items() if expiry > now}
+            if before and len(before.symmetric_difference(after)) > limit:
+                raise ValueError(f"{label} update exceeds the configured address change limit")
+    if limit := config.refresh_limits.get("cidr_coverage_percent"):
+        for family in (4, 6):
+            old_drop, old_expiry = previous.drop.get(family, ((), 0))
+            new_drop, new_expiry = candidate.drop.get(family, ((), 0))
+            for label, old, new in (("geo", previous.geo[family], candidate.geo[family]),
+                                    ("spamhaus_drop", map(str, old_drop) if old_expiry > now else (),
+                                     map(str, new_drop) if new_expiry > now else ())):
+                prior, delta = coverage_change(old, new)
+                if prior and 100 * delta > limit * prior:
+                    raise ValueError(f"{label} IPv{family} update exceeds the configured coverage change limit")
 
 
 def kernel_set_status(name, entries, *, preserve_untracked=False):
@@ -2008,6 +2101,7 @@ class Runtime:
             versions = signature(config)
             if versions != self.versions:
                 candidate = Data(config)
+                validate_data_update(config, self.data, candidate, time.time())
                 if self.enforce:
                     apply_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial),
                                  **self.fleet_options(config))
