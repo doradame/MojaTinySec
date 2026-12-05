@@ -75,7 +75,7 @@ The three implementations have been checked with a local upstream for the exact 
 
 Before relying on a guard, map the public routes that can invoke the operation. Check any configured aliases, redirects, rewrite rules, alternate virtual hosts, and method overrides. Test the intended route through the real ingress and verify that a neighboring route still works. If one operation is available through multiple entry points, add coverage at each entry point. Use an application-level control when the operation must be disabled across all routes.
 
-`apply` updates the include atomically, runs the configured check, and asks the selected proxy to reload. It restores the previous include if either command fails and attempts to reload the previous configuration if the original reload was attempted. Verify from a client that the selected operation returns `503` and an unaffected operation still works. Keep the first rollout on one proxy. Keep the proxy clock synchronized.
+`apply` updates the include atomically, runs the configured check, and asks the selected proxy to reload. It restores the previous include if either command fails and attempts to reload the previous configuration if the original reload was attempted. A graceful reload can overlap worker generations. After the reload settles, verify from a client that the selected operation consistently returns `503` and an unaffected operation still works. Keep the first rollout on one proxy. Keep the proxy clock synchronized.
 
 Use the following command to clear the guard before expiry. One policy can be configured per target. To replace it, apply a new policy for the same host.
 
