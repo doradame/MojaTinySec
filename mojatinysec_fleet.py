@@ -2,12 +2,14 @@
 """Fleet Guard coordinator, enrollment, and probe transport."""
 
 import base64
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import ipaddress
 import json
 import os
@@ -19,7 +21,7 @@ import socket
 import sqlite3
 import ssl
 import stat
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -36,6 +38,11 @@ MAX_PROBES = 128
 MAX_LEASES = 4096
 MAX_SIGNALS = 64
 MAX_REQUEST = 32 * 1024
+MAX_HTTP_INPUT = MAX_REQUEST + 32 * 1024
+TLS_HANDSHAKE_TIMEOUT = 5
+HTTP_DEADLINE = 8
+MAX_CONNECTIONS = 16
+MAX_PEER_CONNECTIONS = 8
 MAX_RESPONSE = 2 * 1024 * 1024
 SIGNAL_LIFETIME = 3600
 INVITE_LIFETIME = 600
@@ -285,10 +292,10 @@ def redeem(path, invite, node_token, now):
     digest = hash_token(token(invite))
     node_hash = hash_token(token(node_token))
     with database(path) as db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT * FROM invites WHERE token=? AND expires>?", (digest, now)).fetchone()
-        if row is None:
-            raise Denied("invite expired or unknown")
+        row = invite_row(db, digest, now)
+        if row["redeemed"] is None:
+            db.execute("BEGIN IMMEDIATE")
+            row = invite_row(db, digest, now)
         probe = row["name"]
         if row["redeemed"]:
             if hmac.compare_digest(row["redeemed"], node_hash) and db.execute(
@@ -305,6 +312,13 @@ def redeem(path, invite, node_token, now):
             raise Denied("probe already enrolled")
         db.execute("UPDATE invites SET redeemed=? WHERE token=?", (node_hash, digest))
     return probe
+
+
+def invite_row(db, digest, now):
+    row = db.execute("SELECT * FROM invites WHERE token=? AND expires>?", (digest, now)).fetchone()
+    if row is None:
+        raise Denied("invite expired or unknown")
+    return row
 
 
 def revoke(path, probe, now=None):
@@ -360,15 +374,20 @@ def validated_sync(payload, now):
     return events, http_guard.validate_report(payload.get("http_guards", [])), info
 
 
+def authorized_probe(db, digest):
+    row = db.execute("SELECT name FROM probes WHERE token=? AND revoked=0", (digest,)).fetchone()
+    if row is None:
+        raise Denied("probe is not authorized")
+    return row["name"]
+
+
 def sync(path, node_token, payload, now):
     digest = hash_token(token(node_token))
-    events, guards, info = validated_sync(payload, now)
     with database(path) as db:
+        authorized_probe(db, digest)
+        events, guards, info = validated_sync(payload, now)
         db.execute("BEGIN IMMEDIATE")
-        probe = db.execute("SELECT name FROM probes WHERE token=? AND revoked=0", (digest,)).fetchone()
-        if not probe:
-            raise Denied("probe is not authorized")
-        probe = probe["name"]
+        probe = authorized_probe(db, digest)
         db.execute("UPDATE probes SET seen=?, mode=?, applied=? WHERE name=?", (now, payload["mode"], payload["applied"], probe))
         if info is not None:
             db.execute("INSERT INTO probe_info_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET info=excluded.info "
@@ -639,23 +658,43 @@ class Coordinator(ThreadingHTTPServer):
         self.path = path
         self.tls = tls
         self.dashboard_auth = dashboard_auth
-        self.slots = BoundedSemaphore(16)
+        self.slots = BoundedSemaphore(MAX_CONNECTIONS)
+        self.peer_lock = Lock()
+        self.peers = Counter()
         super().__init__((bind, port), Handler)
 
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
+        if self.tls:
+            with self.peer_lock:
+                available = self.peers[address[0]] < MAX_PEER_CONNECTIONS
+                if available:
+                    self.peers[address[0]] += 1
+            if not available:
+                self.slots.release()
+                self.shutdown_request(request)
+                return
         try:
             super().process_request(request, address)
         except BaseException:
-            self.slots.release()
+            self.release_slot(address)
             raise
+
+    def release_slot(self, address):
+        if self.tls:
+            with self.peer_lock:
+                peer = address[0]
+                self.peers[peer] -= 1
+                if not self.peers[peer]:
+                    del self.peers[peer]
+        self.slots.release()
 
     def process_request_thread(self, request, address):
         try:
             if self.tls:
-                request.settimeout(5)
+                request.settimeout(TLS_HANDSHAKE_TIMEOUT)
                 try:
                     request = self.tls.wrap_socket(request, server_side=True)
                 except OSError:
@@ -663,7 +702,7 @@ class Coordinator(ThreadingHTTPServer):
                     return
             super().process_request_thread(request, address)
         finally:
-            self.slots.release()
+            self.release_slot(address)
 
     def reportedip(self, version):
         if version is None:
@@ -680,13 +719,47 @@ class Coordinator(ThreadingHTTPServer):
         return {"feed_version": digest, "reportedip": content.decode("utf-8") if digest != version else None}
 
 
+class DeadlineInput(io.RawIOBase):
+    def __init__(self, connection, deadline):
+        self.connection = connection
+        self.deadline = deadline
+        self.remaining = MAX_HTTP_INPUT
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        remaining_time = self.deadline - time.monotonic()
+        if remaining_time <= 0 or self.remaining <= 0:
+            raise TimeoutError("Fleet Guard input budget exceeded")
+        self.connection.settimeout(remaining_time)
+        size = self.connection.recv_into(buffer, min(len(buffer), self.remaining))
+        self.remaining -= size
+        return size
+
+
 class Handler(BaseHTTPRequestHandler):
-    timeout = 5
     server_version = "MojaTinySec"
     sys_version = ""
 
+    def setup(self):
+        super().setup()
+        self.deadline = time.monotonic() + HTTP_DEADLINE
+        self.rfile.close()
+        self.rfile = io.BufferedReader(DeadlineInput(self.connection, self.deadline))
+
     def log_message(self, *_):
         pass
+
+    def write_timeout(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Fleet Guard request deadline exceeded")
+        self.connection.settimeout(remaining)
+
+    def flush_headers(self):
+        self.write_timeout()
+        super().flush_headers()
 
     def respond(self, status, body, mime="application/json", headers=()):
         content = (json.dumps(body, ensure_ascii=True) if mime == "application/json" else body).encode("utf-8")
@@ -701,6 +774,7 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in headers:
             self.send_header(key, value)
         self.end_headers()
+        self.write_timeout()
         self.wfile.write(content)
 
     def do_GET(self):
@@ -757,7 +831,18 @@ class Handler(BaseHTTPRequestHandler):
                     or self.headers.get("Content-Type") != "application/json"):
                 self.respond(400, {"error": "invalid request body"})
                 return
-            payload = json.loads(self.rfile.read(int(lengths[0])))
+            node_token = None
+            if self.path == "/v1/sync":
+                headers = self.headers.get_all("Authorization") or []
+                if len(headers) != 1 or not headers[0].startswith("Bearer ") or not TOKEN.fullmatch(headers[0][7:]):
+                    raise Denied("probe is not authorized")
+                node_token = headers[0][7:]
+                with database(self.server.path) as db:
+                    authorized_probe(db, hash_token(node_token))
+            body = self.rfile.read(int(lengths[0]))
+            if len(body) != int(lengths[0]):
+                raise ValueError("incomplete Fleet Guard request")
+            payload = json.loads(body)
             now = int(time.time())
             if self.path == "/v1/join":
                 if not isinstance(payload, dict) or set(payload) != {"invite", "token"}:
@@ -766,10 +851,7 @@ class Handler(BaseHTTPRequestHandler):
                 audit("fleet_join", probe=probe)
                 answer = {"probe": probe}
             else:
-                authorization = self.headers.get("Authorization", "")
-                if not authorization.startswith("Bearer ") or not TOKEN.fullmatch(authorization[7:]):
-                    raise Denied("probe is not authorized")
-                probe, leases, created = sync(self.server.path, authorization[7:], payload, now)
+                probe, leases, created = sync(self.server.path, node_token, payload, now)
                 for entry in created:
                     audit("fleet_quarantine", **entry)
                 answer = {"server_time": now, "leases": leases, "coordinator": identity(),
@@ -779,6 +861,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(403, {"error": "Fleet Guard authorization denied"})
         except (ValueError, KeyError, RecursionError):
             self.respond(400, {"error": "invalid Fleet Guard request"})
+        except TimeoutError:
+            raise
         except (sqlite3.Error, OSError):
             self.respond(503, {"error": "coordinator unavailable"})
 

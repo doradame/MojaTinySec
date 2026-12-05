@@ -2,6 +2,7 @@ import argparse
 import base64
 import contextlib
 from http.client import HTTPConnection
+from http.client import HTTPMessage
 import io
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import secrets
 import tempfile
 from threading import Thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -48,6 +50,39 @@ class FleetTests(unittest.TestCase):
         with fleet.database(self.state) as db:
             self.assertEqual(db.execute("SELECT token FROM probes").fetchone()[0], fleet.hash_token(probe))
             self.assertEqual(db.execute("SELECT admin FROM metadata").fetchone()[0], fleet.hash_token(self.admin))
+
+    def test_request_reads_share_one_deadline(self):
+        connection = Mock()
+        connection.recv_into.return_value = 1
+        reader = fleet.DeadlineInput(connection, 10)
+        with patch.object(fleet.time, "monotonic", side_effect=[2, 9.5, 10]):
+            self.assertEqual(reader.readinto(bytearray(8)), 1)
+            self.assertEqual(reader.readinto(bytearray(8)), 1)
+            with self.assertRaises(TimeoutError):
+                reader.readinto(bytearray(8))
+        self.assertEqual([call.args[0] for call in connection.settimeout.call_args_list], [8, 0.5])
+        self.assertEqual(connection.recv_into.call_count, 2)
+
+    def test_unknown_probe_is_rejected_before_body_and_without_writer(self):
+        handler = object.__new__(fleet.Handler)
+        handler.path = "/v1/sync"
+        handler.server = SimpleNamespace(path=self.state)
+        handler.headers = HTTPMessage()
+        handler.headers.add_header("Content-Length", "2")
+        handler.headers.add_header("Content-Type", "application/json")
+        unknown = secrets.token_urlsafe(32)
+        handler.headers.add_header("Authorization", f"Bearer {unknown}")
+        handler.rfile = Mock()
+        handler.respond = Mock()
+        with fleet.database(self.state) as db:
+            db.execute("BEGIN IMMEDIATE")
+            handler.do_POST()
+            handler.respond.assert_called_once_with(403, {"error": "Fleet Guard authorization denied"})
+            handler.rfile.read.assert_not_called()
+            with self.assertRaises(fleet.Denied):
+                self.send(unknown)
+            with self.assertRaises(fleet.Denied):
+                fleet.redeem(self.state, secrets.token_urlsafe(32), unknown, self.now)
 
     def test_distinct_observations_create_scoped_time_limited_quarantine(self):
         _, a = self.enroll("alpha")

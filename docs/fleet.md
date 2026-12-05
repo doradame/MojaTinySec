@@ -18,6 +18,12 @@ Upgrades can be rolled out one node at a time. The first sync uses the original 
 
 For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).
 
+## Public HTTPS deployments
+
+Fleet Guard supports direct TLS and public TLS termination at a reverse proxy. The coordinator bounds the TLS handshake to five seconds and gives HTTP parsing and response I/O a shared eight-second deadline. It accepts a 32 KiB JSON body within a 64 KiB total input budget. The direct TLS listener has 16 connection slots and permits up to eight connections from a single network peer. Probes behind the same NAT share that peer limit. The plain loopback backend uses the global limit so the proxy's connections share the pool.
+
+The coordinator checks the probe credential before reading the sync body and checks it again inside the write transaction. The original join and sync payloads, response fields, and enrollment credentials work across rolling upgrades. The bundled Caddy profile puts deadlines on the public connections and buffers the bounded probe request before forwarding it. Set comparable limits on custom gateways. Use upstream rate limiting when the installation needs capacity beyond the coordinator's connection budget.
+
 ## Standalone coordinator with Docker Compose
 
 Use a DNS name covered by a trusted certificate. Point its A or AAAA record at the selected interface, according to the intended access path. Each probe needs access to the HTTPS port and a synchronized clock.

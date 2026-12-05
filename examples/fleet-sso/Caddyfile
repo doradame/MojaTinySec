@@ -2,6 +2,15 @@
 	admin off
 	auto_https off
 	persist_config off
+	servers {
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 20s
+			idle 30s
+		}
+		max_header_size 32KiB
+	}
 }
 
 https://{$FLEET_FQDN}:8443 {
@@ -14,9 +23,10 @@ https://{$FLEET_FQDN}:8443 {
 	}
 	handle @probe {
 		request_body {
-			max_size 32KB
+			max_size 32KiB
 		}
 		reverse_proxy 127.0.0.1:8878 {
+			request_buffers 32KiB
 			header_up -X-MojaTinySec-Admin
 			header_up -Cookie
 		}
