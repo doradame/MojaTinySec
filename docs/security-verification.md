@@ -33,6 +33,10 @@ With large-dump decoding and comparison in a separate process, the installed dae
 
 The installed systemd service also verified a 415,062-byte reputation dump with the shipped sandbox settings and an isolated network namespace. The sandboxed service reported both the firewall and that set as verified.
 
+## Firewall status during recovery
+
+On an isolated Debian 13.8 VM with nftables 1.1.3, the installed service initially reported a matching rule baseline and seven pending sets. It reported `active` after all seven checks completed. A temporary fault in the daemon's rule reader appeared as `degraded` in the operator's CLI, and the next successful daemon check cleared the error. After an administrative removal from the managed allowlist, the daemon restored the entry, kept the state degraded until the repaired set passed a new check, and preserved an unrelated nftables table. The unprivileged CLI returned a JSON report with null table presence and exit status 1. The repository firewall smoke test also passed in private namespaces on that VM. [Firewall status](operations.md#firewall-status-and-recovery)
+
 ## Fleet HTTPS availability
 
 An isolated Debian 13.8 VM ran the bundled Caddy and Authelia profile with Docker 26.1.5 and Compose 2.26.1. The test enrolled ten probes over verified HTTPS. Five sent the original sync payload and five also reported their build and inventory and requested quorum proof. The coordinator accepted all 30 syncs, returned the expected signal receipts, and recorded a fresh heartbeat for each probe after recovery. The dashboard inventory retained the five current build reports and showed the older build information as unavailable.

@@ -1104,7 +1104,12 @@ def firewall_status():
         last_contact = active["policy_engine"].get("last_contact")
         status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
         engine_status["policy_engine"] = {"state": status, "last_contact": last_contact}
-    snapshot = firewall_snapshot()
+    try:
+        snapshot = firewall_snapshot()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return {"state": "degraded", "active": False, "table_present": None,
+                "rule_verification": "unverified", "set_checks": {},
+                "issues": [f"nftables snapshot unavailable: {error_text(error)}"], "counters": [], **engine_status}
     if snapshot is None:
         return {"state": "absent", "active": False, "table_present": False, "issues": [], "counters": [], **engine_status}
     if active.get("mode") != "enforce":
@@ -1113,9 +1118,18 @@ def firewall_status():
     issues, _ = firewall_drift(snapshot, expected, fingerprint)
     if expected is not None and not fingerprint and "rule_fingerprint" in active:
         issues.append("rule expression verification unavailable")
+    if detail := active.get("rule_check_error"):
+        issues.append(f"firewall rule check failed: {detail}")
     set_checks = active.get("set_checks") or {}
     issues.extend(f"{name} set {check['state']}" for name, check in set_checks.items() if check["state"] != "matches")
-    state = "degraded" if issues else "active" if expected is not None and fingerprint else "unverified"
+    expected_sets = active.get("expected_sets")
+    if not isinstance(expected_sets, list) or not all(isinstance(name, str) for name in expected_sets):
+        expected_sets = []
+    pending_sets = [name for name in expected_sets if name not in set_checks]
+    verified = expected is not None and fingerprint and expected_sets and not pending_sets
+    state = "degraded" if issues else "active" if verified else "unverified"
+    if fingerprint and not expected_sets:
+        issues.append("set verification inventory unavailable")
     counters = []
     labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
               "fleet": "Fleet quarantine", "fleetrep": "Fleet ReportedIP",
@@ -1149,7 +1163,8 @@ def firewall_status():
                          "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
     return {"state": state, "active": state == "active", "table_present": True,
             "rule_verification": "expressions" if fingerprint else "identifiers" if expected is not None else "unverified",
-            "set_checks": set_checks, "issues": issues, "counters": counters, **engine_status}
+            "set_checks": set_checks, "pending_sets": pending_sets,
+            "issues": issues, "counters": counters, **engine_status}
 
 
 def print_firewall_status(report):
@@ -1162,6 +1177,8 @@ def print_firewall_status(report):
     print(f"MojaTinySec firewall state: {state}")
     for issue in report["issues"]:
         print(f"- {issue}")
+    if pending := report.get("pending_sets"):
+        print(f"- Awaiting set checks for {', '.join(pending)}")
     counters = report["counters"]
     if not counters:
         print("No active packet counters")
@@ -2139,6 +2156,7 @@ class Runtime:
         self.fleet_retry_at = 0
         self.rule_fingerprint = None
         self.rule_verification_retry_at = 0
+        self.rule_check_error = None
         self.set_checks = {}
         self.set_check_index = 0
         self.set_check = None
@@ -2157,6 +2175,7 @@ class Runtime:
         if restored:
             self.ban_write_delay = max(self.ban_write_delay, delay)
         self.set_check_revision = object()
+        self.set_checks = {name: check for name, check in self.set_checks.items() if check["state"] != "matches"}
 
     def capture_firewall_rules(self, config, trial=False):
         self.set_check_revision = object()
@@ -2176,9 +2195,28 @@ class Runtime:
             self.rule_verification_retry_at = time.monotonic() + REFRESH
             self.audit.emit("firewall_rule_verification_unavailable", 4, detail=error_text(error))
 
-    def write_active_state(self):
+    def active_state(self):
         report = active_report(self.config, self.trial.expires_at if self.trial else None, self.rule_fingerprint)
-        atomic_json(RUN_DIR / "active.json", {**report, "set_checks": self.set_checks})
+        expected_sets = []
+        checks = {}
+        if self.enforce:
+            for name, entries in self.monitored_sets():
+                expected_sets.append(name)
+                if entries is None:
+                    checks[name] = {"state": "unverified", "checked_at": None}
+                elif name in self.set_checks:
+                    checks[name] = self.set_checks[name]
+        return {**report, "expected_sets": expected_sets, "set_checks": checks,
+                "rule_check_error": self.rule_check_error}
+
+    def write_active_state(self):
+        atomic_json(RUN_DIR / "active.json", self.active_state())
+
+    def publish_active_state(self):
+        try:
+            self.write_active_state()
+        except OSError as error:
+            self.audit.emit("firewall_status_write_failed", 4, detail=error_text(error))
 
     def monitored_sets(self):
         for family in (4, 6):
@@ -2186,13 +2224,15 @@ class Runtime:
             if self.config.geo_mode != "off":
                 yield f"geo{family}", ((value, None) for value in self.data.geo[family])
             yield from self.data.feed_entries(self.config, family)
-            if self.config.fleet_kernel and self.fleet_applied == self.fleet_snapshot:
-                for label, rows in zip(fleet_set_names(self.config), self.fleet_applied):
-                    yield f"{label}{family}", fleet_family_entries(rows, family)
-        if self.store:
-            yield from ((name, self.store.kernel_entries(name)) for name in ("ban4", "ban6", "ban6net"))
-            if self.trial:
-                yield from ((name, self.store.kernel_entries(name)) for name in ("trialban4", "trialban6", "trialban6net"))
+            if self.config.fleet_kernel:
+                snapshots = self.fleet_applied if self.fleet_applied == self.fleet_snapshot else (None, None)
+                for label, rows in zip(fleet_set_names(self.config), snapshots):
+                    yield f"{label}{family}", fleet_family_entries(rows, family) if rows is not None else None
+        names = ("ban4", "ban6", "ban6net")
+        if self.trial:
+            names += ("trialban4", "trialban6", "trialban6net")
+        for name in names:
+            yield name, self.store.kernel_entries(name) if self.store else None
 
     def set_check_context(self, name):
         fleet_state = (self.fleet_snapshot, self.fleet_applied) if name.startswith("fleet") else ()
@@ -2212,7 +2252,7 @@ class Runtime:
             return
         if not self.enforce or monotonic < self.set_check_at:
             return
-        pool = tuple(self.monitored_sets())
+        pool = tuple((name, entries) for name, entries in self.monitored_sets() if entries is not None)
         name, entries = pool[self.set_check_index % len(pool)]
         self.set_check_index += 1
         delay = self.feed_write_delay
@@ -2247,10 +2287,7 @@ class Runtime:
                 if state != previous:
                     self.audit.emit("firewall_set_repair_failed", 3, set_name=name, detail=error_text(error))
         self.set_checks[name] = {"state": state, "checked_at": int(time.time())}
-        try:
-            self.write_active_state()
-        except OSError as error:
-            self.audit.emit("firewall_status_write_failed", 4, detail=error_text(error))
+        self.publish_active_state()
 
     def repair_ban_expiries(self, name, repairs):
         trial = name.startswith("trialban")
@@ -2318,7 +2355,8 @@ class Runtime:
         self.update_fleet(snapshot, monotonic)
 
     def update_fleet(self, snapshot, monotonic):
-        if snapshot != self.fleet_snapshot:
+        snapshot_changed = snapshot != self.fleet_snapshot
+        if snapshot_changed:
             added = snapshot[0].keys() - self.fleet_snapshot[0].keys()
             for ip in sorted(added)[:20]:
                 self.audit.emit("fleet_quarantine_received", ip=ip, expires_at=snapshot[0][ip],
@@ -2328,6 +2366,8 @@ class Runtime:
                             and "trusted_keys" in self.config.fleet_quorum)
             self.fleet_snapshot = snapshot
         if not self.config.fleet_kernel or self.fleet_applied == snapshot or monotonic < self.fleet_retry_at:
+            if self.control and self.config.fleet_kernel and snapshot_changed:
+                self.publish_active_state()
             return
         started = time.monotonic()
         now = time.time()
@@ -2336,9 +2376,13 @@ class Runtime:
         except (OSError, subprocess.SubprocessError) as error:
             self.fleet_retry_at = monotonic + fleet.SYNC_INTERVAL
             self.audit.emit("fleet_apply_failed", 3, detail=error_text(error))
+            if self.control:
+                self.publish_active_state()
             return
         self.fleet_write_delay = time.monotonic() - started
         self.fleet_applied = snapshot
+        if self.control:
+            self.publish_active_state()
         count = sum(expiry > now for expiry in snapshot[0].values())
         if self.fleet_probe:
             self.fleet_probe.applied = count
@@ -2524,6 +2568,8 @@ class Runtime:
                 self.install_refreshed_policy(config, candidate)
                 self.data = candidate
                 self.versions = versions
+                if self.control:
+                    self.publish_active_state()
                 self.audit.emit("data_reloaded",
                                 geo_ranges=sum(map(len, candidate.geo.values())),
                                 **candidate.feed_counts())
@@ -2553,6 +2599,7 @@ class Runtime:
     def check_firewall(self):
         if not self.enforce or not self.running:
             return
+        changed = False
         try:
             snapshot = firewall_snapshot()
             if not self.running:
@@ -2567,18 +2614,28 @@ class Runtime:
                 rows = self.saved_bans(trial)
                 self.load_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
                                  **self.fleet_options(self.config))
+                changed = True
                 if self.rule_fingerprint is None:
                     self.capture_firewall_rules(self.config, trial)
-                    self.write_active_state()
                     if self.rule_fingerprint:
                         self.audit.emit("firewall_rule_verification_restored")
                 if issues:
                     self.audit.emit("firewall_restored", 4, bans=len(rows), detail=", ".join(issues))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if self.rule_check_error is not None:
+                self.rule_check_error = None
+                changed = True
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             if (not self.running and isinstance(error, subprocess.CalledProcessError)
                     and error.returncode in (-signal.SIGTERM, -signal.SIGINT)):
                 return
-            self.audit.emit("firewall_check_failed", 3, detail=error_text(error))
+            detail = error_text(error)
+            if detail != self.rule_check_error:
+                self.rule_check_error = detail
+                self.audit.emit("firewall_check_failed", 3, detail=detail)
+            # Retry publishing a failed check even if its diagnostic has not changed.
+            changed = True
+        if changed:
+            self.publish_active_state()
 
     def process(self):
         now = time.time()
@@ -2824,16 +2881,11 @@ class FirewallRuntime(Runtime):
         now = time.monotonic()
         if now >= self.engine_report_at:
             self.engine_report_at = now + 5
-            try:
-                self.write_active_state()
-            except OSError as error:
-                self.audit.emit("firewall_status_write_failed", 4, detail=error_text(error))
+            self.publish_active_state()
         return False
 
-    def write_active_state(self):
-        report = active_report(self.config, self.trial.expires_at if self.trial else None, self.rule_fingerprint)
-        atomic_json(RUN_DIR / "active.json", {**report, "set_checks": self.set_checks,
-                                             "policy_engine": {"last_contact": self.engine_seen_at}})
+    def active_state(self):
+        return {**super().active_state(), "policy_engine": {"last_contact": self.engine_seen_at}}
 
     def sync_fleet(self, monotonic):
         if self.fleet_applied is not None or any(self.fleet_snapshot):
@@ -4164,6 +4216,8 @@ def main():
                     print(json.dumps(report))
                 else:
                     print_firewall_status(report)
+                if report["table_present"] is None:
+                    return 1
             return 0
         if args.command == "clear":
             with service_lock():

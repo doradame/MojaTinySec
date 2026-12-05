@@ -37,15 +37,26 @@ class FeedStatusTests(unittest.TestCase):
                                            "expr": [{"counter": {"packets": 0, "bytes": 0}}, {"drop": None}]}})
         return items
 
+    def runtime_with_store(self):
+        runtime = sec.Runtime(self.config, Mock())
+        with patch.object(sec, "RUN_DIR", self.directory):
+            runtime.store = sec.BanStore()
+        self.addCleanup(runtime.store.db.close)
+        return runtime
+
+    def record_set_matches(self, runtime):
+        for name, _ in runtime.monitored_sets():
+            runtime.apply_set_check(name, "matches", None)
+
     def test_status_and_recovery_detect_missing_rules_with_existing_chains(self):
         active = self.directory / "active.json"
         fingerprint = sec.firewall_expression_digest(self.snapshot(True))
         active.write_text(json.dumps(sec.active_report(self.config, fingerprint=fingerprint)))
-        runtime = sec.Runtime(self.config, Mock())
+        runtime = self.runtime_with_store()
         runtime.rule_fingerprint = fingerprint
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(
                 sec, "firewall_snapshot", side_effect=[self.snapshot(False), self.snapshot(False),
-                                                      self.snapshot(True), self.snapshot(True)]), patch.object(
+                                                      self.snapshot(True), self.snapshot(True), self.snapshot(True)]), patch.object(
                 sec, "apply_policy") as apply:
             report = sec.firewall_status()
             self.assertTrue(report["table_present"])
@@ -56,6 +67,10 @@ class FeedStatusTests(unittest.TestCase):
             apply.assert_called_once()
             runtime.check_firewall()
             apply.assert_called_once()
+            report = sec.firewall_status()
+            self.assertEqual(report["state"], "unverified")
+            self.assertEqual(set(report["pending_sets"]), {name for name, _ in runtime.monitored_sets()})
+            self.record_set_matches(runtime)
             self.assertEqual(sec.firewall_status()["state"], "active")
 
     def test_snapshot_lists_only_the_managed_chains_to_avoid_loading_set_entries(self):
@@ -74,7 +89,7 @@ class FeedStatusTests(unittest.TestCase):
     def test_firewall_check_distinguishes_shutdown_from_an_unexpected_nft_interruption(self):
         runtime = sec.Runtime(self.config, Mock())
         error = subprocess.CalledProcessError(-signal.SIGTERM, ["nft", "list", "chain"])
-        with patch.object(sec, "firewall_snapshot", side_effect=error):
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot", side_effect=error):
             runtime.check_firewall()
         runtime.audit.emit.assert_called_once_with("firewall_check_failed", 3, detail=str(error))
         runtime.audit.emit.reset_mock()
@@ -112,14 +127,14 @@ class FeedStatusTests(unittest.TestCase):
 
     def test_rule_verification_ignores_counters_and_checks_expressions(self):
         baseline = self.snapshot(True)
-        fingerprint = sec.firewall_expression_digest(baseline)
-        report = sec.active_report(self.config, fingerprint=fingerprint)
-        (self.directory / "active.json").write_text(json.dumps(report))
+        runtime = self.runtime_with_store()
+        runtime.rule_fingerprint = sec.firewall_expression_digest(baseline)
         observed = self.snapshot(True)
         row = next(item["rule"] for item in observed if "rule" in item)
         row["handle"] = 9
         row["expr"][0]["counter"] = {"packets": 12, "bytes": 2884}
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot", return_value=observed):
+            self.record_set_matches(runtime)
             current = sec.firewall_status()
             self.assertEqual(current["state"], "active")
             self.assertEqual(current["rule_verification"], "expressions")
@@ -129,7 +144,7 @@ class FeedStatusTests(unittest.TestCase):
             self.assertIn("rule expressions differ", current["issues"])
 
     def test_missing_expression_baseline_is_degraded_until_policy_is_reapplied(self):
-        runtime = sec.Runtime(self.config, Mock())
+        runtime = self.runtime_with_store()
         baseline = self.snapshot(True)
         observed = self.snapshot(True)
         next(item["rule"] for item in observed if "rule" in item)["expr"][1] = {"return": None}
@@ -150,10 +165,12 @@ class FeedStatusTests(unittest.TestCase):
             apply.assert_not_called()
 
             clock.return_value += sec.REFRESH
-            snapshot.side_effect = [observed, baseline, baseline]
+            snapshot.side_effect = [observed, baseline, baseline, baseline]
             runtime.check_firewall()
             apply.assert_called_once()
             self.assertEqual(runtime.rule_fingerprint, sec.firewall_expression_digest(baseline))
+            self.assertEqual(sec.firewall_status()["state"], "unverified")
+            self.record_set_matches(runtime)
             self.assertEqual(sec.firewall_status()["state"], "active")
 
     def test_legacy_identifiers_only_status_is_unverified(self):
@@ -166,6 +183,71 @@ class FeedStatusTests(unittest.TestCase):
         self.assertEqual(report["state"], "unverified")
         self.assertFalse(report["active"])
         self.assertEqual(report["rule_verification"], "identifiers")
+
+    def test_legacy_expression_baseline_without_set_inventory_is_unverified(self):
+        baseline = self.snapshot(True)
+        report = sec.active_report(self.config, fingerprint=sec.firewall_expression_digest(baseline))
+        (self.directory / "active.json").write_text(json.dumps(report))
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot", return_value=baseline):
+            report = sec.firewall_status()
+        self.assertEqual(report["state"], "unverified")
+        self.assertEqual(report["issues"], ["set verification inventory unavailable"])
+
+    def test_status_reports_an_inaccessible_kernel_snapshot(self):
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(
+                sec, "firewall_snapshot", side_effect=OSError("operation not permitted")):
+            report = sec.firewall_status()
+        self.assertEqual(report["state"], "degraded")
+        self.assertIsNone(report["table_present"])
+        self.assertEqual(report["issues"], ["nftables snapshot unavailable: operation not permitted"])
+
+    def test_unavailable_ban_journal_is_reported_alongside_pending_checks(self):
+        runtime = sec.Runtime(self.config, Mock())
+        baseline = self.snapshot(True)
+        runtime.rule_fingerprint = sec.firewall_expression_digest(baseline)
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot", return_value=baseline):
+            runtime.write_active_state()
+            report = sec.firewall_status()
+        self.assertEqual(report["state"], "degraded")
+        self.assertEqual(report["pending_sets"], ["allow4", "rep4", "allow6", "rep6"])
+        self.assertEqual(set(report["set_checks"]), {"ban4", "ban6", "ban6net"})
+        self.assertEqual(report["set_checks"]["ban4"], {"state": "unverified", "checked_at": None})
+
+    def test_daemon_rule_read_failure_stays_visible_until_the_daemon_rechecks(self):
+        runtime = self.runtime_with_store()
+        baseline = self.snapshot(True)
+        runtime.rule_fingerprint = sec.firewall_expression_digest(baseline)
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot") as snapshot:
+            self.record_set_matches(runtime)
+            snapshot.side_effect = [OSError("temporary read failure"), baseline, baseline, baseline]
+            runtime.check_firewall()
+            report = sec.firewall_status()
+            self.assertEqual(report["state"], "degraded")
+            self.assertIn("firewall rule check failed: temporary read failure", report["issues"])
+            runtime.check_firewall()
+            self.assertEqual(sec.firewall_status()["state"], "active")
+
+    def test_status_distinguishes_unapplied_fleet_snapshot_from_verified_sets(self):
+        self.config = sec.Config(raw={**self.config.raw, "fleet": {
+            "credentials": str(self.directory / "credentials.json"), "mode": "enforce", "reportedip": True,
+        }})
+        runtime = self.runtime_with_store()
+        runtime.control = Mock()
+        runtime.fleet_applied = runtime.fleet_snapshot
+        baseline = self.snapshot(True)
+        runtime.rule_fingerprint = sec.firewall_expression_digest(baseline)
+        with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec, "firewall_snapshot", return_value=baseline), patch.object(
+                runtime, "install_fleet", side_effect=[OSError("temporary write failure"), None]):
+            self.record_set_matches(runtime)
+            self.assertEqual(sec.firewall_status()["state"], "active")
+            snapshot = ({"192.0.2.1": sec.time.time() + 60}, {})
+            runtime.update_fleet(snapshot, 0)
+            report = sec.firewall_status()
+            self.assertEqual(report["state"], "degraded")
+            for name in ("fleet4", "fleet6", "fleetrep4", "fleetrep6"):
+                self.assertEqual(report["set_checks"][name], {"state": "unverified", "checked_at": None})
+            runtime.update_fleet(snapshot, sec.fleet.SYNC_INTERVAL)
+            self.assertEqual(sec.firewall_status()["state"], "active")
 
     def test_timed_prefix_set_verifies_coverage_and_expiry(self):
         desired = [("192.0.2.0/25", 120), ("192.0.2.128/25", 120)]
@@ -215,12 +297,13 @@ class FeedStatusTests(unittest.TestCase):
         self.assertEqual(sec.kernel_set_status("rep4", expected, items, 100, 106)[0], "expiry differs")
 
     def test_set_drift_reloads_and_stays_degraded_until_verified(self):
-        runtime = sec.Runtime(self.config, Mock())
+        runtime = self.runtime_with_store()
         runtime.rule_fingerprint = sec.firewall_expression_digest(self.snapshot(True))
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(
                 sec.NftSetCheck, "read", return_value=False), patch.object(
                 sec, "kernel_set_status", side_effect=[("contents differ", ()), ("matches", ())]), patch.object(sec, "apply_policy") as apply, patch.object(
                 sec, "firewall_snapshot", return_value=self.snapshot(True)):
+            self.record_set_matches(runtime)
             runtime.check_firewall_sets(0)
             runtime.set_check.thread.join(1)
             runtime.check_firewall_sets(1)
@@ -232,6 +315,10 @@ class FeedStatusTests(unittest.TestCase):
             runtime.check_firewall_sets(6)
             runtime.set_check.thread.join(1)
             runtime.check_firewall_sets(7)
+            report = sec.firewall_status()
+            self.assertEqual(report["state"], "unverified")
+            self.assertIn("rep4", report["pending_sets"])
+            self.record_set_matches(runtime)
             self.assertEqual(sec.firewall_status()["state"], "active")
             apply.assert_called_once()
 
