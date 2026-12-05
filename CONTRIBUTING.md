@@ -13,7 +13,7 @@ sh -n install.sh
 sh -n tests/firewall-smoke.sh
 ```
 
-Python 3.10 or newer is required. Install `python3-cryptography` to run the optional signed Fleet quorum tests. The standard library covers the other runtime and test dependencies. Tests use documentation IP ranges and model nftables calls where kernel privileges are unavailable.
+Python 3.10 or newer is required. Install `python3-cryptography` for the optional signed Fleet quorum tests, `git` and `openssh-client` for the signed release tests, and `openssl` for the GELF/TLS test. Tests use documentation IP ranges and model nftables calls where kernel privileges are unavailable.
 
 When changing policy or log parsing, include a sample that shows what should match, what should pass, and how a decision appears in the audit output. Test changes to the trial lifecycle against confirmation, expiry, explicit rollback, and service interruption.
 
@@ -43,6 +43,8 @@ The `7de2d34` build and its preceding firewall changes were exercised in a dispo
 The unapproved Docker HTTP port stayed blocked in 560 external samples across reboot, Docker restart, daemon failure, package upgrade, and a full atomic nftables reload that included Publish Lock. The approved endpoint recovered after the transitions, the installed policy was preserved during upgrade, and the boot journal placed the Publish Lock bootstrap exit before Docker's start. These are isolated verification results for that build and profile.
 
 A separate Ubuntu 24.04 run used Linux 6.8.0-147, nftables 1.0.9, systemd 255, and Docker 29.1.3. The kernel smoke test passed for both IP families. With Docker's native nftables backend, checks before and after a Docker restart confirmed that the approved bridge publication was reachable and the unapproved publication was blocked over IPv4 and IPv6. [Docker native nftables backend](https://docs.docker.com/engine/network/firewall-nftables/)
+
+See the [security review verification record](docs/security-verification.md) for the controls checked, the test evidence, and the remaining release and deployment checks.
 
 ## Reports and pull requests
 
