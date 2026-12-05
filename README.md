@@ -106,6 +106,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Temporary HTTP guards](docs/http-guard.md) | Preview and pause one HTTP operation on Caddy, Nginx, or Apache until a UTC expiry |
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
+| [Release verification](docs/releases.md) | Verify a signed version before installing or upgrading |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |
 
 ## License
