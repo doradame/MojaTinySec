@@ -77,6 +77,8 @@ Before relying on a guard, map the public routes that can invoke the operation. 
 
 `apply` updates the include atomically, runs the configured check, and asks the selected proxy to reload. A failed check, failed reload, or cancellation with SIGTERM triggers restoration of the previous include. If the reload had started, MojaTinySec also validates and reloads the restored configuration. An edit detected during the operation is preserved and logged as `http_guard_include_changed`. Review the include and verify the running proxy before resuming the change.
 
+MojaTinySec serializes guard changes for the same proxy type and operating system account on the host. Commands run with `sudo` share the root lock. A proxy reload can read includes from several virtual hosts, so a change waits until the previous validation, reload, or restoration finishes. Use the same account for guard changes that share a proxy configuration, and schedule direct edits and manual reloads outside an active guard change.
+
 A graceful reload can overlap worker generations. After the reload settles, verify from a client that the selected operation consistently returns `503` and an unaffected operation still works. Keep the first rollout on one proxy. Keep the proxy clock synchronized.
 
 Use the following command to clear the guard before expiry. One policy can be configured per target. To replace it, apply a new policy for the same host.

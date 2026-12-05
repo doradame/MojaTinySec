@@ -4280,6 +4280,24 @@ def write_guard_file(path, content):
         file.write(content)
 
 
+@contextmanager
+def http_guard_reload_lock(proxy):
+    uid = os.geteuid()
+    directory = Path("/run/mojatinysec-http") if not uid else Path(f"/tmp/.mojatinysec-http-guard-{uid}")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise ValueError("HTTP guard reload lock directory must be private and operator-owned")
+    path = directory / f"{proxy}.lock"
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "w") as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+            raise ValueError("HTTP guard reload lock must be a private operator-owned file")
+        # A proxy can reload includes for several virtual hosts in one operation.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def reload_http_guard(target, previous, content, audit):
     def check_include(expected, *, allow_previous=False):
         try:
@@ -4335,7 +4353,8 @@ def http_guard_command(args, audit):
         return 0
     target = http_guard.Target.load(args.target)
     lock_path = target.directory / ".http-guard.lock"
-    with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
+    reload_lock = http_guard_reload_lock(target.proxy) if args.guard_action != "status" else nullcontext()
+    with reload_lock, os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.guard_action == "init" and not target.snippet.exists():
             content, _ = http_guard.render(None, target.proxy)

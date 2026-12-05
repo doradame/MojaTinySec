@@ -105,6 +105,66 @@ class HttpGuardTests(unittest.TestCase):
         self.assertEqual(target.snippet.read_text(), previous)
         command.assert_not_called()
 
+    def test_virtual_hosts_share_a_reload_lock_through_rollback(self):
+        helper = self.path / "proxy.py"
+        helper.write_text(r"""
+from pathlib import Path
+import sys
+import time
+
+root = Path(__file__).parent
+host, action = sys.argv[1:]
+staged = '"id"' in (root / host / 'http-guard.conf').read_text()
+with (root / 'events').open('a') as events:
+    events.write(f'{host} {action} {int(staged)}\n')
+if host == 'first' and action == 'check' and staged:
+    deadline = time.monotonic() + 8
+    while not (root / 'release').exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+if host == 'first' and action == 'reload' and staged:
+    sys.exit(1)
+""")
+        previous, _ = guard.render(None, "nginx")
+
+        def apply(host):
+            folder = self.path / host
+            folder.mkdir()
+            (folder / guard.SNIPPET).write_text(previous)
+            policy_path = folder / "policy.json"
+            dns = f"{host}.example.test"
+            policy_path.write_text(json.dumps({**self.raw, "host": dns, "expires_at": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 120))}))
+            target_path = folder / "target.json"
+            target_path.write_text(json.dumps({"proxy": "nginx", "host": dns, "directory": str(folder),
+                                               **{action: [sys.executable, str(helper), host, action]
+                                                  for action in ("check", "reload")}}))
+            target_path.chmod(0o600)
+            return subprocess.Popen([sys.executable, sec.__file__, "http-guard", "apply",
+                                     str(target_path), str(policy_path)], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+
+        events = self.path / "events"
+        with apply("first") as first:
+            deadline = time.monotonic() + 4
+            while not events.exists() and first.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(events.exists())
+            with apply("second") as second:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        second.communicate(timeout=0.4)
+                    self.assertEqual((self.path / "second" / guard.SNIPPET).read_text(), previous)
+                finally:
+                    (self.path / "release").touch()
+                output, error = second.communicate(timeout=6)
+                self.assertEqual(second.returncode, 0, output + error)
+            output, error = first.communicate(timeout=6)
+            self.assertEqual(first.returncode, 1, output + error)
+        self.assertEqual(events.read_text().splitlines(), [
+            "first check 1", "first reload 1", "first check 0", "first reload 0", "second check 1", "second reload 1",
+        ])
+        self.assertEqual((self.path / "first" / guard.SNIPPET).read_text(), previous)
+
     def test_sigterm_during_real_cli_validation_restores_previous_include(self):
         cli = Path(sec.__file__).resolve()
         target = self.path / "target.json"
