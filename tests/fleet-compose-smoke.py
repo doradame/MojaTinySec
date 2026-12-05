@@ -20,7 +20,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mojatinysec_fleet import HTTP_DEADLINE, decode_invite, identity, signal_receipt
+from mojatinysec_fleet import PROBE_REQUEST_TIMEOUT, decode_invite, identity, signal_receipt
 
 
 def smoke(images, work):
@@ -115,9 +115,9 @@ def smoke(images, work):
 
     cookies = work / "browser-cookies"
 
-    def request(host, path, *, method=None, body=None, auth_header=None, session=False, save_session=False):
+    def request(host, path, *, method=None, body=None, auth_header=None, session=False, save_session=False, timeout=12):
         command = [
-            "curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "12",
+            "curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", str(timeout),
             "--cacert", str(client_ca), "--resolve", f"{host}:{port}:127.0.0.1",
             "--include", f"https://{host}:{port}{path}",
         ]
@@ -234,7 +234,8 @@ def smoke(images, work):
                 if name == "current-1":
                     payload["signals"] = [{"ip": "8.8.8.8", "rule": "fixture", "stamp": int(time.time())}]
             started = time.monotonic()
-            status, _, content = request(fleet, "/v1/sync", body=payload, auth_header=header)
+            status, _, content = request(fleet, "/v1/sync", body=payload, auth_header=header,
+                                         timeout=PROBE_REQUEST_TIMEOUT)
             elapsed = time.monotonic() - started
             if status != 200:
                 raise RuntimeError(f"{name} received HTTP {status} during {phase}")
@@ -251,8 +252,8 @@ def smoke(images, work):
             longest = max(clients.map(sync_probe, probes))
             if not dashboard.result():
                 raise RuntimeError(f"Unexpected dashboard response during {phase}")
-        if longest >= HTTP_DEADLINE:
-            raise RuntimeError(f"A probe took {longest:.2f}s during {phase} and exceeded the {HTTP_DEADLINE}s budget")
+        if longest >= PROBE_REQUEST_TIMEOUT:
+            raise RuntimeError(f"A probe took {longest:.2f}s during {phase} and exceeded the {PROBE_REQUEST_TIMEOUT}s budget")
         print(f"{phase}: {len(probes)} probe syncs succeeded, slowest {longest:.3f}s.", flush=True)
 
     try:

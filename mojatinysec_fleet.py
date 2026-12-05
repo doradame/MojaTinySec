@@ -50,6 +50,7 @@ MAX_REQUEST = 32 * 1024
 MAX_HTTP_INPUT = MAX_REQUEST + 32 * 1024
 TLS_HANDSHAKE_TIMEOUT = 5
 HTTP_DEADLINE = 8
+PROBE_REQUEST_TIMEOUT = 4
 MAX_CONNECTIONS = 16
 MAX_PEER_CONNECTIONS = 8
 MAX_GATEWAY_PEER_CONNECTIONS = 12
@@ -690,10 +691,9 @@ def sync(path, node_token, payload, now):
                        "ORDER BY id DESC LIMIT 1 OFFSET ?)", (MAX_QUARANTINE_HISTORY,))
         if payload.get("quorum_proof"):
             db.commit()
-            active = proof_leases(db)
-        else:
-            active = [dict(row) for row in db.execute("SELECT ip,expires FROM leases ORDER BY ip")]
-    return probe, active, created
+            return probe, proof_leases(db), created
+        rows = db.execute("SELECT ip,expires FROM leases ORDER BY ip").fetchall()
+    return probe, [dict(row) for row in rows], created
 
 
 def audit(event, **fields):
@@ -712,8 +712,6 @@ def dashboard_data(path, now, days=1):
             "NOT EXISTS (SELECT 1 FROM probe_vote_blocks WHERE probe=name) AS can_vote "
             "FROM probes LEFT JOIN probe_info_reports ON name=probe "
             "ORDER BY (revoked!=0),name LIMIT 256")]
-        for probe in probes:
-            probe["info"] = json.loads(probe["info"]) if probe["info"] is not None else None
         active = [dict(row) for row in db.execute(
             "SELECT ip,created,expires,evidence FROM leases WHERE expires>? ORDER BY created DESC,ip LIMIT 100", (now,))]
         signals = [dict(row) for row in db.execute(
@@ -731,9 +729,12 @@ def dashboard_data(path, now, days=1):
             "FROM quarantine_history WHERE (ended IS NOT NULL OR expires<=?) AND expires>=? AND "
             "COALESCE(ended,expires)>=? ORDER BY finished DESC,id DESC LIMIT 100",
             (now, now - HISTORY_SECONDS, first))]
-        guards = [(row["probe"], row["seen"], guard) for row in db.execute(
+        guard_reports = db.execute(
             "SELECT probe,seen,guards FROM http_guard_reports JOIN probes ON probe=name "
-            "WHERE revoked=0 ORDER BY probe") for guard in json.loads(row["guards"])]
+            "WHERE revoked=0 ORDER BY probe").fetchall()
+    for probe in probes:
+        probe["info"] = json.loads(probe["info"]) if probe["info"] is not None else None
+    guards = [(row["probe"], row["seen"], guard) for row in guard_reports for guard in json.loads(row["guards"])]
     return {"probes": probes, "leases": active, "signals": signals, "total": total, "days": days,
             "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived,
             "http_guards": guards, **meta}
@@ -1253,7 +1254,7 @@ def request(url, path, payload, secret=None):
         headers["Authorization"] = "Bearer " + secret
     message = Request(url + path, data=json.dumps(payload, separators=(",", ":")).encode(), headers=headers)
     try:
-        with build_opener(RejectRedirects()).open(message, timeout=4) as response:
+        with build_opener(RejectRedirects()).open(message, timeout=PROBE_REQUEST_TIMEOUT) as response:
             content = response.read(MAX_RESPONSE + 1)
     except HTTPError as error:
         error.close()

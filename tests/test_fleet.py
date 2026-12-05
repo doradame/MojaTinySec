@@ -1,6 +1,7 @@
 import argparse
 import base64
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.client import HTTPMessage
 from importlib.util import find_spec
@@ -13,7 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 from types import SimpleNamespace
 import unittest
@@ -692,6 +693,35 @@ class FleetTests(unittest.TestCase):
         page = fleet.dashboard(data, self.now)
         self.assertIn("&lt;script&gt;", page)
         self.assertNotIn("<script>", page)
+
+    def test_dashboard_decoding_releases_database_before_probe_sync(self):
+        _, node = self.enroll("alpha")
+        info = {"identity": fleet.identity(), "inventory": sec.fleet_inventory(sec.Config(raw={}))}
+        encoded = json.dumps(info, sort_keys=True)
+        with fleet.database(self.state) as db:
+            db.execute("INSERT INTO probe_info_reports VALUES (?,?)", ("alpha", encoded))
+        decoding = Event()
+        release_decode = Event()
+        loads = json.loads
+
+        def decode(value):
+            if value == encoded:
+                decoding.set()
+                if not release_decode.wait(timeout=10):
+                    raise TimeoutError("dashboard fixture was not released")
+            return loads(value)
+
+        with patch.object(fleet.json, "loads", side_effect=decode), ThreadPoolExecutor(max_workers=1) as pool:
+            dashboard = pool.submit(fleet.dashboard_data, self.state, self.now, days=7)
+            try:
+                self.assertTrue(decoding.wait(timeout=3))
+                self.assertEqual(self.send(node, offset=1), ("alpha", [], []))
+            finally:
+                release_decode.set()
+            self.assertEqual(dashboard.result(timeout=3)["probes"][0]["info"], info)
+        probe = fleet.dashboard_data(self.state, self.now + 1)["probes"][0]
+        self.assertEqual(probe["seen"], self.now + 1)
+        self.assertIsNone(probe["info"])
 
     def test_authelia_dashboard_requires_one_verified_identity(self):
         with self.assertRaisesRegex(ValueError, "private loopback"):
