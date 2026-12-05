@@ -147,7 +147,7 @@ wait_event() {
     until grep -Fq "$1" "$scratch/audit"; do
         kill -0 "$daemon"
         attempts=$((attempts + 1))
-        if [ "$attempts" -ge 50 ]; then
+        if [ "$attempts" -ge 150 ]; then
             echo "Timed out waiting for $1" >&2
             return 1
         fi

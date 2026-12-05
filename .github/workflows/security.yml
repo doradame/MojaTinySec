@@ -112,6 +112,8 @@ jobs:
               --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 || result=1
           done
           exit "$result"
+      - name: Verify the bundled SSO profile
+        run: python3 tests/fleet-compose-smoke.py "$COMPOSE_PROJECT_NAME"
       - if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
