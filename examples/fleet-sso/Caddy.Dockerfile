@@ -18,5 +18,5 @@ FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20f
 RUN apk add --no-cache --upgrade \
         busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
         libcrypto3=3.5.10-r0 libssl3=3.5.10-r0
-COPY --from=build /out/caddy /usr/bin/caddy
-COPY --from=build /src/caddy/LICENSE /usr/share/licenses/caddy/LICENSE
+COPY --from=build --chmod=0755 /out/caddy /usr/bin/caddy
+COPY --from=build --chmod=0644 /src/caddy/LICENSE /usr/share/licenses/caddy/LICENSE

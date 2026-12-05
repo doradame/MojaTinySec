@@ -59,7 +59,7 @@ FROM authelia/base:latest@sha256:26220175d60554380f0481a0dd19fe98534f74ccde28b26
 WORKDIR /app
 ENV PATH="/app:${PATH}" PUID=0 PGID=0 X_AUTHELIA_CONFIG=/config/configuration.yml
 
-COPY --from=build /out/authelia /app/authelia
+COPY --from=build --chmod=0755 /out/authelia /app/authelia
 COPY --from=upstream /app/LICENSE /app/entrypoint.sh /app/healthcheck.sh /app/.healthcheck.env ./
 
 EXPOSE 9091
