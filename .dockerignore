@@ -5,3 +5,6 @@
 !mojatinysec_engine.py
 !examples/
 !examples/fleet.Dockerfile
+!examples/fleet-sso/
+!examples/fleet-sso/Caddy.Dockerfile
+!examples/fleet-sso/Authelia.Dockerfile

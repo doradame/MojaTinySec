@@ -70,8 +70,9 @@ jobs:
 
   images:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
+      COMPOSE_PROJECT_NAME: mojatinysec-ci
       TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -90,15 +91,10 @@ jobs:
         run: |
           docker compose -f fleet.compose.yml config --quiet
           docker compose -f fleet.sso.compose.yml config --quiet
-          docker build -f examples/fleet.Dockerfile -t mojatinysec-fleet:ci .
+          docker compose -f fleet.sso.compose.yml build
           mkdir artifacts
-          docker save mojatinysec-fleet:ci -o artifacts/coordinator.tar
-          for service in gateway authelia; do
-            image=$(docker compose -f fleet.sso.compose.yml config --format json |
-              python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$service")
-            docker pull "$image"
-            docker tag "$image" "mojatinysec-$service:ci"
-            docker save "mojatinysec-$service:ci" -o "artifacts/$service.tar"
+          for service in coordinator gateway authelia; do
+            docker save "$COMPOSE_PROJECT_NAME-$service" -o "artifacts/$service.tar"
           done
       - name: Generate SBOMs and scan for fixable high and critical vulnerabilities
         run: |

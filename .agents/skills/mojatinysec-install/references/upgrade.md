@@ -14,6 +14,8 @@ For a mixed-version fleet, record the current build and last sync for each deplo
 
 For the bundled Authelia profile, update the Caddy configuration before serving requests with the new coordinator's `--trusted-edge-peer` option. Preserve the existing source header override in deployment-specific gateway files. When rolling back to a coordinator that predates the option, use its matching Compose profile or remove the option from that coordinator's command. [Public Fleet deployments](../../../../docs/fleet.md#public-https-deployments)
 
+The bundled SSO profile now builds patched Caddy and Authelia images. Run `docker compose … build gateway authelia coordinator` with the deployment's normal env-file, project name, and Compose files before recreating services. Check Authelia health before recreating the gateway and coordinator. Keep the existing image IDs and matching Compose files for rollback. [SSO guide](../../../../docs/fleet-sso.md)
+
 Before a coordinator rollback, compare its supported controls with the active deployment. If observers depend on coordinator-side voting restrictions, use a prior build that supports those permissions or arrange equivalent controls for those probes during rollback. Probe-only upgrades keep the coordinator's permission decisions.
 
 Before upgrading enforcing probes to a build with local Fleet snapshot limits, compare the present lease count and turnover with the documented defaults. During the first upgraded probe's sync, check its journal for `fleet_snapshot_rejected` and verify valid quarantines and ReportedIP independently. Match any override to the deployment's expected traffic.

@@ -1,6 +1,8 @@
 services:
   gateway:
-    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    build:
+      context: .
+      dockerfile: examples/fleet-sso/Caddy.Dockerfile
     user: "10001:10001"
     read_only: true
     cap_drop: [ALL]
@@ -59,7 +61,9 @@ services:
         restart: true
 
   authelia:
-    image: authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+    build:
+      context: .
+      dockerfile: examples/fleet-sso/Authelia.Dockerfile
     user: "10003:10003"
     restart: unless-stopped
     read_only: true
@@ -68,6 +72,7 @@ services:
     environment:
       X_AUTHELIA_CONFIG: /config/configuration.yml
       X_AUTHELIA_CONFIG_FILTERS: template
+      AUTHELIA_SERVER_DISABLE_HEALTHCHECK: "true"
       AUTHELIA_SESSION_SECRET_FILE: /private/session-secret
       AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /private/storage-key
       AUTHELIA_NOTIFIER_SMTP_PASSWORD_FILE: /private/resend-key
@@ -91,3 +96,9 @@ services:
           create_host_path: false
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,uid=10003,gid=10003,mode=0700,size=16m
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1:9091/api/health]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s

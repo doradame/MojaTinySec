@@ -97,7 +97,7 @@ The coordinator writes JSON audit events to its local service log. To enable dir
 
 Use the same [TLS and client certificate settings as for an instance](operations.md#graylog). Certificate paths must be readable inside the coordinator runtime. With Compose, mount certificate material read-only or put it in a protected subdirectory of the state mount. Keep the audit file and credentials outside the source checkout. Without an audit file, the coordinator uses local logging. If the file cannot be loaded, the coordinator logs `fleet_audit_config_invalid` and continues to operate with local logging. The `audit-test` command fails for invalid configuration.
 
-With the deployed Compose profile and its usual options, run `docker compose -f fleet.sso.compose.yml exec coordinator audit-test fleet-prod-check`. For a native coordinator, use `mojatinysec fleet --state /path/to/fleet.sqlite3 audit-test fleet-prod-check` with the same audit config option as the service, if applicable. Confirm `event:graylog_test AND verification_id:"fleet-prod-check"` in Graylog. Restart the coordinator to load the file and verify `fleet_coordinator_started` and a fresh probe sync. Coordinator messages include `component:fleet_coordinator` and report enrollments, quarantines and witness names, administrative changes, and refresh activity.
+With the deployed Compose profile and its usual options, run `docker compose -f fleet.sso.compose.yml run --rm --no-deps coordinator audit-test fleet-prod-check`. For a native coordinator, use `mojatinysec fleet --state /path/to/fleet.sqlite3 audit-test fleet-prod-check` with the same audit config option as the service, if applicable. Confirm `event:graylog_test AND verification_id:"fleet-prod-check"` in Graylog. Restart the coordinator to load the file and verify `fleet_coordinator_started` and a fresh probe sync. Coordinator messages include `component:fleet_coordinator` and report enrollments, quarantines and witness names, administrative changes, and refresh activity.
 
 ## Enroll one probe
 
@@ -105,7 +105,7 @@ With the deployed Compose profile and its usual options, run `docker compose -f 
 2. On the coordinator, issue a named invitation from a trusted terminal. It is valid for ten minutes and can enroll one node. Keep the invitation out of chat logs and support transcripts.
 
    ```sh
-   docker compose --env-file /absolute/fleet.env -f fleet.compose.yml exec coordinator invite vps-staging
+   docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm --no-deps coordinator invite vps-staging
    ```
 
 3. On that VPS, paste the invitation into the hidden prompt. Repeat `--rule` to select more than one rule. Omit all rules for a recipient that only receives fleet decisions. Add `--reportedip` if this probe should use the coordinator's ReportedIP snapshot.
