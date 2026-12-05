@@ -16,7 +16,9 @@ The MojaTinySec source and documentation are distributed under the [MIT License]
 
 Optional integrations consume the access logs of [Apache HTTP Server](https://github.com/apache/httpd/blob/trunk/LICENSE), [Caddy](https://github.com/caddyserver/caddy/blob/master/LICENSE), or [Nginx](https://github.com/nginx/nginx/blob/master/LICENSE). Optional GELF forwarding sends records over UDP, TCP, or TLS to a separate receiver, such as Graylog. For Graylog server, see its [SSPL version 1 license](https://github.com/Graylog2/graylog2-server/blob/master/LICENSE).
 
-The optional Fleet Guard SSO stack builds Caddy and Authelia from upstream releases and uses their images as runtime bases. Both projects use the Apache License 2.0. The builds use Go and pnpm. Authelia sends verification emails through the Resend SMTP service. [Caddy license](https://github.com/caddyserver/caddy/blob/v2.11.9/LICENSE) · [Authelia license](https://github.com/authelia/authelia/blob/v4.39.28/LICENSE) · [Go license](https://go.dev/LICENSE) · [pnpm license](https://github.com/pnpm/pnpm/blob/main/LICENSE) · [Resend SMTP](https://resend.com/docs/send-with-smtp)
+The optional Fleet Guard SSO stack builds Caddy and Authelia from upstream releases. Both projects use the Apache License 2.0. The builds use Go and pnpm. Authelia sends verification emails through the Resend SMTP service. [Caddy license](https://github.com/caddyserver/caddy/blob/v2.11.9/LICENSE) · [Authelia license](https://github.com/authelia/authelia/blob/v4.39.28/LICENSE) · [Go license](https://go.dev/LICENSE) · [pnpm license](https://github.com/pnpm/pnpm/blob/main/LICENSE) · [Resend SMTP](https://resend.com/docs/send-with-smtp)
+
+The Authelia image uses Ubuntu packages with their own terms and notices under `/usr/share/doc`. It includes the MIT-licensed `su-exec` launch helper from the upstream Authelia image. [Ubuntu package notices](https://ubuntu.com/project/docs/how-ubuntu-is-made/concepts/debian-directory/) · [su-exec license](examples/fleet-sso/su-exec.LICENSE)
 
 ## IP geolocation and reputation data
 

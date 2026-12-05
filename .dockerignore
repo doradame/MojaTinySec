@@ -8,3 +8,4 @@
 !examples/fleet-sso/
 !examples/fleet-sso/Caddy.Dockerfile
 !examples/fleet-sso/Authelia.Dockerfile
+!examples/fleet-sso/su-exec.LICENSE

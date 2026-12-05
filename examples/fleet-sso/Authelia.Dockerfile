@@ -53,12 +53,18 @@ RUN version_package=github.com/authelia/authelia/v4/internal/utils \
 
 FROM authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54 AS upstream
 
-# The separate base receives OS security updates between Authelia releases.
-FROM authelia/base:latest@sha256:26220175d60554380f0481a0dd19fe98534f74ccde28b269a9ffc3881e885e0a
+# Keep the Ubuntu package inventory available for the runtime image scan.
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata wget \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 ENV PATH="/app:${PATH}" PUID=0 PGID=0 X_AUTHELIA_CONFIG=/config/configuration.yml
 
+COPY --from=upstream --chmod=0755 /usr/sbin/su-exec /usr/sbin/su-exec
+COPY --chmod=0644 examples/fleet-sso/su-exec.LICENSE /usr/share/doc/su-exec/copyright
 COPY --from=build --chmod=0755 /out/authelia /app/authelia
 COPY --from=upstream /app/LICENSE /app/entrypoint.sh /app/healthcheck.sh /app/.healthcheck.env ./
 

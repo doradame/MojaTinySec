@@ -104,6 +104,9 @@ jobs:
               "$TRIVY_IMAGE" image --input "/images/$service.tar" --format cyclonedx --no-progress --skip-version-check \
               > "artifacts/$service.cdx.json"
           done
+          jq -e 'any(.components[]; (.purl // "") | startswith("pkg:deb/ubuntu/libc6@"))
+            and any(.components[]; (.purl // "") | startswith("pkg:deb/ubuntu/libssl3t64@"))' \
+            artifacts/authelia.cdx.json > /dev/null
           result=0
           for service in coordinator gateway authelia; do
             docker run --rm --mount "type=bind,source=$GITHUB_WORKSPACE/artifacts,target=/images,readonly" \
