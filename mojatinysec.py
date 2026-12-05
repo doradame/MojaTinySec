@@ -78,6 +78,7 @@ REFRESH = 30
 GRAYLOG_DNS_REFRESH = 300
 GRAYLOG_RETRY = 30
 FIREWALL_CHECK = 2
+PUBLISH_LOCK_RECOVERY_WAIT = 8
 FIREWALL_SET_CHECK = 5
 FIREWALL_SET_TIMEOUT = 90
 FIREWALL_COMPARE_TIMEOUT = 60
@@ -722,27 +723,62 @@ def publish_lock_script(config, replace=False):
 
 
 def bootstrap_publish_lock(config, audit):
-    if not publish_lock_script(config):
+    script = publish_lock_script(config)
+    if not script:
         audit.emit("publish_lock_bootstrap_inactive")
         return
-    try:
-        lock = service_lock()
-    except ValueError:
-        expected = expected_rule_ids(config)
+    deadline = time.monotonic() + PUBLISH_LOCK_RECOVERY_WAIT
+    waited = False
+    expected = expected_rule_ids(config)
+    marker = RUN_DIR / "trial.json"
+    trial_message = "complete or roll back the pending MojaTinySec trial before starting Docker"
+    while not waited or time.monotonic() < deadline:
+        if marker.exists():
+            raise ValueError(trial_message)
         try:
-            active = json.loads((RUN_DIR / "active.json").read_text())
-            fingerprint = active.get("rule_fingerprint") if isinstance(active, dict) else None
-            same_policy = bool(fingerprint and active.get("rule_ids") == expected and not active.get("trial_expires_at"))
-        except (OSError, ValueError):
-            same_policy = False
-        if not same_policy or firewall_drift(firewall_snapshot(), expected, fingerprint)[0]:
-            raise ValueError("the running service could not verify the installed Publish Lock policy") from None
-        audit.emit("publish_lock_bootstrap_already_loaded")
-        return
-    with lock:
-        _, replace = firewall_drift(firewall_snapshot(), None)
-        nft("-f", "-", script=publish_lock_script(config, replace="publish_lock" in replace))
-    audit.emit("publish_lock_bootstrap_loaded")
+            lock = service_lock()
+        except ValueError:
+            issues = running_publish_lock_issues(expected, deadline)
+            if not issues:
+                if marker.exists():
+                    raise ValueError(trial_message) from None
+                audit.emit("publish_lock_bootstrap_already_loaded")
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not waited:
+                audit.emit("publish_lock_bootstrap_waiting", 4, detail=", ".join(issues))
+                waited = True
+            time.sleep(min(POLL, remaining))
+        else:
+            with lock:
+                if marker.exists():
+                    raise ValueError(trial_message)
+                _, replace = firewall_drift(firewall_snapshot(), None)
+                if "publish_lock" in replace:
+                    script = publish_lock_script(config, replace=True)
+                nft("-f", "-", script=script)
+            audit.emit("publish_lock_bootstrap_loaded")
+            return
+    raise ValueError("the running service could not verify the installed Publish Lock policy before the deadline")
+
+
+def running_publish_lock_issues(expected, deadline):
+    try:
+        active = json.loads((RUN_DIR / "active.json").read_text())
+        fingerprint = active.get("rule_fingerprint") if isinstance(active, dict) else None
+        same_policy = (fingerprint and active.get("mode") == "enforce" and active.get("rule_ids") == expected
+                       and not active.get("trial_expires_at"))
+    except (OSError, ValueError):
+        same_policy = False
+    if not same_policy:
+        raise ValueError("the running service could not verify the installed Publish Lock policy") from None
+    try:
+        issues, _ = firewall_drift(firewall_snapshot(deadline=deadline), expected, fingerprint)
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        raise ValueError("the running service could not verify the installed Publish Lock policy before the deadline") from error
+    return issues
 
 
 def element(verb, name, entries):
@@ -772,23 +808,29 @@ def nft(*args, script=None, check=True, timeout=30):
                           check=check, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
 
 
-def firewall_exists():
+def firewall_exists(timeout=5):
     # Distinguish an absent table from an unavailable or unauthorized firewall.
-    tables = json.loads(nft("-j", "list", "tables", timeout=5).stdout)["nftables"]
+    tables = json.loads(nft("-j", "list", "tables", timeout=timeout).stdout)["nftables"]
     return any(entry.get("table", {}).get("family") == "inet"
                and entry["table"].get("name") == "mojatinysec" for entry in tables)
 
 
-def firewall_snapshot():
+def firewall_snapshot(*, deadline=None):
+    def timeout():
+        remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("nftables snapshot deadline exceeded")
+        return remaining
+
     # Older nft versions can load large sets even for a terse table listing.
     snapshot = []
     for name in CHAINS:
-        result = nft("-j", "-t", "list", "chain", *TABLE.split(), name, check=False, timeout=5)
+        result = nft("-j", "-t", "list", "chain", *TABLE.split(), name, check=False, timeout=timeout())
         if result.returncode and "No such file or directory" in result.stderr:
             continue
         result.check_returncode()
         snapshot.extend(json.loads(result.stdout)["nftables"])
-    if snapshot or firewall_exists():
+    if snapshot or firewall_exists(timeout=timeout()):
         return snapshot
     return None
 

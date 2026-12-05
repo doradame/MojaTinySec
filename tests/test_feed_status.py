@@ -86,6 +86,16 @@ class FeedStatusTests(unittest.TestCase):
             ("-j", "-t", "list", "chain", "inet", "mojatinysec", chain) for chain in sec.CHAINS
         ])
 
+    def test_snapshot_passes_the_shared_deadline_to_each_kernel_read(self):
+        replies = [subprocess.CompletedProcess([], 0, json.dumps({"nftables": [entry]}), "")
+                   for entry in self.snapshot(False)[1:]]
+        with patch.object(sec.time, "monotonic", side_effect=[100, 103.75, 104]), patch.object(
+                sec, "nft", side_effect=replies) as nft:
+            sec.firewall_snapshot(deadline=104)
+            with self.assertRaisesRegex(TimeoutError, "snapshot deadline"):
+                sec.firewall_snapshot(deadline=104)
+            self.assertEqual([call.kwargs["timeout"] for call in nft.call_args_list], [4, 0.25])
+
     def test_firewall_check_distinguishes_shutdown_from_an_unexpected_nft_interruption(self):
         runtime = sec.Runtime(self.config, Mock())
         error = subprocess.CalledProcessError(-signal.SIGTERM, ["nft", "list", "chain"])
