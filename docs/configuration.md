@@ -97,6 +97,8 @@ For DB-IP on a systemd host, the optional updater and its units check daily for 
 4. Run `sudo mojatinysec doctor`, then start or restart MojaTinySec. Enable
    `mojatinysec-dbip-update.timer` with `sudo systemctl enable --now`.
 
+The bundled DB-IP unit runs without Linux capabilities. It keeps `config.json` read-only and allows publication in `/etc/mojatinysec`. Keep the stock configuration and archive readable by the updater through their normal file ownership and mode. For an existing custom unit, check its effective paths and permissions before adopting the bundled sandbox. [DB-IP service](../examples/systemd/mojatinysec-dbip-update.service)
+
 ### Reputation
 
 Local GeoIP CSV readers cap each decompressed input at 128 MiB and limit the number of selected ranges. Local reputation snapshots have a 32 MiB file limit, in addition to entry and expiry checks. Regular files are required for these inputs.
