@@ -79,7 +79,10 @@ GRAYLOG_DNS_REFRESH = 300
 GRAYLOG_RETRY = 30
 FIREWALL_CHECK = 2
 FIREWALL_SET_CHECK = 5
-FIREWALL_SET_TIMEOUT = 60
+FIREWALL_SET_TIMEOUT = 90
+FIREWALL_COMPARE_TIMEOUT = 60
+FIREWALL_INLINE_SET_BYTES = 256 * 1024
+SET_VERIFY_COMMAND = "--verify-nft-set-v1"
 SET_EXPIRY_MARGIN = 3
 BAN_SET_LOG_INTERVAL = 60
 BAN_BATCH = 128
@@ -964,6 +967,23 @@ def kernel_set_status(name, entries, items, started, finished, *, preserve_untra
     return "matches", ()
 
 
+def verify_set_dump(name, entries, dump, started, finished, write_delay):
+    items = json.load(dump)["nftables"] if dump is not None else None
+    return kernel_set_status(name, entries, items, started, finished,
+                             preserve_untracked=name.startswith(("ban", "trialban")), write_delay=write_delay)
+
+
+def set_verify_command(arguments):
+    # Keep this private verifier compatible with a running daemon during file replacement.
+    name, descriptor, started, finished, delay = arguments
+    with os.fdopen(int(descriptor), encoding="utf-8") as expected:
+        rows = (line.rstrip("\n").split("\t", 1) for line in expected)
+        entries = ((value, float(deadline) if deadline else None) for value, deadline in rows)
+        outcome = verify_set_dump(name, entries, sys.stdin.buffer, float(started), float(finished), float(delay))
+    print(json.dumps(outcome))
+    return 0
+
+
 class NftSetCheck:
     def __init__(self, name, entries, context, write_delay=0):
         self.name = name
@@ -975,29 +995,41 @@ class NftSetCheck:
         self.thread = Thread(target=self.run, args=(entries, write_delay), name="nft-set-check", daemon=True)
         self.thread.start()
 
-    def read(self):
+    def execute(self, args, timeout, **options):
+        with self.lock:
+            if self.cancelled:
+                raise OSError("set verification cancelled")
+            self.process = subprocess.Popen(args, stderr=subprocess.PIPE, text=True,
+                                            env={**os.environ, "LC_ALL": "C"}, **options)
+        with self.process as process:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+    def read(self, dump):
         args = ["nft", "-j", "list", "set", *TABLE.split(), self.name]
-        # Spool stdout to disk so the subprocess pipe does not keep a second copy of large dumps.
-        with TemporaryFile(mode="w+t", encoding="utf-8") as dump:
-            with self.lock:
-                if self.cancelled:
-                    return None, time.time()
-                self.process = subprocess.Popen(args, stdout=dump, stderr=subprocess.PIPE, text=True,
-                                                env={**os.environ, "LC_ALL": "C"})
-            with self.process as process:
-                try:
-                    _, stderr = process.communicate(timeout=FIREWALL_SET_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.communicate()
-                    raise
-                if process.returncode:
-                    if "No such file or directory" in stderr:
-                        return None, time.time()
-                    raise subprocess.CalledProcessError(process.returncode, args, stderr=stderr)
-            finished = time.time()
-            dump.seek(0)
-            return json.load(dump)["nftables"], finished
+        result = self.execute(args, FIREWALL_SET_TIMEOUT, stdout=dump)
+        if result.returncode and "No such file or directory" in result.stderr:
+            return False
+        result.check_returncode()
+        return True
+
+    def verify_large(self, entries, dump, started, finished, write_delay):
+        # Send files by descriptor and keep the raw JSON and comparison allocations out of the daemon.
+        with TemporaryFile(mode="w+t", encoding="utf-8") as expected:
+            expected.writelines(f"{value}\t{deadline if deadline is not None else ''}\n" for value, deadline in entries)
+            expected.seek(0)
+            fd = expected.fileno()
+            args = [sys.executable, "-EsB", os.path.abspath(__file__), SET_VERIFY_COMMAND,
+                    self.name, str(fd), str(started), str(finished), str(write_delay)]
+            result = self.execute(args, FIREWALL_COMPARE_TIMEOUT, stdin=dump, stdout=subprocess.PIPE, pass_fds=(fd,))
+            result.check_returncode()
+        state, repairs = json.loads(result.stdout)
+        return state, tuple((value, deadline) for value, deadline in repairs)
 
     def run(self, entries, write_delay):
         local_ban = self.name.startswith(("ban", "trialban"))
@@ -1005,10 +1037,17 @@ class NftSetCheck:
             # Snapshot local bans before listing the kernel. Later additions are allowed.
             if local_ban:
                 entries = tuple(entries)
-            started = time.time()
-            items, finished = self.read()
-            state, repairs = kernel_set_status(self.name, entries, items, started, finished,
-                                               preserve_untracked=local_ban, write_delay=write_delay)
+            # Spool the dump so a large subprocess pipe buffer never accumulates in the daemon.
+            with TemporaryFile() as dump:
+                started = time.time()
+                found = self.read(dump)
+                finished = time.time()
+                dump.seek(0)
+                if found and os.fstat(dump.fileno()).st_size > FIREWALL_INLINE_SET_BYTES:
+                    state, repairs = self.verify_large(entries, dump, started, finished, write_delay)
+                else:
+                    state, repairs = verify_set_dump(self.name, entries, dump if found else None,
+                                                     started, finished, write_delay)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
             self.outcome = "unverified", error_text(error), ()
         else:
@@ -4204,4 +4243,9 @@ def service_lock():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == [SET_VERIFY_COMMAND]:
+        try:
+            sys.exit(set_verify_command(sys.argv[2:]))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            sys.exit(error_text(error))
     sys.exit(main())

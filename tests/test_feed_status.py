@@ -189,7 +189,7 @@ class FeedStatusTests(unittest.TestCase):
         runtime = sec.Runtime(self.config, Mock())
         runtime.rule_fingerprint = sec.firewall_expression_digest(self.snapshot(True))
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(
-                sec.NftSetCheck, "read", return_value=(None, 0)), patch.object(
+                sec.NftSetCheck, "read", return_value=False), patch.object(
                 sec, "kernel_set_status", side_effect=[("contents differ", ()), ("matches", ())]), patch.object(sec, "apply_policy") as apply, patch.object(
                 sec, "firewall_snapshot", return_value=self.snapshot(True)):
             runtime.check_firewall_sets(0)
@@ -210,11 +210,11 @@ class FeedStatusTests(unittest.TestCase):
         runtime = sec.Runtime(self.config, Mock())
         arrived, release = Event(), Event()
 
-        def delayed_read():
+        def delayed_read(_dump):
             arrived.set()
             if not release.wait(5):
                 raise TimeoutError("test did not release the reader")
-            return None, sec.time.time()
+            return False
 
         with patch.object(sec.NftSetCheck, "read", side_effect=delayed_read), patch.object(
                 sec, "apply_policy") as apply, patch.object(sec, "remove_ban", side_effect=lambda ip, *_: ip):
@@ -239,12 +239,13 @@ class FeedStatusTests(unittest.TestCase):
         runtime = sec.Runtime(self.config, Mock())
         arrived, release = Event(), Event()
 
-        def delayed_read():
+        def delayed_read(dump):
             arrived.set()
             if not release.wait(5):
                 raise TimeoutError("test did not release the reader")
-            return ([{"set": {"name": "ban4", "type": "ipv4_addr", "flags": ["timeout"], "size": 100000}}],
-                    sec.time.time())
+            items = [{"set": {"name": "ban4", "type": "ipv4_addr", "flags": ["timeout"], "size": 100000}}]
+            dump.write(json.dumps({"nftables": items}).encode())
+            return True
 
         with patch.object(sec, "RUN_DIR", self.directory), patch.object(sec.NftSetCheck, "read", side_effect=delayed_read), patch.object(
                 sec, "apply_policy") as apply, patch.object(sec, "nft"):
@@ -316,6 +317,45 @@ class FeedStatusTests(unittest.TestCase):
             self.assertLess(job.process.wait(timeout=1), 0)
             job.thread.join(1)
             self.assertFalse(job.thread.is_alive())
+
+    def test_large_dump_is_checked_outside_the_daemon_and_returns_only_tracked_repairs(self):
+        expiry = int(sec.time.time()) + 60
+        elements = [{"elem": {"val": "192.0.2.1", "expires": 5}}, "192.0.2.2"]
+        items = [{"set": {"name": "ban4", "type": "ipv4_addr", "flags": ["timeout"], "size": 100000,
+                          "elem": elements}}]
+
+        def read(dump):
+            dump.write(json.dumps({"nftables": items}).encode())
+            return True
+
+        with patch.object(sec.NftSetCheck, "read", side_effect=read), patch.object(
+                sec, "FIREWALL_INLINE_SET_BYTES", 0), patch.object(sec, "kernel_set_status") as compare:
+            job = sec.NftSetCheck("ban4", (("192.0.2.1", expiry),), ())
+            self.addCleanup(job.close)
+            job.thread.join(10)
+            self.assertEqual(job.outcome, ("expiry differs", None, (("192.0.2.1", expiry),)))
+            items[:] = [{"set": {"name": "geo6", "type": "ipv6_addr", "flags": ["interval"],
+                                 "elem": [{"prefix": {"addr": "2001:db8::", "len": 32}}]}}]
+            job = sec.NftSetCheck("geo6", (("2001:db8::/32", None),), ())
+            self.addCleanup(job.close)
+            job.thread.join(10)
+            self.assertEqual(job.outcome, ("matches", None, ()))
+            compare.assert_not_called()
+
+    def test_large_dump_decode_error_cannot_request_a_repair(self):
+        def malformed_read(dump):
+            dump.write(b"{")
+            return True
+
+        with patch.object(sec.NftSetCheck, "read", side_effect=malformed_read), patch.object(
+                sec, "FIREWALL_INLINE_SET_BYTES", 0):
+            job = sec.NftSetCheck("allow4", (), ())
+            self.addCleanup(job.close)
+            job.thread.join(10)
+            state, detail, repairs = job.outcome
+        self.assertEqual(state, "unverified")
+        self.assertTrue(detail)
+        self.assertEqual(repairs, ())
 
     def test_doctor_in_observation_rejects_missing_feed(self):
         config = self.directory / "config.json"
