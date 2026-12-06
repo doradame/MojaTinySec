@@ -144,7 +144,7 @@ CONFIG
 
 wait_event() {
     attempts=0
-    until grep -Fq "$1" "$scratch/audit"; do
+    until grep -Eq "$1" "$scratch/audit"; do
         kill -0 "$daemon"
         attempts=$((attempts + 1))
         if [ "$attempts" -ge 150 ]; then
@@ -223,9 +223,11 @@ must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
 must_block --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
 must_block --interface 2001:db8::7 'http://[2001:db8::1]:18082/probe'
 nft delete table inet mojatinysec
-wait_event '"event": "firewall_restored"'
+# The asynchronous set verifier can restore the policy before the next rule check.
+wait_event '"event": "firewall_restored"|"event": "firewall_set_reloaded".*"reason": "missing"'
 must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
 must_block --interface 2001:db8::7 'http://[2001:db8::1]:18082/probe'
+request --interface 192.0.2.4 http://192.0.2.1:18081/probe
 python3 mojatinysec.py unban 192.0.2.2
 request --interface 192.0.2.2 http://192.0.2.1:18081/probe
 sleep 12
