@@ -87,7 +87,7 @@ fleet_sso run --rm coordinator init
 fleet_sso up -d
 ```
 
-Open the dashboard URL and sign in through the portal. Request the verification email to register your authenticator, then finish two-factor sign-in. Confirm that a browser with no session is redirected and that a probe still enrolls or syncs. Invite probes from the coordinator with `fleet_sso run --rm --no-deps coordinator invite vps-01` and use the [normal join procedure](fleet.md#enroll-one-probe).
+Open the dashboard URL and sign in through the portal. Request the verification email to register your authenticator, then finish two-factor sign-in. Confirm that a browser with no session is redirected and that a probe still enrolls or syncs. Use `fleet_sso run --rm --no-deps coordinator invite vps-01 --output-file /var/lib/mojatinysec-fleet/vps-01.invite` and follow the [normal join procedure](fleet.md#enroll-one-probe).
 
 For an existing SSO deployment, keep the same Compose project, certificate, published URL, storage directories, and secret files. Build all three services, wait for Authelia to become healthy, then recreate the gateway and coordinator together.
 

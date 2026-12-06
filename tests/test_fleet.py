@@ -116,6 +116,67 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT token FROM probes").fetchone()[0], fleet.hash_token(probe))
             self.assertEqual(db.execute("SELECT admin FROM metadata").fetchone()[0], fleet.hash_token(self.admin))
 
+    def test_cli_writes_credentials_without_emitting_them(self):
+        state = self.path / "new-fleet.sqlite3"
+        password_file = self.path / "password"
+        invite_file = self.path / "invite"
+        command = [sys.executable, sec.__file__, "fleet", "--state", str(state)]
+
+        def cli(*args, check=True):
+            return subprocess.run(command + list(args), capture_output=True, text=True, timeout=10, check=check)
+
+        refused = cli("init", "--dashboard-auth", "authelia", "--url", self.url,
+                      "--output-file", str(password_file), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(state.exists())
+        self.assertFalse(password_file.exists())
+
+        initialized = cli("init", "--dashboard-auth", "basic", "--url", self.url, "--output-file", str(password_file))
+        password = fleet.token(fleet.read_secret(password_file).decode("ascii").strip())
+        self.assertEqual(password_file.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(password in initialized.stdout + initialized.stderr)
+        with fleet.database(state) as db:
+            self.assertEqual(db.execute("SELECT admin FROM metadata").fetchone()[0], fleet.hash_token(password))
+
+        invite_file.symlink_to(password_file)
+        refused = cli("invite", "probe", "--output-file", str(invite_file), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertTrue(invite_file.is_symlink())
+        self.assertTrue(password_file.read_text().strip() == password)
+        with fleet.database(state) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM invites").fetchone()[0], 0)
+
+        invite_file.unlink()
+        issued = cli("invite", "probe", "--output-file", str(invite_file))
+        invitation = fleet.read_secret(invite_file).decode("ascii").strip()
+        self.assertEqual(invite_file.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(invitation in issued.stdout + issued.stderr)
+        url, token = fleet.decode_invite(invitation)
+        self.assertEqual(url, self.url)
+
+        refused = cli("invite", "probe", "--output-file", str(invite_file), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertTrue(invite_file.read_text().strip() == invitation)
+        self.assertEqual(fleet.redeem(state, token, secrets.token_urlsafe(32), int(time.time())), "probe")
+        legacy = cli("invite", "legacy-probe")
+        self.assertEqual(fleet.decode_invite(legacy.stdout.splitlines()[-1])[0], self.url)
+
+    def test_credential_write_failure_rolls_back_fleet_state(self):
+        state = self.path / "new-fleet.sqlite3"
+        output = self.path / "credential"
+        with patch.object(fleet.os, "fsync", side_effect=OSError("fixture write failed")):
+            with self.assertRaisesRegex(OSError, "fixture write failed"), fleet.new_secret_output(output) as save:
+                fleet.initialize(state, self.url, 2, 600, 120, save_credential=save)
+            self.assertFalse(state.exists())
+            self.assertFalse(output.exists())
+
+            with self.assertRaisesRegex(OSError, "fixture write failed"), fleet.new_secret_output(output) as save:
+                fleet.create_invite(self.state, "probe", observer=True, save_credential=save)
+            self.assertFalse(output.exists())
+        with fleet.database(self.state) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM invites").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM probe_vote_blocks").fetchone()[0], 0)
+
     def test_request_reads_share_one_deadline(self):
         connection = Mock()
         connection.recv_into.return_value = 1

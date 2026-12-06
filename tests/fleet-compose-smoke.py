@@ -206,14 +206,22 @@ def smoke(images, work):
     build = identity()
 
     def enroll(name, modern):
-        output = compose("exec", "-T", "coordinator", "python3", "mojatinysec.py", "fleet", "invite", name, capture=True)
-        url, invite = decode_invite(output.splitlines()[-1])
+        filename = f"{name}.invite"
+        path = str(state / filename)
+        output = compose("exec", "-T", "coordinator", "python3", "mojatinysec.py", "fleet", "invite", name,
+                         "--output-file", f"/var/lib/mojatinysec-fleet/{filename}", capture=True)
+        mode = subprocess.check_output(["sudo", "-n", "stat", "-c", "%a", path], text=True, timeout=10).strip()
+        invitation = subprocess.check_output(["sudo", "-n", "cat", "--", path], text=True, timeout=10).strip()
+        if mode != "600" or invitation in output:
+            raise RuntimeError("The invitation was not delivered privately")
+        url, invite = decode_invite(invitation)
         if url != fleet_url:
             raise RuntimeError("The invitation advertised an unexpected URL")
         token = secrets.token_urlsafe(32)
         status, _, content = request(fleet, "/v1/join", body={"invite": invite, "token": token})
         if status != 200 or json.loads(content) != {"probe": name}:
             raise RuntimeError(f"{name} could not enroll through the gateway")
+        subprocess.run(["sudo", "-n", "rm", "--", path], check=True, timeout=10)
         header = work / f"{name}.header"
         header.touch(mode=0o600)
         header.write_text(f"Authorization: Bearer {token}\n")

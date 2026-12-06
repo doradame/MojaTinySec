@@ -4154,10 +4154,15 @@ def fleet_command(args, audit):
         print(fleet.generate_vote_key(args.key_file))
         return 0
     if args.fleet_action == "init":
+        if args.dashboard_auth == "authelia" and args.output_file is not None:
+            raise ValueError("--output-file for fleet init requires basic dashboard authentication")
         state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        password = fleet.initialize(state, args.url, args.quorum, args.window, args.duration)
+        with fleet.new_secret_output(args.output_file) as save:
+            password = fleet.initialize(state, args.url, args.quorum, args.window, args.duration, save_credential=save)
         if args.dashboard_auth == "authelia":
             print("Fleet Guard initialized. Sign in to the dashboard through Authelia.")
+        elif args.output_file is not None:
+            print(f"Dashboard password for admin saved to {args.output_file}")
         else:
             print("Dashboard username: admin")
             print(f"Dashboard password: {password}")
@@ -4178,9 +4183,13 @@ def fleet_command(args, audit):
     elif args.fleet_action == "audit-test":
         return audit_test(audit, args.verification_id)
     elif args.fleet_action == "invite":
-        invite = fleet.create_invite(state, args.name, observer=args.observer)
+        with fleet.new_secret_output(args.output_file) as save:
+            invite = fleet.create_invite(state, args.name, observer=args.observer, save_credential=save)
         audit.emit("fleet_invite_created", probe=args.name, lifetime=fleet.INVITE_LIFETIME)
-        print(invite)
+        if args.output_file is not None:
+            print(f"Fleet invitation saved to {args.output_file}")
+        else:
+            print(invite)
     elif args.fleet_action == "vote-permission":
         allowed = args.permission == "allow"
         withdrawn = fleet.set_vote_permission(state, args.name, allowed)
@@ -4228,6 +4237,8 @@ def fleet_arguments(commands):
     invite = actions.add_parser("invite", help="generate a one-use invitation")
     invite.add_argument("name")
     invite.add_argument("--observer", action="store_true", help="enroll a probe without Fleet voting permission")
+    for action, credential in ((initialize, "Basic dashboard password"), (invite, "invitation")):
+        action.add_argument("--output-file", type=absolute, help=f"write the {credential} to a new mode 0600 file")
     votes = actions.add_parser("vote-permission", help="allow or deny an enrolled probe's Fleet votes")
     votes.add_argument("name")
     votes.add_argument("permission", choices=("allow", "deny"))

@@ -66,11 +66,11 @@ sudo install -o 10001 -g 10001 -m 0600 /etc/letsencrypt/live/fleet.example.com/p
 
 Use a Certbot deploy hook for this lineage to copy the renewed pair and restart the Compose service. Run the two copy commands inside the hook using paths under `$RENEWED_LINEAGE`, then run `docker compose --project-directory /absolute/checkout --env-file /absolute/fleet.env -f /absolute/checkout/fleet.compose.yml restart coordinator`. Keep that hook and the environment file root-owned. [Certbot deploy hooks](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)
 
-Run these from the checkout and save the dashboard password in a password manager.
+Run these from the checkout. The init command saves the dashboard password to a new mode `0600` file in the mounted state directory. Use the actual host value of `FLEET_STATE_DIR` to retrieve it locally, move the password into your password manager, and remove the temporary file.
 
 ```sh
 docker compose --env-file /absolute/fleet.env -f fleet.compose.yml build
-docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm coordinator init
+docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm coordinator init --output-file /var/lib/mojatinysec-fleet/dashboard-password
 docker compose --env-file /absolute/fleet.env -f fleet.compose.yml up -d
 ```
 
@@ -81,12 +81,15 @@ Open `https://fleet.example.com:8443` and sign in as `admin` using the generated
 The installed CLI can run the same coordinator as an unprivileged local user. Store the database in a directory owned by that user, and initialize it with the reverse proxy's public HTTPS URL and port.
 
 ```sh
-state="$(mktemp -d)/fleet.sqlite3"
-mojatinysec fleet --state "$state" init --url https://fleet.example.com:8443
+private_dir=$(mktemp -d)
+state="$private_dir/fleet.sqlite3"
+mojatinysec fleet --state "$state" init --url https://fleet.example.com:8443 --output-file "$private_dir/dashboard-password"
 mojatinysec fleet --state "$state" serve --bind 127.0.0.1 --port 8878 --reportedip
 ```
 
 For a persistent deployment, use a fixed private state directory and supervise the command as an unprivileged service. Forward `/`, `/v1/join` and `/v1/sync` to the loopback listener. Preserve `Authorization`, cap request bodies at 32 KiB, and avoid logging Authorization headers or request bodies. Let the proxy handle the certificate and TLS policy. The CLI accepts `--tls-cert` and `--tls-key` for a direct TLS listener on any selected IP and port.
+
+`--output-file` takes an absolute path in an existing private directory and refuses to replace an existing file or symlink. With it, `fleet init` in Basic authentication mode writes the password alone, and `fleet invite` writes the complete invitation. Authelia manages its own login credentials. If you omit the option, the commands retain their existing terminal output. Use a private, unrecorded operator terminal for that workflow.
 
 ## Forward coordinator audit to Graylog
 
@@ -126,21 +129,21 @@ Recreate the coordinator with `docker compose -f PROFILE up -d --no-deps coordin
 ## Enroll one probe
 
 1. Install MojaTinySec and prepare its local ingress rules and log sources first. Choose existing rule names suitable for correlation, such as a repeated authentication attack or a path that your application never serves.
-2. On the coordinator, issue a named invitation from a trusted terminal. It is valid for ten minutes and can enroll one node. Keep the invitation out of chat logs and support transcripts.
+2. On the coordinator, issue a named invitation in a private file. It is valid for ten minutes and can enroll one node. For Compose, the file below appears under the host's `FLEET_STATE_DIR`. A native coordinator can use another private directory writable by its service account.
 
    ```sh
-   docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm --no-deps coordinator invite vps-staging
+   docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm --no-deps coordinator invite vps-staging --output-file /var/lib/mojatinysec-fleet/vps-staging.invite
    ```
 
-3. On that VPS, paste the invitation into the hidden prompt. Repeat `--rule` to select more than one rule. Omit all rules for a recipient that only receives fleet decisions. Add `--reportedip` if this probe should use the coordinator's ReportedIP snapshot.
+3. Transfer the invitation file through a private channel. On that VPS, put it in a protected directory with mode `0600`. Repeat `--rule` to select more than one rule. Omit all rules for a recipient that only receives fleet decisions. Add `--reportedip` if this probe should use the coordinator's ReportedIP snapshot.
 
    ```sh
-   sudo mojatinysec fleet join --coordinator https://fleet.example.com:8443 --rule high-confidence-probe --reportedip
+   sudo mojatinysec fleet join --coordinator https://fleet.example.com:8443 --invite-file /absolute/private/vps-staging.invite --rule high-confidence-probe --reportedip
    sudo mojatinysec doctor
    sudo systemctl restart mojatinysec
    ```
 
-4. Check that the probe is online and in `observe` in the dashboard. For automation, `fleet join --invite-file /absolute/private/invite` accepts a regular file with mode `0600`. The join command saves the unique token in a separate protected file. A lost enrollment response can be retried with the same invitation and local token before the invitation expires.
+4. Check that the probe is online and in `observe` in the dashboard, then remove the invitation copies. The join command saves the unique probe token in a separate protected file. A lost enrollment response can be retried with the same invitation and local token before the invitation expires. To enroll from a private terminal, omit `--invite-file` and paste the invitation into the hidden prompt. That workflow also works with older probe builds that predate `--invite-file`.
 
 Fleet settings live in the same policy JSON. The coordinator receives the IP, rule name, and observation time from explicitly selected rules on direct-ingress logs. Feed matches, Wazuh alerts, proxied sources, and trial events stay out of fleet votes. A probe in `observe` can still vote when its operator has selected fleet rules. On the receiver, `fleet.mode: "observe"` logs matches without adding fleet firewall rules. Use a normal policy trial with `fleet.mode` and the main `mode` both set to `enforce` to test activation. The nftables timeouts still expire when the coordinator is unreachable.
 

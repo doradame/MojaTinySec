@@ -211,6 +211,31 @@ def read_secret(path, limit=8192):
     return data
 
 
+@contextmanager
+def new_secret_output(path):
+    if path is None:
+        yield None
+        return
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(path.name, flags, 0o600, dir_fd=directory), "w", encoding="ascii") as output:
+            def save(value):
+                output.write(value + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+                os.fsync(directory)
+
+            try:
+                os.fchmod(output.fileno(), 0o600)
+                yield save
+            except BaseException:
+                os.unlink(path.name, dir_fd=directory)
+                raise
+    finally:
+        os.close(directory)
+
+
 def credentials(path):
     try:
         raw = json.loads(read_secret(path))
@@ -415,17 +440,22 @@ def database(path, *, create=False):
         flags |= os.O_CREAT | os.O_EXCL
     fd = os.open(path, flags, 0o600)
     try:
-        mode = os.fstat(fd).st_mode
-        if not stat.S_ISREG(mode) or mode & 0o077:
-            raise ValueError("Fleet Guard database must be a regular file with mode 0600")
-    finally:
-        os.close(fd)
-    with closing(sqlite3.connect(path, timeout=3)) as db, db:
-        db.row_factory = sqlite3.Row
-        yield db
+        try:
+            mode = os.fstat(fd).st_mode
+            if not stat.S_ISREG(mode) or mode & 0o077:
+                raise ValueError("Fleet Guard database must be a regular file with mode 0600")
+        finally:
+            os.close(fd)
+        with closing(sqlite3.connect(path, timeout=3)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
+    except BaseException:
+        if create:
+            path.unlink(missing_ok=True)
+        raise
 
 
-def initialize(path, url, quorum, window, ttl):
+def initialize(path, url, quorum, window, ttl, *, save_credential=None):
     url = hub_url(url)
     hostname = urlsplit(url).hostname
     if not re.fullmatch(r"(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*", hostname):
@@ -438,10 +468,12 @@ def initialize(path, url, quorum, window, ttl):
         db.execute("BEGIN IMMEDIATE")
         db.execute("INSERT INTO metadata VALUES (?, ?, ?, ?, ?)", (url, hash_token(password), quorum, window, ttl))
         ensure_history(db)
+        if save_credential is not None:
+            save_credential(password)
     return password
 
 
-def create_invite(path, probe, now=None, *, observer=False):
+def create_invite(path, probe, now=None, *, observer=False, save_credential=None):
     now = int(time.time()) if now is None else now
     name(probe)
     secret = secrets.token_urlsafe(32)
@@ -457,8 +489,11 @@ def create_invite(path, probe, now=None, *, observer=False):
             ensure_history(db)
             db.execute("INSERT OR IGNORE INTO probe_vote_blocks VALUES (?)", (probe,))
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
-    encoded = base64.urlsafe_b64encode(json.dumps({"url": url, "invite": secret}, separators=(",", ":")).encode())
-    return "mts1." + encoded.decode().rstrip("=")
+        encoded = base64.urlsafe_b64encode(json.dumps({"url": url, "invite": secret}, separators=(",", ":")).encode())
+        invitation = "mts1." + encoded.decode().rstrip("=")
+        if save_credential is not None:
+            save_credential(invitation)
+    return invitation
 
 
 def decode_invite(code):
