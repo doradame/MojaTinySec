@@ -1,0 +1,135 @@
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+from threading import Thread
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import mojatinysec as sec
+import mojatinysec_engine as engine
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.log = self.root / "access.log"
+        self.log.touch()
+        self.config = {
+            "mode": "enforce", "scope": {"interfaces": ["lo"], "tcp": [8443]},
+            "sources": [{"name": "edge", "path": str(self.log), "format": "json"}],
+            "rules": [{"name": "probe", "sources": ["edge"], "paths": ["/health-test"], "ban_seconds": 60}],
+            "allow": ["192.0.2.12/32"],
+        }
+
+    def local_dispatch(self):
+        return sec.FirewallRuntime(sec.Config(raw=self.config), Mock(), None)
+
+    def test_worker_requests_scoped_ban_and_helper_applies_only_owned_set(self):
+        privileged = self.local_dispatch()
+        client = Mock()
+        client.request.side_effect = lambda action, **fields: privileged.engine_command({"action": action, **fields})
+        policy = client.request("policy")
+        worker = sec.RemoteRuntime(policy, client)
+        for follower in worker.followers:
+            follower.open()
+            self.addCleanup(follower.close)
+        record = {"ts": time.time(), "ip": "192.0.2.10", "peer_ip": "192.0.2.10",
+                  "host": "web.example", "method": "GET", "path": "/health-test", "status": 404}
+        self.log.write_text(json.dumps(record) + "\n")
+        with patch.object(sec, "nft") as nft, patch.object(worker.audit, "emit"):
+            worker.process()
+        nft.assert_called_once()
+        self.assertIn("add element inet mojatinysec ban4 { 192.0.2.10 timeout", nft.call_args.kwargs["script"])
+        self.assertEqual(privileged.followers, [])
+        self.assertEqual(client.request.call_args.args, ("bans",))
+
+    def test_unauthorized_firewall_operations_leave_kernel_untouched(self):
+        runtime = self.local_dispatch()
+        message = {"action": "bans", "generation": runtime.engine_generation}
+        expiry = time.time() + 30
+        with patch.object(sec, "nft") as nft:
+            with self.assertRaisesRegex(ValueError, "exempt"):
+                runtime.engine_command(dict(message, rows=[["192.0.2.12", "edge", "probe", expiry]]))
+            with self.assertRaisesRegex(ValueError, "configured direct source"):
+                runtime.engine_command(dict(message, rows=[["192.0.2.10", "edge", "probe", expiry + 3600]]))
+            with self.assertRaisesRegex(ValueError, "policy changed"):
+                runtime.engine_command(dict(message, generation="previous", rows=[]))
+            with self.assertRaisesRegex(ValueError, "unknown policy engine operation"):
+                runtime.engine_command({"action": "policy-install", "generation": runtime.engine_generation})
+            nft.assert_not_called()
+
+    def test_split_firewall_keeps_renewal_limit_when_its_service_restarts(self):
+        self.config["fleet"] = {"credentials": str(self.root / "probe.json"), "mode": "enforce",
+                                "limits": {"max_continuous_quarantine": 40, "max_quarantine_ttl": 60}}
+        with patch.dict(os.environ, {"STATE_DIRECTORY": str(self.root)}), patch.object(
+                sec.time, "time", return_value=1000), patch.object(sec.time, "monotonic", return_value=100), patch.object(
+                sec, "nft") as nft:
+            original = self.local_dispatch()
+            original.install_engine_fleet({"8.8.8.8": 1030}, {})
+            nft.assert_called_once()
+            nft.reset_mock()
+
+        with patch.dict(os.environ, {"STATE_DIRECTORY": str(self.root)}), patch.object(
+                sec.time, "time", return_value=1010), patch.object(sec.time, "monotonic", return_value=110), patch.object(
+                sec, "nft") as nft:
+            restarted = self.local_dispatch()
+            self.assertEqual(restarted.fleet_snapshot, ({}, {}))
+            with self.assertRaisesRegex(ValueError, "continuous"):
+                restarted.install_engine_fleet({"8.8.8.8": 1041}, {})
+            nft.assert_not_called()
+
+    def test_trial_and_recovery_use_privileged_policy_without_opening_logs(self):
+        baseline = dict(self.config, mode="observe")
+        installed = self.root / "config.json"
+        installed.write_text(json.dumps(baseline))
+        runtime = sec.FirewallRuntime(sec.Config(raw=baseline), Mock(), None)
+        old_generation = runtime.engine_generation
+        with patch.multiple(sec, RUN_DIR=self.root, CONFIG_PATH=installed), patch.object(
+            sec, "firewall_exists", side_effect=[False, True]
+        ), patch.object(sec, "firewall_snapshot", return_value=None), patch.object(sec, "nft") as nft, patch.object(
+            sec.Follower, "open", side_effect=AssertionError("privileged service opened access logs")
+        ):
+            runtime.begin_trial(sec.Config(raw=self.config), 60)
+            self.assertNotEqual(runtime.engine_generation, old_generation)
+            result = runtime.engine_command({"action": "policy", "generation": old_generation})
+            self.assertTrue(result["trial"])
+            self.assertEqual(result["config"], self.config)
+            runtime.engine_command({"action": "trial-unavailable", "generation": runtime.engine_generation})
+            nft.assert_called_with("delete", "table", "inet", "mojatinysec")
+        self.assertIsNone(runtime.trial)
+        self.assertEqual(json.loads(installed.read_text()), baseline)
+
+    def test_unix_socket_checks_real_peer_credentials_before_dispatch(self):
+        path = self.root / "engine.sock"
+        dispatch = Mock(return_value={"generation": "current"})
+        with self.subTest("authorized peer"):
+            server = engine.FirewallSocket(path, os.geteuid(), os.getegid())
+            try:
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.connect(str(path))
+                    worker = Thread(target=server.poll, args=(dispatch,))
+                    worker.start()
+                    engine.send(connection, {"action": "policy"}, time.monotonic() + 2)
+                    result = engine.receive(connection, time.monotonic() + 2)
+                    worker.join(timeout=3)
+                self.assertEqual(result, {"ok": True, "generation": "current"})
+                dispatch.assert_called_once_with({"action": "policy"})
+            finally:
+                server.close()
+        with self.subTest("UID outside the policy engine"):
+            dispatch.reset_mock()
+            server = engine.FirewallSocket(path, os.geteuid() + 1, os.getegid())
+            try:
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.connect(str(path))
+                    server.poll(dispatch)
+                    connection.settimeout(1)
+                    self.assertEqual(connection.recv(1), b"")
+                dispatch.assert_not_called()
+            finally:
+                server.close()

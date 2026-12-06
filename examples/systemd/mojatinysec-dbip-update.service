@@ -6,4 +6,15 @@ After=network-online.target
 [Service]
 Type=oneshot
 UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/mojatinysec
+ReadOnlyPaths=/etc/mojatinysec/config.json
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
 ExecStart=/usr/local/sbin/mojatinysec-update-dbip

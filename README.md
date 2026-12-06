@@ -8,11 +8,11 @@ Start by observing your traffic. Preview a proposed policy against recent logs, 
 
 **Publish Lock** is an opt-in default-deny policy for Docker bridge publications that use forwarded DNAT. Keep the host ports you approve and block new TCP or UDP publications in scope from their first packet. [Set up Publish Lock](docs/operations.md#publish-lock)
 
-> **Status:** Early development. Local tests cover log parsing, policy decisions, GELF output, and trial recovery with a simulated firewall. End-to-end enforcement with nftables, systemd, and real Docker networking still needs verification on a VPS. Start in observation mode on a test host.
+> **Early field testing.** We've run MojaTinySec on several VPSs with live traffic for a few days. So far, it appears to be working as expected in the setups we've tested. We're still testing other deployment configurations.
 
 ## Quick start
 
-You need Python 3.10 or newer, nftables, systemd, and administrative access to the host. Run these commands from a checkout of this repository.
+You need Python 3.10 or newer, nftables, systemd, and administrative access to the host. For a signed deployment, prepare the verified source before running the installer. To evaluate the development branch, run it from your checkout. [Release verification](docs/releases.md)
 
 ```sh
 sudo apt install python3 nftables iproute2
@@ -40,7 +40,7 @@ Look for `would_ban` and `would_block` events. The starter config ships with geo
 
 ## Agent-assisted installation
 
-1. **Clone the repository.** Work on the Debian or Ubuntu target, or give your agent an authorized SSH session to that host so it can inspect the actual listeners, Docker mappings, and proxy logs.
+1. **Prepare the source.** For a signed deployment, use the verified source directory. To evaluate the development branch, clone the repository. Work on the Debian or Ubuntu target, or give your agent an authorized SSH session to that host so it can inspect the actual listeners, Docker mappings, and proxy logs. [Release verification](docs/releases.md)
 
    ```sh
    git clone https://github.com/doradame/MojaTinySec.git
@@ -105,7 +105,9 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor admin sign-in and email verification for authenticator enrollment |
 | [Temporary HTTP guards](docs/http-guard.md) | Preview and pause one HTTP operation on Caddy, Nginx, or Apache until a UTC expiry |
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
+| [Process isolation](docs/privilege-separation.md) | Optional unprivileged policy engine and privileged firewall service |
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
+| [Release verification](docs/releases.md) | Verify a signed version before installing or upgrading |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |
 
 ## License

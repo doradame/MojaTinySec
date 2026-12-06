@@ -68,9 +68,71 @@ class OperatorTests(unittest.TestCase):
                 self.assertEqual(report["decision"], "exempt")
                 self.assertEqual(member.call_count, 1)
 
+    def test_publish_lock_bootstrap_loads_only_the_publication_chain(self):
+        config = mojatinysec.Config(raw=dict(self.proposed, publish_lock={"enabled": True}))
+        audit = Mock()
+        with patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
+            mojatinysec.bootstrap_publish_lock(config, audit)
+        nft.assert_called_once()
+        script = nft.call_args.kwargs["script"]
+        self.assertIn("add chain inet mojatinysec publish_lock", script)
+        self.assertIn("ct original proto-dst != { 443, 8443 }", script)
+        self.assertNotIn("ingress", script)
+        self.assertNotIn("flush ruleset", script)
+        self.assertEqual(mojatinysec.publish_lock_script(mojatinysec.Config(raw=self.base)), "")
+
+    def test_running_bootstrap_checks_expression_fingerprint(self):
+        config = mojatinysec.Config(raw=dict(self.proposed, publish_lock={"enabled": True}))
+        snapshot = self.record_publish_lock(config)
+        audit = Mock()
+        with patch("mojatinysec.service_lock", side_effect=ValueError("in use")), patch(
+                "mojatinysec.firewall_snapshot", return_value=snapshot), patch("mojatinysec.nft") as nft:
+            mojatinysec.bootstrap_publish_lock(config, audit)
+            audit.emit.assert_called_once_with("publish_lock_bootstrap_already_loaded")
+            publish_rule = next(item["rule"] for item in snapshot if item.get("rule", {}).get("chain") == "publish_lock")
+            publish_rule["expr"].pop()
+            with patch.object(mojatinysec, "PUBLISH_LOCK_RECOVERY_WAIT", 0), self.assertRaisesRegex(
+                    ValueError, "could not verify"):
+                mojatinysec.bootstrap_publish_lock(config, audit)
+            nft.assert_not_called()
+
+    def record_publish_lock(self, config):
+        rules = mojatinysec.expected_rule_ids(config)
+        snapshot = [{"chain": {"name": name, "hook": hook, "prio": priority, "type": "filter", "policy": "accept"}}
+                    for name, (hook, priority) in mojatinysec.CHAINS.items()]
+        snapshot.extend({"rule": {"chain": name, "comment": tag, "expr": [{"counter": None}, {"drop": None}]}}
+                        for name, tags in rules.items() for tag in tags)
+        fingerprint = mojatinysec.firewall_expression_digest(snapshot)
+        mojatinysec.atomic_json(self.root / "active.json", mojatinysec.active_report(config, fingerprint=fingerprint))
+        return snapshot
+
+    def test_running_bootstrap_retries_temporarily_absent_rules(self):
+        config = mojatinysec.Config(raw=dict(self.proposed, publish_lock={"enabled": True}))
+        audit = Mock()
+        snapshot = self.record_publish_lock(config)
+        with patch.object(mojatinysec, "service_lock", side_effect=ValueError("in use")), patch.object(
+                mojatinysec, "firewall_snapshot", side_effect=[None, snapshot]) as live, patch.object(
+                mojatinysec.time, "sleep") as sleep, patch.object(mojatinysec, "nft") as nft:
+            mojatinysec.bootstrap_publish_lock(config, audit)
+        self.assertEqual(live.call_count, 2)
+        self.assertEqual(live.call_args_list[0].kwargs["deadline"], live.call_args_list[1].kwargs["deadline"])
+        sleep.assert_called_once()
+        nft.assert_not_called()
+        self.assertEqual([event.args[0] for event in audit.emit.call_args_list], [
+            "publish_lock_bootstrap_waiting", "publish_lock_bootstrap_already_loaded",
+        ])
+
+    def test_bootstrap_refuses_pending_trial_before_writing_rules(self):
+        config = mojatinysec.Config(raw=dict(self.proposed, publish_lock={"enabled": True}))
+        (self.root / "trial.json").write_text("{}")
+        with patch.object(mojatinysec, "nft") as nft, self.assertRaisesRegex(ValueError, "pending MojaTinySec trial"):
+            mojatinysec.bootstrap_publish_lock(config, Mock())
+        nft.assert_not_called()
+
     def test_trial_expires_and_removes_trial_table_from_observe(self):
         runtime = self.runtime()
-        with patch("mojatinysec.firewall_exists", side_effect=[False, True]), patch("mojatinysec.nft") as nft:
+        with patch("mojatinysec.firewall_exists", side_effect=[False, True]), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
             runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
             self.assertIn("@trialban4", nft.call_args.kwargs["script"])
             self.assertEqual(json.loads(self.installed.read_text()), self.base)
@@ -82,7 +144,8 @@ class OperatorTests(unittest.TestCase):
 
     def test_confirm_persists_candidate_and_clears_only_trial_bans(self):
         runtime = self.runtime()
-        with patch("mojatinysec.firewall_exists", return_value=False), patch("mojatinysec.nft") as nft:
+        with patch("mojatinysec.firewall_exists", return_value=False), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
             runtime.begin_trial(mojatinysec.Config(raw=self.proposed), 60)
             result = runtime.command({"action": "confirm"})
         transaction = nft.call_args.kwargs["script"]
@@ -92,6 +155,79 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(result["event"], "trial_confirmed")
         self.assertEqual(json.loads(self.installed.read_text()), self.proposed)
         self.assertFalse((self.root / "trial.json").exists())
+
+    def test_trial_rollback_restores_the_installed_fleet_voting_policy(self):
+        credentials = self.root / "fleet.json"
+        credentials.write_text(json.dumps({"url": "https://fleet.example.test", "token": "a" * 43}))
+        credentials.chmod(0o600)
+        base = dict(self.base, rules=self.proposed["rules"], fleet={"credentials": str(credentials), "rules": ["probe"]})
+        proposed = dict(self.proposed, fleet={"credentials": str(credentials)})
+        self.installed.write_text(json.dumps(base))
+        runtime = self.runtime()
+        probe = runtime.fleet_probe = Mock()
+        with patch("mojatinysec.firewall_exists", side_effect=[False, True]), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft"):
+            runtime.begin_trial(mojatinysec.Config(raw=proposed), 60)
+            probe.set_vote_policy.assert_any_call(True)
+            probe.set_vote_policy.assert_called_with(True, frozenset())
+            runtime.command({"action": "rollback"})
+        probe.set_vote_policy.assert_called_with(False, {"probe"})
+        self.assertFalse(probe.inventory["trial"])
+
+    def test_trial_rejects_an_over_budget_update_to_a_shared_feed(self):
+        feed = self.root / "reputation.csv"
+        expiry = int(time.time()) + 600
+        header = "ip,score,expires_at\n"
+        feed.write_text(header + f"192.0.2.4,100,{expiry}\n")
+        base = dict(self.base, reputation={"file": str(feed)}, refresh_limits={"reputation_changes": 1})
+        proposed = dict(self.proposed, reputation=base["reputation"], refresh_limits=base["refresh_limits"])
+        self.installed.write_text(json.dumps(base))
+        runtime = self.runtime()
+        replacement = header + f"192.0.2.5,100,{expiry}\n"
+        feed.write_text(replacement)
+
+        with patch("mojatinysec.firewall_exists", return_value=False), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
+            with self.assertRaisesRegex(ValueError, "address change limit"):
+                runtime.begin_trial(mojatinysec.Config(raw=proposed), 60)
+            nft.assert_not_called()
+            self.assertFalse((self.root / "trial.json").exists())
+
+            new_feed = self.root / "new-source.csv"
+            new_feed.write_text(replacement)
+            runtime.begin_trial(mojatinysec.Config(raw=dict(proposed, reputation={"file": str(new_feed)})), 60)
+            self.assertIn("192.0.2.5 timeout", nft.call_args.kwargs["script"])
+
+    def test_confirmation_waits_for_a_successfully_reloaded_feed(self):
+        feed = self.root / "reputation.csv"
+        expiry = int(time.time()) + 600
+        initial = f"ip,score,expires_at\n192.0.2.4,100,{expiry}\n"
+        feed.write_text(initial)
+        base = dict(self.base, reputation={"file": str(feed)}, refresh_limits={"reputation_changes": 1})
+        proposed = dict(self.proposed, reputation=base["reputation"], refresh_limits=base["refresh_limits"])
+        self.installed.write_text(json.dumps(base))
+        runtime = self.runtime()
+
+        with patch("mojatinysec.firewall_exists", return_value=False), \
+                patch("mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.local_addresses"), \
+                patch("mojatinysec.nft") as nft:
+            runtime.begin_trial(mojatinysec.Config(raw=proposed), 60)
+            nft.reset_mock()
+            feed.write_text(initial.replace("192.0.2.4", "192.0.2.5"))
+            runtime.refresh()
+            self.assertEqual(runtime.audit.emit.call_args.args[0], "data_reload_failed")
+            with self.assertRaisesRegex(ValueError, "policy data changed during the trial"):
+                runtime.command({"action": "confirm"})
+            nft.assert_not_called()
+            self.assertEqual(json.loads(self.installed.read_text()), base)
+            self.assertTrue((self.root / "trial.json").exists())
+
+            feed.write_text(initial + f"192.0.2.5,100,{expiry}\n")
+            runtime.refresh()
+            self.assertEqual(runtime.audit.emit.call_args.args[0], "data_reloaded")
+            self.assertEqual(runtime.command({"action": "confirm"})["event"], "trial_confirmed")
+        self.assertEqual(json.loads(self.installed.read_text()), proposed)
+        self.assertEqual(runtime.data.reputation[mojatinysec.address("192.0.2.4")], expiry)
 
     def test_service_stop_recovers_previous_enforced_policy(self):
         baseline = self.proposed | {"scope": self.base["scope"]}

@@ -1,0 +1,125 @@
+name: Security checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git openssh-client openssl python3-cryptography
+      - run: python3 -m unittest discover -s tests
+      - run: sh -n install.sh
+
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iproute2 procps curl
+      - run: sudo ./tests/firewall-smoke.sh
+
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan tracked history
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
+            zricethezav/gitleaks:v8.30.0@sha256:691af3c7c5a48b16f187ce3446d5f194838f91238f27270ed36eef6359a574d9 \
+            git --redact --no-banner /src
+
+  codeql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: python
+          build-mode: none
+          config: |
+            paths-ignore:
+              - tests
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT_NAME: mojatinysec-ci
+      TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build and collect the deployed images
+        env:
+          FLEET_FQDN: fleet.example.test
+          FLEET_AUTH_FQDN: login.example.test
+          FLEET_CERT_DIR: ./fleet-tls
+          FLEET_STATE_DIR: ./fleet-state
+          FLEET_AUTH_SECRET_DIR: ./fleet-auth-secrets
+          FLEET_AUTH_STATE_DIR: ./fleet-auth-state
+          FLEET_COOKIE_DOMAIN: example.test
+          FLEET_MAIL_FROM: security@example.test
+        run: |
+          docker compose -f fleet.compose.yml config --quiet
+          docker compose -f fleet.sso.compose.yml config --quiet
+          docker compose -f fleet.sso.compose.yml build
+          mkdir artifacts
+          for service in coordinator gateway authelia; do
+            docker save "$COMPOSE_PROJECT_NAME-$service" -o "artifacts/$service.tar"
+          done
+      - name: Generate SBOMs and scan for fixable high and critical vulnerabilities
+        run: |
+          for service in coordinator gateway authelia; do
+            docker run --rm --mount "type=bind,source=$GITHUB_WORKSPACE/artifacts,target=/images,readonly" \
+              --mount "type=volume,source=mojatinysec-trivy-cache,target=/root/.cache/trivy" \
+              "$TRIVY_IMAGE" image --input "/images/$service.tar" --format cyclonedx --no-progress --skip-version-check \
+              > "artifacts/$service.cdx.json"
+          done
+          jq -e 'any(.components[]; (.purl // "") | startswith("pkg:deb/ubuntu/libc6@"))
+            and any(.components[]; (.purl // "") | startswith("pkg:deb/ubuntu/libssl3t64@"))' \
+            artifacts/authelia.cdx.json > /dev/null
+          result=0
+          for service in coordinator gateway authelia; do
+            docker run --rm --mount "type=bind,source=$GITHUB_WORKSPACE/artifacts,target=/images,readonly" \
+              --mount "type=volume,source=mojatinysec-trivy-cache,target=/root/.cache/trivy" \
+              "$TRIVY_IMAGE" image --input "/images/$service.tar" --scanners vuln --no-progress --skip-version-check \
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 || result=1
+          done
+          exit "$result"
+      - name: Verify the bundled SSO profile
+        run: python3 tests/fleet-compose-smoke.py "$COMPOSE_PROJECT_NAME"
+      - if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: fleet-image-sboms
+          path: artifacts/*.cdx.json
+          if-no-files-found: ignore

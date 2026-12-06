@@ -1,15 +1,22 @@
 import argparse
 import base64
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
+from http.client import HTTPMessage
+from importlib.util import find_spec
 import io
 import json
 from pathlib import Path
 from queue import Empty
 import secrets
+import socket
+import subprocess
+import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -38,6 +45,66 @@ class FleetTests(unittest.TestCase):
         return fleet.sync(self.state, probe, {"signals": list(signals), "feed_version": None,
                                               "mode": "observe", "applied": 0}, self.now + offset)
 
+    def test_graylog_marker_from_instance_and_coordinator_cli(self):
+        config = self.path / "instance.json"
+        audit_path = self.path / "audit.json"
+        self.assertEqual(sec.fleet_audit_settings(self.state), {})
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(3)
+            for path, args, component in (
+                (config, ["-c", str(config)], "instance"),
+                (audit_path, ["fleet", "--state", str(self.state)], "fleet_coordinator"),
+            ):
+                path.write_text(json.dumps({"graylog": {"host": "127.0.0.1", "port": receiver.getsockname()[1],
+                                                       "source": component}}))
+                path.chmod(0o600)
+                command = [sys.executable, sec.__file__, *args, "audit-test", "example-id"]
+                result = subprocess.run(command, capture_output=True, check=True, timeout=30)
+                self.assertEqual(json.loads(result.stdout)["event"], "graylog_test")
+                payload = json.loads(receiver.recv(2048))
+                self.assertEqual(payload["host"], component)
+                self.assertEqual(payload["_component"], component)
+                self.assertEqual(payload["_verification_id"], "example-id")
+            audit_path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "0600"):
+                sec.fleet_audit_settings(self.state)
+            args = SimpleNamespace(state=self.state, audit_config=None, fleet_action="serve")
+            with contextlib.redirect_stdout(io.StringIO()) as local:
+                self.assertEqual(sec.fleet_audit(args).graylog, {})
+            self.assertEqual(json.loads(local.getvalue())["event"], "fleet_audit_config_invalid")
+            args.fleet_action = "audit-test"
+            with self.assertRaisesRegex(ValueError, "invalid Fleet Guard audit configuration"):
+                sec.fleet_audit(args)
+
+    def test_coordinator_forwards_enrollment_without_credentials(self):
+        _, invite = fleet.decode_invite(fleet.create_invite(self.state, "node"))
+        probe_token = secrets.token_urlsafe(32)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(3)
+            audit = sec.Audit({"host": "127.0.0.1", "port": receiver.getsockname()[1]},
+                              component="fleet_coordinator")
+            self.addCleanup(audit.close)
+            with fleet.Coordinator(0, self.state, emit=audit.emit) as server:
+                body = json.dumps({"invite": invite, "token": probe_token})
+                request = Thread(target=server.handle_request, daemon=True)
+                request.start()
+                with contextlib.redirect_stdout(io.StringIO()) as local:
+                    with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
+                        client.request("POST", "/v1/join", body, {"Content-Type": "application/json"})
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.loads(response.read()), {"probe": "node"})
+                request.join(timeout=2)
+            message = receiver.recv(2048).decode()
+            payload = json.loads(message)
+            self.assertEqual(payload["_event"], "fleet_join")
+            self.assertEqual(payload["_probe"], "node")
+            for credential in (invite, probe_token):
+                self.assertNotIn(credential, message)
+                self.assertNotIn(credential, local.getvalue())
+
     def test_invite_is_expiring_and_reserved_after_first_use(self):
         invitation, probe = self.enroll("alpha")
         self.assertEqual(fleet.redeem(self.state, invitation, probe, self.now + 1), "alpha")
@@ -48,6 +115,162 @@ class FleetTests(unittest.TestCase):
         with fleet.database(self.state) as db:
             self.assertEqual(db.execute("SELECT token FROM probes").fetchone()[0], fleet.hash_token(probe))
             self.assertEqual(db.execute("SELECT admin FROM metadata").fetchone()[0], fleet.hash_token(self.admin))
+
+    def test_cli_writes_credentials_without_emitting_them(self):
+        state = self.path / "new-fleet.sqlite3"
+        password_file = self.path / "password"
+        invite_file = self.path / "invite"
+        command = [sys.executable, sec.__file__, "fleet", "--state", str(state)]
+
+        def cli(*args, check=True):
+            return subprocess.run(command + list(args), capture_output=True, text=True, timeout=10, check=check)
+
+        refused = cli("init", "--dashboard-auth", "authelia", "--url", self.url,
+                      "--output-file", str(password_file), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(state.exists())
+        self.assertFalse(password_file.exists())
+
+        initialized = cli("init", "--dashboard-auth", "basic", "--url", self.url, "--output-file", str(password_file))
+        password = fleet.token(fleet.read_secret(password_file).decode("ascii").strip())
+        self.assertEqual(password_file.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(password in initialized.stdout + initialized.stderr)
+        with fleet.database(state) as db:
+            self.assertEqual(db.execute("SELECT admin FROM metadata").fetchone()[0], fleet.hash_token(password))
+
+        invite_file.symlink_to(password_file)
+        refused = cli("invite", "probe", "--output-file", str(invite_file), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertTrue(invite_file.is_symlink())
+        self.assertTrue(password_file.read_text().strip() == password)
+        with fleet.database(state) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM invites").fetchone()[0], 0)
+
+        invite_file.unlink()
+        issued = cli("invite", "probe", "--output-file", str(invite_file))
+        invitation = fleet.read_secret(invite_file).decode("ascii").strip()
+        self.assertEqual(invite_file.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(invitation in issued.stdout + issued.stderr)
+        url, token = fleet.decode_invite(invitation)
+        self.assertEqual(url, self.url)
+
+        refused = cli("invite", "probe", "--output-file", str(invite_file), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertTrue(invite_file.read_text().strip() == invitation)
+        self.assertEqual(fleet.redeem(state, token, secrets.token_urlsafe(32), int(time.time())), "probe")
+        legacy = cli("invite", "legacy-probe")
+        self.assertEqual(fleet.decode_invite(legacy.stdout.splitlines()[-1])[0], self.url)
+
+    def test_credential_write_failure_rolls_back_fleet_state(self):
+        state = self.path / "new-fleet.sqlite3"
+        output = self.path / "credential"
+        with patch.object(fleet.os, "fsync", side_effect=OSError("fixture write failed")):
+            with self.assertRaisesRegex(OSError, "fixture write failed"), fleet.new_secret_output(output) as save:
+                fleet.initialize(state, self.url, 2, 600, 120, save_credential=save)
+            self.assertFalse(state.exists())
+            self.assertFalse(output.exists())
+
+            with self.assertRaisesRegex(OSError, "fixture write failed"), fleet.new_secret_output(output) as save:
+                fleet.create_invite(self.state, "probe", observer=True, save_credential=save)
+            self.assertFalse(output.exists())
+        with fleet.database(self.state) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM invites").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM probe_vote_blocks").fetchone()[0], 0)
+
+    def test_request_reads_share_one_deadline(self):
+        connection = Mock()
+        connection.recv_into.return_value = 1
+        reader = fleet.DeadlineInput(connection, 10)
+        with patch.object(fleet.time, "monotonic", side_effect=[2, 9.5, 10]):
+            self.assertEqual(reader.readinto(bytearray(8)), 1)
+            self.assertEqual(reader.readinto(bytearray(8)), 1)
+            with self.assertRaises(TimeoutError):
+                reader.readinto(bytearray(8))
+        self.assertEqual([call.args[0] for call in connection.settimeout.call_args_list], [8, 0.5])
+        self.assertEqual(connection.recv_into.call_count, 2)
+
+    def test_peer_rate_tracks_ipv6_prefixes_with_a_bounded_budget(self):
+        quota = fleet.PeerRate()
+        peer = fleet.peer_network("2001:db8:61::1")
+        self.assertEqual(peer, fleet.peer_network("2001:db8:61::2"))
+        self.assertNotEqual(peer, fleet.peer_network("2001:db8:62::1"))
+        self.assertEqual(fleet.peer_network("::ffff:192.0.2.1"), fleet.peer_network("192.0.2.1"))
+        with patch.object(fleet, "PEER_REQUEST_BURST", 2), patch.object(fleet, "PEER_REQUEST_RATE", 1), patch.object(
+            fleet, "MAX_PEER_BUDGETS", 2
+        ):
+            self.assertTrue(quota.accept(peer, 10))
+            self.assertTrue(quota.accept(peer, 10))
+            self.assertFalse(quota.accept(peer, 10.5))
+            self.assertTrue(quota.accept(peer, 11))
+            self.assertTrue(quota.accept(fleet.peer_network("192.0.2.1"), 11))
+            self.assertTrue(quota.accept(fleet.peer_network("192.0.2.2"), 11))
+        self.assertEqual(len(quota.budgets), 2)
+
+    def test_gateway_peer_limit_keeps_other_probe_syncs_available(self):
+        _, node = self.enroll("alpha")
+        payload = json.dumps({"signals": [], "mode": "observe", "applied": 0, "feed_version": None})
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, dashboard_auth="authelia", trusted_edge_peer=True, emit=audit) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            occupied = fleet.peer_network("2001:db8:61::10")
+            try:
+                server.admit_peer(occupied, 1)
+                for peer, expected in (("2001:db8:61::11", 429), ("2001:db8:62::11", 200), (None, 200)):
+                    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + node}
+                    if peer:
+                        headers[fleet.EDGE_PEER_HEADER] = peer
+                    with patch.object(fleet, "MAX_GATEWAY_PEER_CONNECTIONS", 1), contextlib.closing(
+                        HTTPConnection(*server.server_address, timeout=2)
+                    ) as client:
+                        client.request("POST", "/v1/sync", payload, headers)
+                        response = client.getresponse()
+                        self.assertEqual(response.status, expected)
+                        if expected == 200:
+                            self.assertEqual(json.loads(response.read())["leases"], [])
+                audit.assert_called_once_with("fleet_admission_limited", peer_concurrency=1)
+            finally:
+                server.release_peer(occupied)
+                server.shutdown()
+                worker.join(timeout=3)
+
+    def test_admission_report_flushes_counts_after_a_burst_without_more_requests(self):
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, emit=audit) as server, patch.object(fleet.time, "monotonic") as clock:
+            clock.return_value = 100
+            server.report_admission_limits("peer_concurrency")
+            server.report_admission_limits("peer_concurrency")
+            server.report_admission_limits("peer_rate")
+            server.report_admission_limits("global_concurrency")
+            server.service_actions()
+            audit.assert_called_once_with("fleet_admission_limited", peer_concurrency=1)
+
+            audit.reset_mock()
+            clock.return_value += fleet.ADMISSION_LOG_INTERVAL
+            server.service_actions()
+            server.service_actions()
+            audit.assert_called_once_with("fleet_admission_limited", peer_concurrency=1, peer_rate=1, global_concurrency=1)
+
+    def test_unknown_probe_is_rejected_before_body_and_without_writer(self):
+        handler = object.__new__(fleet.Handler)
+        handler.path = "/v1/sync"
+        handler.server = SimpleNamespace(path=self.state)
+        handler.headers = HTTPMessage()
+        handler.headers.add_header("Content-Length", "2")
+        handler.headers.add_header("Content-Type", "application/json")
+        unknown = secrets.token_urlsafe(32)
+        handler.headers.add_header("Authorization", f"Bearer {unknown}")
+        handler.rfile = Mock()
+        handler.respond = Mock()
+        with fleet.database(self.state) as db:
+            db.execute("BEGIN IMMEDIATE")
+            handler.do_POST()
+            handler.respond.assert_called_once_with(403, {"error": "Fleet Guard authorization denied"})
+            handler.rfile.read.assert_not_called()
+            with self.assertRaises(fleet.Denied):
+                self.send(unknown)
+            with self.assertRaises(fleet.Denied):
+                fleet.redeem(self.state, secrets.token_urlsafe(32), unknown, self.now)
 
     def test_distinct_observations_create_scoped_time_limited_quarantine(self):
         _, a = self.enroll("alpha")
@@ -64,6 +287,429 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(self.send(b, offset=125)[1], [])
         with self.assertRaises(fleet.Denied):
             self.send(a, event, offset=125)
+
+    def test_coordinator_can_disable_votes_without_breaking_legacy_sync(self):
+        _, voter = self.enroll("voter")
+        _, invite = fleet.decode_invite(fleet.create_invite(self.state, "observer", self.now, observer=True))
+        observer = secrets.token_urlsafe(32)
+        self.assertEqual(fleet.redeem(self.state, invite, observer, self.now), "observer")
+        signal = {"ip": "8.8.8.8", "rule": "probe", "stamp": self.now}
+        self.send(voter, signal)
+        self.assertEqual(self.send(observer, signal, offset=1)[1:], ([], []))
+        self.assertEqual(fleet.set_vote_permission(self.state, "observer", True, self.now + 2), 0)
+        self.assertEqual(self.send(observer, signal, dict(signal, stamp=self.now + 2), offset=3)[1:], ([], []))
+        self.assertEqual(fleet.set_vote_permission(self.state, "observer", True, self.now + 4), 0)
+        self.assertEqual(len(self.send(observer, dict(signal, stamp=self.now + 3), offset=4)[1]), 1)
+        self.assertEqual(fleet.set_vote_permission(self.state, "observer", False, self.now + 5), 1)
+        self.assertEqual(self.send(observer, signal, offset=6)[1:], ([], []))
+        data = fleet.dashboard_data(self.state, self.now + 6)
+        row = next(probe for probe in data["probes"] if probe["name"] == "observer")
+        self.assertEqual(row["seen"], self.now + 6)
+        self.assertFalse(row["can_vote"])
+        self.assertEqual(data["archived"][0]["reason"], "voting disabled")
+
+    @unittest.skipUnless(find_spec("cryptography"), "optional Ed25519 dependency")
+    def test_signed_quorum_coexists_with_legacy_votes_and_enforces_freshness_locally(self):
+        labels = ("alpha", "bravo", "charlie")
+        tokens = {label: self.enroll(label)[1] for label in labels}
+        keys = {}
+        signers = {}
+        for label in labels[:2]:
+            key_path = self.path / f"{label}.key"
+            keys[label] = fleet.generate_vote_key(key_path)
+            signers[label] = fleet.QuorumProof({"realm": "test-fleet", "signer": {"probe": label, "key": str(key_path)}})
+            self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                fleet.generate_vote_key(key_path)
+        settings = {"realm": "test-fleet", "trusted_keys": keys, "max_vote_age": 60}
+        receiver = fleet.QuorumProof(settings)
+        proof_state = self.path / "proof-state.json"
+        def persist(content):
+            sec.atomic_json(proof_state, content)
+        receiver.restore_state(proof_state, persist)
+        ip = "8.8.8.8"
+        event = {"ip": ip, "rule": "probe", "stamp": self.now}
+        default = {"signals": [event], "feed_version": None, "mode": "observe", "applied": 0}
+        strict_sync = dict(default, signals=[], quorum_proof=True)
+        self.send(tokens["charlie"], event)
+        def signed_sync(label):
+            payload = dict(default, vote_signatures=signers[label].sign([event]))
+            return fleet.sync(self.state, tokens[label], payload, self.now)[1]
+        self.assertEqual(signed_sync("alpha"), [{"ip": ip, "expires": self.now + 120}])
+        self.assertEqual(fleet.sync(self.state, tokens["charlie"], strict_sync, self.now)[1], [])
+        self.assertEqual(signed_sync("bravo"), [{"ip": ip, "expires": self.now + 120}])
+        _, leases, _ = fleet.sync(self.state, tokens["charlie"], strict_sync, self.now)
+        self.assertEqual(len(leases), 1)
+        by_ip = {row["ip"]: row for row in leases}
+        candidate = {ip: self.now + 120}
+        accepted, history = receiver.snapshot(candidate, by_ip, self.now)
+        receiver.record(history, accepted)
+        self.assertEqual(accepted, {ip: self.now + 60})
+        wrong_realm = fleet.QuorumProof({"realm": "another-fleet", "trusted_keys": keys})
+        self.assertEqual(wrong_realm.snapshot(candidate, by_ip, self.now)[0], {})
+        with self.assertRaisesRegex(ValueError, "distinct Ed25519"):
+            fleet.QuorumProof({"realm": "test-fleet", "trusted_keys": dict(keys, bravo=keys["alpha"])})
+        recovered = fleet.QuorumProof(settings)
+        recovered.restore_state(proof_state, persist)
+        probe = fleet.Probe(self.url, tokens["charlie"], "observe", False, None, Mock(), quorum_proof=recovered)
+        self.assertEqual(probe.accept_quorum({}, candidate, by_ip, self.now + 1, self.now + 1), {})
+        self.assertEqual(probe.accept_quorum({"quorum_proof": True}, candidate, by_ip, self.now + 1, self.now + 1),
+                         accepted)
+        recovered.record(history, {})
+        receiver.restore_state(proof_state, persist)
+        self.assertEqual(receiver.snapshot(candidate, by_ip, self.now + 1)[0], {})
+        self.assertEqual(receiver.snapshot(candidate, by_ip, self.now + 60)[0], {})
+        fleet.set_vote_permission(self.state, "bravo", False, self.now + 2)
+        self.assertEqual(fleet.sync(self.state, tokens["charlie"], strict_sync, self.now + 2)[1], [])
+
+    @unittest.skipUnless(find_spec("cryptography"), "optional Ed25519 dependency")
+    def test_signing_probe_waits_for_capability_and_receipt(self):
+        key_path = self.path / "alpha.key"
+        fleet.generate_vote_key(key_path)
+        proof = fleet.QuorumProof({"realm": "test-fleet", "signer": {"probe": "alpha", "key": str(key_path)}})
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit, quorum_proof=proof)
+        probe.signal("8.8.8.8", "probe", self.now)
+        requests = []
+        lease_ip = "1.1.1.1"
+        expiry = self.now + 120
+
+        def sync(_url, _path, payload, _secret):
+            requests.append(json.loads(json.dumps(payload)))
+            response = {"server_time": self.now, "leases": [{"ip": lease_ip, "expires": expiry}],
+                        "coordinator": fleet.identity(),
+                        "signal_ack": fleet.signal_receipt(payload["signals"])}
+            match len(requests):
+                case 3:
+                    self.assertEqual(probe.outbox.get_nowait(), ({lease_ip: expiry}, {}))
+                    response["coordinator"] = dict(fleet.identity(), capabilities=[fleet.SIGNAL_ACK])
+                case 5:
+                    response["vote_signatures_ack"] = fleet.signal_receipt(payload["vote_signatures"])
+                case 6:
+                    probe.close()
+            return response
+        with patch.object(fleet, "request", side_effect=sync), patch.object(probe.stopping, "wait"):
+            probe.run()
+        self.assertEqual(requests[0]["signals"], [])
+        self.assertEqual(len(requests[1]["signals"]), 1)
+        self.assertEqual(requests[1], requests[2])
+        self.assertEqual(requests[3]["signals"], requests[1]["signals"])
+        self.assertNotIn("vote_signatures", requests[3])
+        self.assertEqual(requests[4], requests[1])
+        self.assertEqual(requests[5]["signals"], [])
+        audit.emit.assert_any_call("fleet_signal_ack_unconfirmed", 4, count=1)
+
+    def test_probe_retries_unacknowledged_signals_and_accepts_separate_receipts(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock())
+        probe.signal("8.8.8.8", "probe", self.now)
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            batch = list(payload["signals"])
+            batches.append(batch)
+            ack = "unconfirmed" if len(batches) == 1 else fleet.signal_receipt(batch)
+            leases = None if len(batches) == 2 else []
+            if len(batches) == 3:
+                probe.close()
+            return {"coordinator": fleet.identity(), "signal_ack": ack, "server_time": int(time.time()), "leases": leases}
+
+        with patch.object(fleet, "request", side_effect=exchange), patch.object(probe.stopping, "wait"):
+            probe.run()
+        self.assertEqual(len(batches[0]), 1)
+        self.assertEqual(batches, [batches[0], batches[0], []])
+        self.assertEqual(probe.outbox.get_nowait(), ({}, {}))
+        self.assertNotIn("fleet_signals_discarded", [event.args[0] for event in probe.audit.emit.call_args_list])
+
+    def test_https_worker_is_bounded_even_when_it_never_replies(self):
+        worker = "import sys, time\nsys.stdin.read()\ntime.sleep(10)\n"
+        started = time.monotonic()
+        with patch.object(fleet, "HTTPS_REQUEST_WORKER", worker), patch.object(fleet, "PROBE_REQUEST_TIMEOUT", 0.2):
+            with self.assertRaisesRegex(TimeoutError, "overall deadline"):
+                fleet.request(self.url, "/v1/sync", {"signals": []}, "fixture-token")
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_closing_probe_accounts_for_queued_and_unconfirmed_signals_once(self):
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
+        exchanging = Event()
+        release = Event()
+
+        def exchange(_url, _path, payload, _secret):
+            exchanging.set()
+            release.wait(5)
+            return {"coordinator": fleet.identity(), "signal_ack": fleet.signal_receipt(payload["signals"]),
+                    "server_time": int(time.time()), "leases": []}
+
+        self.assertTrue(probe.signal("8.8.8.8", "one", self.now))
+        with patch.object(fleet, "request", side_effect=exchange):
+            probe.start()
+            try:
+                self.assertTrue(exchanging.wait(2))
+                self.assertTrue(probe.signal("1.1.1.1", "two", self.now))
+                probe.close(reason="configuration_changed")
+                probe.close()
+                self.assertTrue(probe.thread.is_alive())
+                self.assertFalse(probe.signal("1.1.1.1", "three", self.now))
+                audit.emit.assert_called_once_with("fleet_signals_discarded", 4, count=2,
+                                                   queued=1, unconfirmed=1, reason="configuration_changed")
+            finally:
+                release.set()
+                probe.thread.join(2)
+        self.assertFalse(probe.thread.is_alive())
+        self.assertEqual(probe.signal_batch(self.now), ([], 0))
+
+    def test_graylog_only_change_keeps_the_fleet_session_and_pending_signals(self):
+        base = {"rules": [{"name": "probe", "paths": ["/probe"]}],
+                "fleet": {"credentials": str(self.path / "fleet.json"), "rules": ["probe"]}}
+        config = sec.Config(raw=base)
+        older_audit, newer_audit = Mock(), Mock()
+        runtime = sec.Runtime(config, older_audit)
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, older_audit)
+        runtime.fleet_probe = probe
+        probe.signal_ack_required = True
+        self.assertTrue(probe.signal("8.8.8.8", "probe", self.now))
+        snapshot = ({"8.8.4.4": self.now + 120}, {})
+        runtime.fleet_snapshot = snapshot
+        updated = sec.Config(raw={**base, "graylog": {"host": "graylog.example.test"}})
+
+        with patch.object(sec, "Audit", return_value=newer_audit), patch.object(runtime, "start_fleet") as start:
+            runtime.switch(updated, sec.Data(updated), ())
+        start.assert_not_called()
+        older_audit.close.assert_called_once()
+        self.assertIs(runtime.fleet_probe, probe)
+        self.assertIs(probe.audit, newer_audit)
+        self.assertIs(runtime.fleet_snapshot, snapshot)
+        self.assertTrue(probe.signal_ack_required)
+        self.assertEqual(probe.signal_batch(self.now), ([{"ip": "8.8.8.8", "rule": "probe", "stamp": self.now}], 0))
+
+    def test_trial_heartbeats_keep_leases_and_buffer_signals_until_voting_resumes(self):
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
+        probe.signal("8.8.8.8", "keep", self.now)
+        probe.signal("1.1.1.1", "remove", self.now)
+        probe.set_vote_policy(True)
+        expiry = self.now + 120
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            batch = list(payload["signals"])
+            batches.append(batch)
+            if len(batches) == 1:
+                probe.set_vote_policy(False, {"keep"})
+            elif len(batches) == 2:
+                self.assertEqual(probe.outbox.get_nowait(), ({"8.8.4.4": expiry}, {}))
+            else:
+                probe.close()
+            return {"coordinator": fleet.identity(), "signal_ack": fleet.signal_receipt(batch),
+                    "server_time": self.now, "leases": [{"ip": "8.8.4.4", "expires": expiry}]}
+
+        with patch.object(fleet, "request", side_effect=exchange), patch.object(probe.stopping, "wait"):
+            probe.run()
+        self.assertEqual(batches, [[], [{"ip": "8.8.8.8", "rule": "keep", "stamp": self.now}], []])
+        audit.emit.assert_any_call("fleet_signals_discarded", 4, count=1, queued=0, unconfirmed=1,
+                                   reason="vote_rules_changed")
+
+    def test_optional_fallback_does_not_send_votes_after_a_trial_pauses_them(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),
+                            inventory=sec.fleet_inventory(sec.Config(raw={})))
+        probe.coordinator_seen = True
+        probe.coordinator = dict(fleet.identity(), capabilities=[fleet.PROBE_INFO])
+        signals = [{"rule": "probe", "ip": "8.8.8.8", "stamp": self.now}]
+        base = {"signals": signals, "mode": "observe", "applied": 0, "feed_version": None}
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            batches.append(payload["signals"])
+            if len(batches) == 1:
+                probe.set_vote_policy(True)
+                raise fleet.RequestRejected(400)
+            return {"coordinator": fleet.identity()}
+
+        with patch.object(fleet, "request", side_effect=exchange):
+            _, _, transmitted = probe.exchange(base, [])
+        self.assertEqual(batches, [signals, []])
+        self.assertEqual(transmitted, [])
+
+    def test_split_probe_verifies_policy_generation_and_trial_before_sending(self):
+        firewall = Mock()
+        runtime = sec.RemoteRuntime({"config": {}, "generation": "current", "trial": False}, firewall)
+        firewall.request.side_effect = [
+            {"generation": "current", "trial": False},
+            {"generation": "next", "trial": False},
+            {"generation": "current", "trial": True},
+            TimeoutError,
+        ]
+        self.assertEqual([runtime.fleet_vote_guard() for _ in range(4)], [True, False, False, False])
+        for read in firewall.request.call_args_list:
+            self.assertEqual((read.args, read.kwargs["generation"]), (("policy",), "current"))
+            self.assertIsInstance(read.kwargs["deadline"], float)
+
+    def test_stopping_during_optional_sync_skips_the_legacy_retry(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),
+                            inventory=sec.fleet_inventory(sec.Config(raw={})))
+        probe.coordinator_seen = True
+        probe.coordinator = dict(fleet.identity(), capabilities=[fleet.PROBE_INFO])
+        probe.signal("8.8.8.8", "probe", self.now)
+
+        def finish_request(_url, _path, payload, _secret):
+            self.assertIn("probe_info", payload)
+            probe.close()
+            raise fleet.RequestRejected(400)
+
+        with patch.object(fleet, "request", side_effect=finish_request) as request:
+            probe.run()
+        request.assert_called_once()
+
+    def test_missing_ack_does_not_retire_signals_or_prevent_lease_delivery(self):
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
+        batches = []
+        lease_ip = "1.1.1.1"
+        expiry = self.now + 120
+
+        def exchange(_url, _path, payload, _secret):
+            batch = list(payload["signals"])
+            batches.append(batch)
+            reply = {"server_time": self.now, "leases": [{"ip": lease_ip, "expires": expiry}]}
+            match len(batches):
+                case 1:
+                    probe.signal("8.8.8.8", "probe", self.now)
+                    reply.update(coordinator=fleet.identity(), signal_ack=fleet.signal_receipt(batch), leases=[])
+                case 3:
+                    self.assertEqual(probe.outbox.get_nowait(), ({lease_ip: expiry}, {}))
+                    reply["coordinator"] = None
+                case 4:
+                    reply["signal_ack"] = fleet.signal_receipt(batch)
+                case 5:
+                    probe.close()
+            return reply
+
+        with patch.object(fleet, "request", side_effect=exchange), patch.object(probe.stopping, "wait"):
+            probe.run()
+
+        self.assertEqual(len(batches[1]), 1)
+        self.assertEqual(batches, [[], batches[1], batches[1], batches[1], []])
+        audit.emit.assert_any_call("fleet_signal_ack_unconfirmed", 4, count=1)
+
+    def test_initial_legacy_peer_retires_signals_after_accepting_a_snapshot(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),
+                            limits={"max_quarantines": 1})
+        probe.signal("8.8.8.8", "probe", self.now)
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            batches.append(list(payload["signals"]))
+            if len(batches) == 3:
+                probe.close()
+            leases = []
+            if len(batches) == 1:
+                leases = [{"ip": ip, "expires": self.now + 120} for ip in ("1.1.1.1", "8.8.4.4")]
+            return {"server_time": self.now, "leases": leases}
+
+        with patch.object(fleet, "request", side_effect=exchange), patch.object(probe.stopping, "wait"):
+            probe.run()
+
+        self.assertEqual(len(batches[0]), 1)
+        self.assertEqual(batches, [batches[0], batches[0], []])
+
+    def test_unconfirmed_signals_expire_and_report_the_discard(self):
+        audit = Mock()
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, audit)
+        probe.signal("8.8.8.8", "probe", self.now)
+        clock = self.now
+        batches = []
+
+        def exchange(_url, _path, payload, _secret):
+            nonlocal clock
+            batches.append(list(payload["signals"]))
+            if len(batches) == 1:
+                clock = self.now + fleet.SIGNAL_LIFETIME + 1
+            else:
+                probe.close()
+            return {"coordinator": fleet.identity(), "server_time": clock, "leases": []}
+
+        with (
+            patch.object(fleet, "request", side_effect=exchange),
+            patch.object(probe.stopping, "wait"),
+            patch.object(fleet.time, "time", side_effect=lambda: clock),
+        ):
+            probe.run()
+
+        self.assertEqual(len(batches[0]), 1)
+        self.assertEqual(batches[1], [])
+        audit.emit.assert_any_call("fleet_signals_expired", 4, count=1)
+
+    def test_remote_budgets_limit_new_and_renewed_quarantines_and_feed_changes(self):
+        quota = fleet.SnapshotBudget({"max_quarantines": 2, "max_quarantine_ttl": 60,
+                                      "max_quarantine_changes_per_minute": 2, "max_continuous_quarantine": 90,
+                                      "max_reportedip_ips": 2, "max_reportedip_changes": 1})
+        first = {"8.8.8.8": 1060}
+        second = {"8.8.8.8": 1061, "1.1.1.1": 1060}
+        self.assertEqual(quota.quarantine(first, 1000, 1000, 0), first)
+        with self.assertRaisesRegex(ValueError, "rate limit"):
+            quota.quarantine(second, 1001, 1001, 1)
+        self.assertEqual(quota.leases, first)
+        self.assertEqual(quota.quarantine({"8.8.8.8": 1061}, 1001, 1001, 1), {"8.8.8.8": 1061})
+        with self.assertRaisesRegex(ValueError, "continuous"):
+            quota.quarantine({"8.8.8.8": 1091}, 1040, 1040, 40)
+        with self.assertRaisesRegex(ValueError, "TTL"):
+            quota.quarantine({"1.1.1.1": 1200}, 1100, 1100, 100)
+        self.assertEqual(quota.quarantine({"1.1.1.1": 1160}, 1100, 1100, 100), {"1.1.1.1": 1160})
+        self.assertEqual(quota.reputation(first, 1000), first)
+        with self.assertRaisesRegex(ValueError, "change"):
+            quota.reputation({"1.1.1.1": 2000}, 1001)
+        self.assertEqual(quota.reputation({"1.1.1.1": 2000}, 1061), {"1.1.1.1": 2000})
+
+    def test_quarantine_ttl_uses_the_receiving_probes_clock(self):
+        quota = fleet.SnapshotBudget({"max_quarantine_ttl": 60})
+        original = {"8.8.8.8": 1060}
+        self.assertEqual(quota.quarantine(original, 1000, 1000, 0), original)
+        with self.assertRaisesRegex(ValueError, "TTL"):
+            quota.quarantine({"8.8.8.8": 1090}, 1030, 1001, 1)
+        self.assertEqual(quota.leases, original)
+        at_receiver_limit = {"8.8.8.8": 1061}
+        self.assertEqual(quota.quarantine(at_receiver_limit, 1030, 1001, 1), at_receiver_limit)
+
+    def test_quarantine_budget_restores_limits_without_reactivating_old_leases(self):
+        path = self.path / "fleet-budget.json"
+        limits = {"max_quarantine_ttl": 60, "max_continuous_quarantine": 90,
+                  "max_quarantine_changes_per_minute": 1}
+        original = {"8.8.8.8": 1060}
+
+        def reopen(boot, monotonic):
+            quota = fleet.SnapshotBudget(limits)
+            with patch.object(fleet.time, "monotonic", return_value=monotonic):
+                quota.restore_state(path, lambda state: sec.atomic_json(path, state), boot)
+            return quota
+
+        reopen("same-boot", 100).quarantine(original, 1000, 1000, 100)
+        quota = reopen("same-boot", 105)
+        self.assertEqual(quota.leases, {})
+        with self.assertRaisesRegex(ValueError, "continuous"):
+            quota.quarantine({"8.8.8.8": 1091}, 1040, 1040, 140)
+        with self.assertRaisesRegex(ValueError, "rate limit"):
+            quota.quarantine({"8.8.4.4": 1061}, 1010, 1010, 110)
+        self.assertEqual(quota.leases, {})
+        self.assertEqual(quota.quarantine(original, 1011, 1011, 111), original)
+
+        rebooted = reopen("new-boot", 10)
+        with self.assertRaisesRegex(ValueError, "continuous"):
+            rebooted.quarantine({"8.8.8.8": 1091}, 1040, 1040, 10)
+        replacement = {"8.8.4.4": 1061}
+        self.assertEqual(rebooted.quarantine(replacement, 1040, 1040, 10), replacement)
+
+    def test_quarantine_state_write_failure_keeps_the_accepted_baseline(self):
+        path = self.path / "fleet-budget.json"
+        quota = fleet.SnapshotBudget({"max_quarantine_ttl": 60})
+        quota.restore_state(path, lambda state: sec.atomic_json(path, state), "fixture")
+        original = {"8.8.8.8": 1060}
+        quota.quarantine(original, 1000, 1000, 100)
+        recorded = path.read_bytes()
+        with patch.object(quota, "save_state", side_effect=OSError("state unavailable")):
+            with self.assertRaisesRegex(OSError, "state unavailable"):
+                quota.quarantine({"8.8.8.8": 1061}, 1001, 1001, 101)
+        self.assertEqual(quota.leases, original)
+        self.assertEqual(path.read_bytes(), recorded)
 
     def test_sources_must_be_public_exact_addresses_within_window(self):
         _, a = self.enroll("alpha")
@@ -177,6 +823,7 @@ class FleetTests(unittest.TestCase):
             db.execute("DROP TABLE quarantine_history")
             db.execute("DROP TABLE http_guard_reports")
             db.execute("DROP TABLE probe_info_reports")
+            db.execute("DROP TABLE probe_vote_since")
         self.assertTrue(fleet.release(self.state, released["ip"], self.now + 2))
         revoked = dict(released, ip="2606:4700:4700::1111", stamp=self.now + 122)
         self.send(a, revoked, offset=122)
@@ -248,6 +895,35 @@ class FleetTests(unittest.TestCase):
         page = fleet.dashboard(data, self.now)
         self.assertIn("&lt;script&gt;", page)
         self.assertNotIn("<script>", page)
+
+    def test_dashboard_decoding_releases_database_before_probe_sync(self):
+        _, node = self.enroll("alpha")
+        info = {"identity": fleet.identity(), "inventory": sec.fleet_inventory(sec.Config(raw={}))}
+        encoded = json.dumps(info, sort_keys=True)
+        with fleet.database(self.state) as db:
+            db.execute("INSERT INTO probe_info_reports VALUES (?,?)", ("alpha", encoded))
+        decoding = Event()
+        release_decode = Event()
+        loads = json.loads
+
+        def decode(value):
+            if value == encoded:
+                decoding.set()
+                if not release_decode.wait(timeout=10):
+                    raise TimeoutError("dashboard fixture was not released")
+            return loads(value)
+
+        with patch.object(fleet.json, "loads", side_effect=decode), ThreadPoolExecutor(max_workers=1) as pool:
+            dashboard = pool.submit(fleet.dashboard_data, self.state, self.now, days=7)
+            try:
+                self.assertTrue(decoding.wait(timeout=3))
+                self.assertEqual(self.send(node, offset=1), ("alpha", [], []))
+            finally:
+                release_decode.set()
+            self.assertEqual(dashboard.result(timeout=3)["probes"][0]["info"], info)
+        probe = fleet.dashboard_data(self.state, self.now + 1)["probes"][0]
+        self.assertEqual(probe["seen"], self.now + 1)
+        self.assertIsNone(probe["info"])
 
     def test_authelia_dashboard_requires_one_verified_identity(self):
         with self.assertRaisesRegex(ValueError, "private loopback"):

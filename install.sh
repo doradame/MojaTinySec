@@ -23,18 +23,9 @@ fi
 
 install -d -m 0755 /usr/local/sbin /etc/systemd/system
 install -d -m 0750 /etc/mojatinysec /usr/local/share/mojatinysec
-install -m 0644 mojatinysec_fleet.py mojatinysec_http.py /usr/local/sbin/
-install -m 0755 mojatinysec.py /usr/local/sbin/mojatinysec
-install -m 0755 examples/update-abuseipdb /usr/local/sbin/mojatinysec-update-abuseipdb
-install -m 0644 examples/mojatinysec.service /etc/systemd/system/mojatinysec.service
-install -m 0644 examples/systemd/mojatinysec-abuseipdb-update.service \
-    examples/systemd/mojatinysec-abuseipdb-update.timer \
-    examples/systemd/mojatinysec-crowdsec-update.service \
-    examples/systemd/mojatinysec-crowdsec-update.timer \
-    examples/systemd/mojatinysec-reputation-update@.service \
-    examples/systemd/mojatinysec-reputation-update@.timer /etc/systemd/system/
-install -m 0644 examples/Caddyfile examples/nginx.conf examples/apache2.conf /usr/local/share/mojatinysec/
-install -m 0644 LICENSE THIRD_PARTY.md /usr/local/share/mojatinysec/
+while IFS=' ' read -r mode source target || [ -n "$mode" ]; do
+    install -T -m "$mode" -- "$source" "$target"
+done < examples/host-install.files
 if [ ! -e /etc/mojatinysec/config.json ]; then
     install -m 0640 examples/config.json /etc/mojatinysec/config.json
 fi

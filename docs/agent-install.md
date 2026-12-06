@@ -20,6 +20,7 @@ If a running session does not show the skill yet, start a new session from the c
 - “Set up ReportedIP and Spamhaus DROP in observation mode. Check the scheduled updates for both.”
 - “Set up a Fleet Guard coordinator on this VPS with Authelia and Resend for the admin dashboard. Use my chosen bind IP, HTTPS port, and hostnames. Tell me where to enter the Resend key locally.”
 - “Check for MojaTinySec and Fleet Guard updates on this VPS. Install any available updates using my current deployment settings, verify both services where present, and show me how to try the new features.”
+- “Send audit events from these MojaTinySec instances and my Fleet Guard coordinator to Graylog. My GELF input is `graylog.example.net:12201` over TLS. Use these source names and verify that a test message arrives from each target.”
 
 Start that update prompt from the deployment checkout. The agent checks what is installed, fetches the configured upstream, compares builds, and follows the [upgrade workflow](../.agents/skills/mojatinysec-install/references/upgrade.md) for the host service and coordinator. For an older checkout, ask the agent to read the updated skill from the fetched revision once it is available.
 

@@ -41,7 +41,14 @@ FLEET_REPORTEDIP=1
 
 Verify the sender domain in Resend and create a **Sending access** key scoped to that domain. Paste the key in the local editor, on one line. The key is the SMTP password and Authelia reads it from a private file. [Resend key permissions](https://resend.com/docs/dashboard/api-keys/introduction) · [Authelia secret files](https://www.authelia.com/configuration/methods/secrets/)
 
+Use Docker Compose with a compatible Buildx plugin. The profile builds Caddy and Authelia from their pinned releases with security updates for the Go toolchain and dependencies. Build before the cutover. The first build needs access to the image, Go, and npm registries and can take several minutes. [Docker Buildx installation](https://github.com/docker/buildx#installing) · [Release build details](releases.md#maintain-the-release-checks)
+
 ```sh
+fleet_sso() {
+  sudo docker compose --env-file /srv/mojatinysec-fleet/fleet-sso.env -f fleet.sso.compose.yml "$@"
+}
+
+fleet_sso build
 private=/srv/mojatinysec-fleet/authelia-private
 sudo sh -c 'umask 077
 for name in session-secret storage-key; do
@@ -50,7 +57,7 @@ done
 touch "$1/resend-key" "$1/users.yml"' sh "$private"
 sudo chmod 0600 "$private/session-secret" "$private/storage-key" "$private/resend-key" "$private/users.yml"
 sudoedit "$private/resend-key"
-sudo docker run --rm -it authelia/authelia:4.39.28 authelia crypto hash generate argon2
+fleet_sso run --rm --no-deps --entrypoint /app/authelia authelia crypto hash generate argon2
 sudoedit "$private/users.yml"
 sudo chown 10003:10003 "$private/session-secret" "$private/storage-key" "$private/resend-key" "$private/users.yml"
 ```
@@ -73,17 +80,21 @@ Store these files outside the checkout. Preserve the session secret and storage 
 Run from the root of the checkout. For migration from the standalone profile, preserve the coordinator's state directory and public URL. Stop its old listener before starting the gateway on the same IP and port. Initialize the Fleet Guard database only for a fresh installation.
 
 ```sh
-fleet_sso() {
-  sudo docker compose --env-file /srv/mojatinysec-fleet/fleet-sso.env -f fleet.sso.compose.yml "$@"
-}
-
 fleet_sso run --rm --no-deps authelia authelia config validate
-fleet_sso build coordinator
+fleet_sso up -d --wait authelia
 fleet_sso up -d gateway
 fleet_sso run --rm coordinator init
 fleet_sso up -d
 ```
 
-Open the dashboard URL and sign in through the portal. Request the verification email to register your authenticator, then finish two-factor sign-in. Confirm that a browser with no session is redirected and that a probe still enrolls or syncs. Invite probes from the coordinator with `fleet_sso exec coordinator invite vps-01` and use the [normal join procedure](fleet.md#enroll-one-probe).
+Open the dashboard URL and sign in through the portal. Request the verification email to register your authenticator, then finish two-factor sign-in. Confirm that a browser with no session is redirected and that a probe still enrolls or syncs. Use `fleet_sso run --rm --no-deps coordinator invite vps-01 --output-file /var/lib/mojatinysec-fleet/vps-01.invite` and follow the [normal join procedure](fleet.md#enroll-one-probe).
+
+For an existing SSO deployment, keep the same Compose project, certificate, published URL, storage directories, and secret files. Build all three services, wait for Authelia to become healthy, then recreate the gateway and coordinator together.
+
+```sh
+fleet_sso build
+fleet_sso up -d --wait authelia
+fleet_sso up -d gateway coordinator
+```
 
 Use a Certbot deploy hook to copy the renewed fullchain and private key with the same modes and owner and then restart `gateway` in this Compose project. [Certbot deploy hooks](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)

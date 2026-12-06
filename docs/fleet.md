@@ -12,11 +12,27 @@ Heartbeat history keeps one sample per probe per five-minute interval, with the 
 
 The dashboard identifies the running coordinator and each reporting probe by MojaTinySec version and build fingerprint. Use `mojatinysec --version` on a host to identify the installed executable. The build suffix comes from the packaged Python files and changes when their contents change. Fleet protocol versions identify the wire format independently of the software build.
 
-Open **Monitoring** on a probe to see the capabilities shared with the coordinator, the active log policy mode, log source names and ingress types, configured local rules, eligible fleet vote rules, and the settings for ReportedIP and HTTP guard reporting. The inventory reflects the probe's configuration. File access and live firewall state can be checked locally with `doctor` and `status`. A trial pauses outgoing fleet votes. Each displayed inventory list contains up to 24 entries, with the full totals shown. Absolute log paths and credentials stay on the probe.
+Open **Monitoring** on a probe to see the capabilities shared with the coordinator, the active log policy mode, log source names and ingress types, configured local rules, eligible fleet vote rules, and the settings for ReportedIP and HTTP guard reporting. The inventory reflects the probe's configuration. File access and live firewall state can be checked locally with `doctor` and `status`. Each displayed inventory list contains up to 24 entries, with the full totals shown. Absolute log paths and credentials stay on the probe.
+
+A trial pauses the dispatch of buffered votes while heartbeats and snapshot downloads continue. A request dispatched before the pause can still complete. After confirmation or rollback, buffered votes for still-enabled rule names resume until their original expiry. The probe reports discarded votes for disabled rules as `fleet_signals_discarded` with reason `vote_rules_changed`. In the isolated profile, the engine checks the firewall service's current policy before each batch and holds the votes when it cannot verify that policy.
 
 Upgrades can be rolled out one node at a time. The first sync uses the original v1 payload. The coordinator advertises its capabilities on the authenticated response, and the probe sends compatible inventory and guard details in later syncs. A probe that uses the original payload displays **Unreported** in the version column and continues to exchange votes and quarantines. Older coordinators continue to handle the original payload. A historical coordinator that already accepts HTTP guard reports can still receive them.
 
+Coordinators advertising signal acknowledgments confirm the exact batch after processing it. Once a running probe sees that capability or a receipt, it requires a matching receipt to retire a batch. Once a signing probe sends signatures, it requires receipts for both the signals and signatures for the rest of that run. Valid lease and feed snapshots can still be applied while receipts are pending. A probe that initially syncs with an earlier coordinator uses the existing legacy behavior and retires signals after accepting a valid snapshot. Look for `fleet_signal_ack_unconfirmed` while a receipt is missing or incorrect, and `fleet_signals_expired` when pending signals reach their existing lifetime limit.
+
+Enrollment and each probe sync request have a four-second overall deadline, including address resolution, TLS and receipt of the response. A timed-out sync keeps the unconfirmed batch for retry and reports a `fleet_sync_failed` event subject to the normal audit rate limit. TLS certificate verification and standard HTTPS proxy environment settings apply.
+
+After an intentional rollback to a coordinator without receipts, a probe restart negotiates legacy behavior from the first sync. Pending signals are held in memory. Confirm that voting probes have synced against the outgoing coordinator before a planned restart. When shutdown or a Fleet configuration change closes a session, `fleet_signals_discarded` counts signals still queued or unconfirmed at that moment. The coordinator may already have processed an unconfirmed batch. Applying a Graylog-only change to a running policy keeps the Fleet session and its pending signals. Abrupt process termination can still discard the in-memory queue.
+
 For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).
+
+## Public HTTPS deployments
+
+Fleet Guard supports direct TLS and public TLS termination at a reverse proxy. The coordinator bounds the TLS handshake to five seconds and gives HTTP parsing and response I/O a shared eight-second deadline. It accepts a 32 KiB JSON body within a 64 KiB total input budget. The direct TLS listener has 16 connection slots and permits up to eight connections from one IPv4 address or IPv6 /64. The bundled Caddy gateway supplies the connection's source address, and the coordinator permits up to 12 requests from that source in parallel. Each source shares a rate of 40 admissions per second with a burst of 80, including probes behind the same NAT or IPv6 /64. The coordinator reports the first admission limit immediately. It counts additional limits by reason in `fleet_admission_limited` events and emits pending counts after the 30-second reporting interval, even if traffic has subsided.
+
+The probe uses a four-second HTTPS transport timeout. The bundled HTTPS smoke test uses that same value as its end-to-end sync budget. Dashboard reads finish their SQLite transaction before decoding probe reports, so that part of rendering releases the database for syncs. [Fleet availability verification](security-verification.md#fleet-https-availability)
+
+The coordinator checks the probe credential before reading the sync body and checks it again inside the write transaction. The original join and sync payloads, response fields, and enrollment credentials work across rolling upgrades. The bundled Caddy profile puts deadlines on the public connections and buffers the bounded probe request before forwarding it. A loopback listener without trusted peer attribution keeps the shared connection limit. On a custom Authelia gateway, enable `--trusted-edge-peer` only if the proxy overwrites `X-MojaTinySec-Edge-Peer` with its immediate connection source. Keep upstream admission controls on public gateways where ingress needs to be limited before forwarding. [Caddy upstream header settings](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#headers)
 
 ## Standalone coordinator with Docker Compose
 
@@ -50,11 +66,11 @@ sudo install -o 10001 -g 10001 -m 0600 /etc/letsencrypt/live/fleet.example.com/p
 
 Use a Certbot deploy hook for this lineage to copy the renewed pair and restart the Compose service. Run the two copy commands inside the hook using paths under `$RENEWED_LINEAGE`, then run `docker compose --project-directory /absolute/checkout --env-file /absolute/fleet.env -f /absolute/checkout/fleet.compose.yml restart coordinator`. Keep that hook and the environment file root-owned. [Certbot deploy hooks](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)
 
-Run these from the checkout and save the dashboard password in a password manager.
+Run these from the checkout. The init command saves the dashboard password to a new mode `0600` file in the mounted state directory. Use the actual host value of `FLEET_STATE_DIR` to retrieve it locally, move the password into your password manager, and remove the temporary file.
 
 ```sh
 docker compose --env-file /absolute/fleet.env -f fleet.compose.yml build
-docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm coordinator init
+docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm coordinator init --output-file /var/lib/mojatinysec-fleet/dashboard-password
 docker compose --env-file /absolute/fleet.env -f fleet.compose.yml up -d
 ```
 
@@ -65,35 +81,126 @@ Open `https://fleet.example.com:8443` and sign in as `admin` using the generated
 The installed CLI can run the same coordinator as an unprivileged local user. Store the database in a directory owned by that user, and initialize it with the reverse proxy's public HTTPS URL and port.
 
 ```sh
-state="$(mktemp -d)/fleet.sqlite3"
-mojatinysec fleet --state "$state" init --url https://fleet.example.com:8443
+private_dir=$(mktemp -d)
+state="$private_dir/fleet.sqlite3"
+mojatinysec fleet --state "$state" init --url https://fleet.example.com:8443 --output-file "$private_dir/dashboard-password"
 mojatinysec fleet --state "$state" serve --bind 127.0.0.1 --port 8878 --reportedip
 ```
 
 For a persistent deployment, use a fixed private state directory and supervise the command as an unprivileged service. Forward `/`, `/v1/join` and `/v1/sync` to the loopback listener. Preserve `Authorization`, cap request bodies at 32 KiB, and avoid logging Authorization headers or request bodies. Let the proxy handle the certificate and TLS policy. The CLI accepts `--tls-cert` and `--tls-key` for a direct TLS listener on any selected IP and port.
 
+`--output-file` takes an absolute path in an existing private directory and refuses to replace an existing file or symlink. With it, `fleet init` in Basic authentication mode writes the password alone, and `fleet invite` writes the complete invitation. Authelia manages its own login credentials. If you omit the option, the commands retain their existing terminal output. Use a private, unrecorded operator terminal for that workflow.
+
+## Forward coordinator audit to Graylog
+
+The coordinator writes JSON audit events to its local service log. To enable direct GELF forwarding, place an `audit.json` file next to the SQLite state database. Both Compose profiles mount this directory at `/var/lib/mojatinysec-fleet`. On the host, use the active `FLEET_STATE_DIR` and make the file readable by the coordinator with owner and group `10001:10001` and mode `0600`. A native coordinator can select a different file with `mojatinysec fleet --audit-config /etc/mojatinysec/fleet-audit.json serve ...`.
+
+```json
+{
+  "graylog": {
+    "host": "graylog.example.net",
+    "port": 12201,
+    "transport": "tls",
+    "source": "fleet-prod"
+  }
+}
+```
+
+Use the same [TLS and client certificate settings as for an instance](operations.md#graylog). Certificate paths must be readable inside the coordinator runtime. With Compose, mount certificate material read-only or put it in a protected subdirectory of the state mount. Keep the audit file and credentials outside the source checkout. Without an audit file, the coordinator uses local logging. If the file cannot be loaded, the coordinator logs `fleet_audit_config_invalid` and continues to operate with local logging. The `audit-test` command fails for invalid configuration.
+
+To mount the CA and optional client credentials outside the state directory, add a Compose override like this. Use a private host directory and grant the coordinator UID 10001 read access, including traversal of the mounted directory. A directory owned by UID 10001 with mode `0700` and a client key owned by UID 10001 with mode `0600` are sufficient on a standard Docker host. In `audit.json`, use the corresponding container paths, such as `/run/mojatinysec-graylog/ca.pem` for `ca_file`.
+
+```yaml
+services:
+  coordinator:
+    volumes:
+      - type: bind
+        source: /srv/mojatinysec-fleet/gelf-certs
+        target: /run/mojatinysec-graylog
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+With the deployed Compose profile and its usual options, including the override if used, run `docker compose -f fleet.sso.compose.yml run --rm --no-deps coordinator audit-test fleet-prod-check`. The SSO gateway must already be running. For a native coordinator, use `mojatinysec fleet --state /path/to/fleet.sqlite3 audit-test fleet-prod-check`. If the service uses a custom config, insert its `--audit-config /path/to/audit.json` before `audit-test`. Confirm `event:graylog_test AND verification_id:"fleet-prod-check"` in Graylog.
+
+Recreate the coordinator with `docker compose -f PROFILE up -d --no-deps coordinator` and your deployment options if you added or changed a mount. Restart it if you only updated a file in an existing mount or on a native deployment. Verify `fleet_coordinator_started` in Graylog and a fresh probe sync. Coordinator messages include `component:fleet_coordinator` and report enrollments, quarantines and witness names, administrative changes, and refresh activity.
+
 ## Enroll one probe
 
 1. Install MojaTinySec and prepare its local ingress rules and log sources first. Choose existing rule names suitable for correlation, such as a repeated authentication attack or a path that your application never serves.
-2. On the coordinator, issue a named invitation from a trusted terminal. It is valid for ten minutes and can enroll one node. Keep the invitation out of chat logs and support transcripts.
+2. On the coordinator, issue a named invitation in a private file. It is valid for ten minutes and can enroll one node. For Compose, the file below appears under the host's `FLEET_STATE_DIR`. A native coordinator can use another private directory writable by its service account.
 
    ```sh
-   docker compose --env-file /absolute/fleet.env -f fleet.compose.yml exec coordinator invite vps-staging
+   docker compose --env-file /absolute/fleet.env -f fleet.compose.yml run --rm --no-deps coordinator invite vps-staging --output-file /var/lib/mojatinysec-fleet/vps-staging.invite
    ```
 
-3. On that VPS, paste the invitation into the hidden prompt. Repeat `--rule` to select more than one rule. Omit all rules for a recipient that only receives fleet decisions. Add `--reportedip` if this probe should use the coordinator's ReportedIP snapshot.
+3. Transfer the invitation file through a private channel. On that VPS, put it in a protected directory with mode `0600`. Repeat `--rule` to select more than one rule. Omit all rules for a recipient that only receives fleet decisions. Add `--reportedip` if this probe should use the coordinator's ReportedIP snapshot.
 
    ```sh
-   sudo mojatinysec fleet join --coordinator https://fleet.example.com:8443 --rule high-confidence-probe --reportedip
+   sudo mojatinysec fleet join --coordinator https://fleet.example.com:8443 --invite-file /absolute/private/vps-staging.invite --rule high-confidence-probe --reportedip
    sudo mojatinysec doctor
    sudo systemctl restart mojatinysec
    ```
 
-4. Check that the probe is online and in `observe` in the dashboard. For automation, `fleet join --invite-file /absolute/private/invite` accepts a regular file with mode `0600`. The join command saves the unique token in a separate protected file. A lost enrollment response can be retried with the same invitation and local token before the invitation expires.
+4. Check that the probe is online and in `observe` in the dashboard, then remove the invitation copies. The join command saves the unique probe token in a separate protected file. A lost enrollment response can be retried with the same invitation and local token before the invitation expires. To enroll from a private terminal, omit `--invite-file` and paste the invitation into the hidden prompt. That workflow also works with older probe builds that predate `--invite-file`.
 
 Fleet settings live in the same policy JSON. The coordinator receives the IP, rule name, and observation time from explicitly selected rules on direct-ingress logs. Feed matches, Wazuh alerts, proxied sources, and trial events stay out of fleet votes. A probe in `observe` can still vote when its operator has selected fleet rules. On the receiver, `fleet.mode: "observe"` logs matches without adding fleet firewall rules. Use a normal policy trial with `fleet.mode` and the main `mode` both set to `enforce` to test activation. The nftables timeouts still expire when the coordinator is unreachable.
 
+### Local snapshot limits
+
+Upgraded probes limit the remote policy they accept, including when a legacy coordinator sends it. Existing configuration files inherit these defaults. Override them under `fleet.limits` on each probe when sizing a deployment.
+
+| Key | Default |
+| --- | ---: |
+| `max_quarantines` | 4,096 addresses |
+| `max_quarantine_ttl` | 3,600 seconds per lease |
+| `max_quarantine_changes_per_minute` | 4,096 additions or expiry extensions in a rolling minute |
+| `max_continuous_quarantine` | 86,400 seconds of consecutive lease coverage |
+| `max_reportedip_ips` | 200,000 addresses |
+| `max_reportedip_changes` | 20,000 changed addresses when replacing a feed that still has active entries |
+
+The TTL limit uses the earlier of the probe's clock and the coordinator timestamp. If a snapshot exceeds a limit, review the `fleet_snapshot_rejected` audit event. The previous accepted entries keep their original expiries, and the other remote snapshot can still be accepted. Local policy and trusted exemptions continue to apply. Tune limits using the existing fleet's size and turnover before rolling out to enforcing probes.
+
+The systemd profiles retain quarantine renewal history under their existing state directories. The rolling-minute budget survives a service restart within the same boot. A still-valid lease keeps its original continuous coverage limit after a restart. The stored budget is used to validate fresh snapshots, and new enforcement starts with a valid sync. Foreground probes without a systemd state directory keep the budget in memory. An invalid budget file emits `fleet_budget_state_unavailable` and pauses Fleet updates for that component while local policy continues.
+
 Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token and retract its active quarantines. Use `fleet release IP` to end a specific quarantine and clear its recorded votes. Connected probes reconcile with the coordinator on their next sync. Keep abandoned local probe credentials protected until removed.
+
+Coordinator-side voting permission is independent of the probe's local rules. Existing enrolled probes retain their default permission during upgrades. Use `fleet invite --observer vps-staging` to enroll a probe that can sync and receive quarantines with its outgoing votes disabled. Use `fleet vote-permission vps-staging deny` to withdraw a probe's votes and quarantines issued with its evidence while keeping its enrollment. Use `allow` to restore permission. Only observations stamped after the recorded grant can contribute, so votes queued during suspension are discarded when an offline probe returns. Check **Voting** in the dashboard. Deploy a coordinator build with voting permissions before using this feature. During coordinator rollback, check that the restored build supports both voting permission and the grant timestamp before relying on them.
+
+## Require independently verified quarantines
+
+A probe can require locally trusted Ed25519 evidence before accepting quarantines. Each vote covers the fleet realm, enrolled witness name, observed IP, rule, and observation time. The coordinator relays the evidence. A verifying probe checks the signatures, freshness, and its own quorum before using the existing local snapshot limits and allowlist. [Ed25519 specification](https://www.rfc-editor.org/rfc/rfc8032.html)
+
+1. Upgrade the coordinator first. Existing probes and policy files keep working through the same sync endpoint. Install `python3-cryptography` on probes participating in signed voting or verification.
+2. Choose a unique realm name and use it on each participating probe. On each voting host, generate its key and record the public key printed by the command. Use the existing enrolled name from the Fleet dashboard.
+
+   ```sh
+   sudo apt install python3-cryptography
+   sudo mojatinysec fleet vote-keygen /etc/mojatinysec/fleet-vote.key
+   ```
+
+3. Add a `quorum_proof` block inside the existing `fleet` configuration. A signing-only probe supplies `realm` and `signer`. A verifying-only probe supplies `realm` and `trusted_keys`. A probe can do both. Transfer each public key directly from its voting host to the receiver using an operator-controlled channel. Keep each private key on its own host.
+
+   ```json
+   {
+     "realm": "production-edge",
+     "signer": {"probe": "edge-a", "key": "/etc/mojatinysec/fleet-vote.key"},
+     "trusted_keys": {
+       "edge-a": "<64 lowercase hex characters from edge-a>",
+       "edge-b": "<64 lowercase hex characters from edge-b>"
+     },
+     "minimum_votes": 2,
+     "max_vote_age": 1800
+   }
+   ```
+
+4. Validate with `mojatinysec check` and `mojatinysec doctor`. Restart the participating probes to read their config. Enable signing before selecting a verifier in `fleet.mode: "observe"`. Check `fleet_quorum_configured` and verify a chosen quarantine from the trusted witnesses appears in that probe's `fleet_synced` audit with `signed_quorum: true`. Review `fleet_snapshot_rejected` with snapshot `quorum_proof` if evidence is missing or fails the local trust policy.
+5. To revoke a key, remove it from the receiver's trust configuration and restart affected receivers. Preserve the required number of distinct trusted voters when rotating keys. Revoke the retired enrollment or suspend its voting permission on the coordinator as appropriate.
+
+The local quorum defaults to two and can require up to ten distinct witnesses. `max_vote_age` defaults to 1,800 seconds and limits the quarantine's effective expiry based on the witness timestamps. Probes can shorten a lease. An unchanged proof cannot extend its accepted expiry or reintroduce a withdrawn or expired lease. The bundled systemd unit preserves this replay history under `/var/lib/mojatinysec` across restarts. A foreground probe without a systemd state directory keeps it in memory. Signed responses carry up to 128 quarantines with up to ten witnesses each. Size the feature using observation on the deployed fleet before enforcing.
+
+A probe configured with `trusted_keys` requires signed evidence even when the coordinator is rolled back. Legacy and signing-only probes keep their existing lease behavior. ReportedIP forwarding has its own local limits. A receiver can use a locally sourced reputation feed if its policy requires independent provenance. The verifying probe still depends on the coordinator for evidence availability, and a quorum of compromised trusted signers can issue a valid proof.
 
 ## Select and review probe rules
 

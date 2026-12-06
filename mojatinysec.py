@@ -5,7 +5,7 @@ import argparse
 import base64
 from bisect import bisect_right, insort
 from collections import Counter, OrderedDict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -23,24 +23,27 @@ import math
 import os
 from pathlib import Path
 import posixpath
+import pwd
 from queue import Empty, Full, Queue
 import re
 import shlex
 import signal
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryFile
 from threading import Lock, Thread
 import time
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 import zlib
 
+import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
 
@@ -61,6 +64,10 @@ REPORTEDIP_MIN_SCORE = 90
 REPORTEDIP_WEB_CATEGORIES = {15, 16, 19, 21}
 SPAMHAUS_DROP_LIFETIME = 48 * 3600
 MAX_FEED_BYTES = 8 * 1024 * 1024
+MAX_LOCAL_FEED_BYTES = 32 * 1024 * 1024
+MAX_GEO_BYTES = 128 * 1024 * 1024
+MAX_GEO_RANGES = 1000000
+MAX_GEO_LOCATIONS = 200000
 RUN_DIR = Path("/run/mojatinysec")
 MAX_LINE = 65536
 MAX_CONTROL = 1048576
@@ -71,6 +78,13 @@ REFRESH = 30
 GRAYLOG_DNS_REFRESH = 300
 GRAYLOG_RETRY = 30
 FIREWALL_CHECK = 2
+PUBLISH_LOCK_RECOVERY_WAIT = 8
+FIREWALL_SET_CHECK = 5
+FIREWALL_SET_TIMEOUT = 90
+FIREWALL_COMPARE_TIMEOUT = 60
+FIREWALL_INLINE_SET_BYTES = 256 * 1024
+SET_VERIFY_COMMAND = "--verify-nft-set-v1"
+SET_EXPIRY_MARGIN = 3
 BAN_SET_LOG_INTERVAL = 60
 BAN_BATCH = 128
 MAX_PENDING_BANS = 4096
@@ -154,6 +168,27 @@ def absolute(value):
     return Path(value)
 
 
+def graylog_settings(raw):
+    log = settings(raw, "host port source transport ca_file server_name client_cert client_key")
+    if not log:
+        return log
+    strings([log["host"]])
+    integer(log.get("port", 12201), 1, 65535)
+    if "source" in log:
+        strings([log["source"]])
+    transport = choice(log.get("transport", "udp"), "udp", "tls")
+    tls_fields = log.keys() & {"ca_file", "server_name", "client_cert", "client_key"}
+    if transport == "udp" and tls_fields:
+        raise ValueError("Graylog TLS settings require graylog.transport: tls")
+    for name in tls_fields - {"server_name"}:
+        absolute(log[name])
+    if "server_name" in tls_fields:
+        strings([log["server_name"]])
+    if ("client_cert" in tls_fields) != ("client_key" in tls_fields):
+        raise ValueError("Graylog client authentication requires both certificate and key")
+    return log
+
+
 def normalized_path(value):
     path = unquote(value.split("?", 1)[0])
     if not path.startswith("/"):
@@ -193,8 +228,11 @@ class Config:
         if path is not None:
             with open(path, encoding="utf-8") as file:
                 raw = json.load(file)
-        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet")
+        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits")
         self.raw = config
+        refresh = settings(config.get("refresh_limits", {}), "reputation_changes cidr_coverage_percent")
+        self.refresh_limits = {name: integer(value, 1, 200000 if name == "reputation_changes" else 1000)
+                               for name, value in refresh.items()}
         self.mode = choice(config.get("mode", "observe"), "observe", "enforce")
         scope = settings(config.get("scope", {}), "interfaces tcp udp destinations")
         self.interfaces = strings(scope.get("interfaces", []), INTERFACE)
@@ -277,15 +315,16 @@ class Config:
         if len(set(feed_paths)) != len(feed_paths) or self.geo_path in feed_paths:
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
-        self.graylog = settings(config.get("graylog", {}), "host port")
-        if self.graylog:
-            strings([self.graylog["host"]])
-            integer(self.graylog.get("port", 12201), 1, 65535)
-        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards")
+        self.graylog = graylog_settings(config.get("graylog", {}))
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
         self.fleet_reportedip = options.get("reportedip", False)
+        limits = settings(options.get("limits", {}), " ".join(fleet.LIMITS))
+        self.fleet_limits = {name: integer(value, *fleet.LIMITS[name][1:]) for name, value in limits.items()}
+        self.fleet_quorum = (settings(options["quorum_proof"], "realm signer trusted_keys minimum_votes max_vote_age")
+                             if "quorum_proof" in options else None)
         self.fleet_http_guards = tuple(map(absolute, strings(options.get("http_guards", []))))
         if len(set(self.fleet_http_guards)) != len(self.fleet_http_guards) or len(self.fleet_http_guards) > http_guard.MAX_GUARDS:
             raise ValueError("fleet.http_guards must list up to eight distinct snippet paths")
@@ -297,6 +336,10 @@ class Config:
     @property
     def fleet_kernel(self):
         return bool(self.fleet_credentials and self.fleet_mode == "enforce")
+
+    @property
+    def fleet_snapshot_settings(self):
+        return (self.fleet_credentials, self.fleet_reportedip, self.fleet_limits, self.fleet_quorum)
 
     @property
     def reputation_paths(self):
@@ -311,20 +354,63 @@ def by_family(blocks):
     }
 
 
+@contextmanager
+def feed_file(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path} must be a regular feed file")
+        if info.st_size > limit:
+            raise ValueError(f"{path} exceeds the feed file size limit")
+        yield file
+
+
+class BoundedFeed(io.RawIOBase):
+    def __init__(self, source, limit):
+        self.source = source
+        self.remaining = limit
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        try:
+            read = self.source.readinto(memoryview(buffer)[:self.remaining + 1])
+        except zlib.error as error:
+            raise ValueError("invalid compressed CSV data") from error
+        self.remaining -= read
+        if self.remaining < 0:
+            raise ValueError("decompressed CSV exceeds the feed size limit")
+        return read
+
+
+def bounded_csv_lines(file, limit):
+    with io.TextIOWrapper(io.BufferedReader(BoundedFeed(file, limit)), encoding="utf-8-sig", newline="") as reader:
+        while line := reader.readline(MAX_LINE + 1):
+            if len(line) > MAX_LINE:
+                raise ValueError("CSV line exceeds the feed line size limit")
+            yield line
+
+
 def geo_blocks(path, countries):
     found = set()
     blocks = []
-    with zipfile.ZipFile(path) as archive:
+    with feed_file(path, MAX_GEO_BYTES) as raw, zipfile.ZipFile(raw) as archive:
         def rows(suffix):
             matches = [name for name in archive.namelist() if name.endswith(suffix)]
             if len(matches) != 1:
                 raise ValueError(f"expected one {suffix} in {path}")
-            with archive.open(matches[0]) as file:
-                yield from csv.DictReader(io.TextIOWrapper(file, encoding="utf-8-sig"))
+            member = archive.getinfo(matches[0])
+            if member.file_size > MAX_GEO_BYTES:
+                raise ValueError("GeoIP ZIP member exceeds the decompressed feed size limit")
+            with archive.open(member) as file:
+                yield from csv.DictReader(bounded_csv_lines(file, MAX_GEO_BYTES))
 
-        locations = {
-            row["geoname_id"]: row["country_iso_code"] for row in rows("-Locations-en.csv")
-        }
+        locations = {}
+        for index, row in enumerate(rows("-Locations-en.csv")):
+            if index >= MAX_GEO_LOCATIONS:
+                raise ValueError("too many GeoIP location records")
+            locations[row["geoname_id"]] = row["country_iso_code"]
         for family in (4, 6):
             for row in rows(f"-Blocks-IPv{family}.csv"):
                 country = locations.get(row["geoname_id"] or row.get("registered_country_geoname_id"))
@@ -333,6 +419,8 @@ def geo_blocks(path, countries):
                     if block.version != family:
                         raise ValueError(f"wrong address family in {path}")
                     blocks.append(block)
+                    if len(blocks) > MAX_GEO_RANGES:
+                        raise ValueError("too many GeoIP ranges in the selected countries")
                     found.add(country)
     if missing := countries - found:
         raise ValueError("no GeoIP ranges for " + ", ".join(sorted(missing)))
@@ -342,17 +430,20 @@ def geo_blocks(path, countries):
 def dbip_blocks(path, countries):
     blocks = []
     found = set()
-    opener = gzip.open if path.suffix == ".gz" else open
     try:
-        with opener(path, "rt", encoding="utf-8-sig", newline="") as file:
-            rows = csv.reader(file)
-            for start, end, country in rows:
-                if country in countries:
-                    first, last = ipaddress.ip_address(start), ipaddress.ip_address(end)
-                    if first.version != last.version:
-                        raise ValueError(f"mixed IP address families in DB-IP file {path}, line {rows.line_num}")
-                    found.add(country)
-                    blocks.extend(ipaddress.summarize_address_range(first, last))
+        with feed_file(path, MAX_GEO_BYTES) as raw:
+            decoded = gzip.GzipFile(fileobj=raw) if path.suffix == ".gz" else nullcontext(raw)
+            with decoded as file:
+                rows = csv.reader(bounded_csv_lines(file, MAX_GEO_BYTES))
+                for start, end, country in rows:
+                    if country in countries:
+                        first, last = ipaddress.ip_address(start), ipaddress.ip_address(end)
+                        if first.version != last.version:
+                            raise ValueError(f"mixed IP address families in DB-IP file {path}, line {rows.line_num}")
+                        found.add(country)
+                        blocks.extend(ipaddress.summarize_address_range(first, last))
+                        if len(blocks) > MAX_GEO_RANGES:
+                            raise ValueError("too many DB-IP ranges in the selected countries")
     except EOFError as error:
         raise ValueError(f"incomplete DB-IP file: {path}") from error
     if missing := countries - found:
@@ -360,16 +451,16 @@ def dbip_blocks(path, countries):
     return blocks
 
 
-def reputation_entries(path, min_score):
+def reputation_entries(path, min_score, *, now=None):
     if path:
-        with path.open(newline="", encoding="utf-8-sig") as file:
-            return parse_reputation(file, min_score, str(path))
+        with feed_file(path, MAX_LOCAL_FEED_BYTES) as file:
+            return parse_reputation(bounded_csv_lines(file, MAX_LOCAL_FEED_BYTES), min_score, str(path), now=now)
     return {}
 
 
-def parse_reputation(file, min_score, origin):
+def parse_reputation(file, min_score, origin, *, now=None):
     active = {}
-    now = time.time()
+    now = time.time() if now is None else now
     rows = csv.DictReader(dropwhile(lambda line: line.startswith("#"), file))
     if set(rows.fieldnames or []) != {"ip", "score", "expires_at"}:
         raise ValueError("reputation CSV requires ip,score,expires_at")
@@ -416,6 +507,15 @@ def drop_networks(records, family, now):
     return tuple(ipaddress.collapse_addresses(blocks)) if expiry > now else (), expiry
 
 
+def spamhaus_entries(path, now):
+    with feed_file(path, MAX_LOCAL_FEED_BYTES) as file:
+        payload = file.read(MAX_LOCAL_FEED_BYTES + 1)
+    if len(payload) > MAX_LOCAL_FEED_BYTES:
+        raise ValueError("Spamhaus snapshot exceeds the local feed size limit")
+    snapshot = settings(json.loads(payload), "ipv4 ipv6")
+    return {family: drop_networks(snapshot[f"ipv{family}"], family, now) for family in (4, 6)}
+
+
 def timed_elements(entries, now):
     for target, expiry in entries:
         if expiry > now:
@@ -441,11 +541,7 @@ class Data:
         self.reputation = reputation_entries(config.reputation, config.min_score)
         self.reportedip = reputation_entries(config.reportedip, REPORTEDIP_MIN_SCORE)
         self.crowdsec = reputation_entries(config.crowdsec, 100)
-        self.drop = {}
-        if config.spamhaus_drop:
-            snapshot = settings(json.loads(config.spamhaus_drop.read_text(encoding="utf-8")), "ipv4 ipv6")
-            now = time.time()
-            self.drop = {family: drop_networks(snapshot[f"ipv{family}"], family, now) for family in (4, 6)}
+        self.drop = spamhaus_entries(config.spamhaus_drop, time.time()) if config.spamhaus_drop else {}
         self.geo_ranges = {family: range_index(map(network, entries)) for family, entries in self.geo.items()}
         self.drop_ranges = {family: range_index(blocks) for family, (blocks, _) in self.drop.items()}
 
@@ -480,7 +576,8 @@ class Data:
             return "crowdsec"
         return None
 
-    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=(), fleet_snapshot=None):
+    def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=(),
+                fleet_snapshot=None, replace_sets=()):
         script = [f"add table {TABLE}"]
         for name, (hook, priority) in CHAINS.items():
             if name in replace_chains:
@@ -488,6 +585,8 @@ class Data:
                 script.append(f"delete chain {TABLE} {name}")
             script.append(f"add chain {TABLE} {name} {{ type filter hook {hook} priority {priority}; policy accept; }}")
             script.append(f"flush chain {TABLE} {name}")
+        for name in replace_sets:
+            script.append(f"delete set {TABLE} {name}")
         now = time.time()
         for family in (4, 6):
             kind = "ipv4_addr" if family == 4 else "ipv6_addr"
@@ -609,6 +708,79 @@ def publication_rules(config):
                 yield f"add rule {TABLE} publish_lock {match} counter drop"
 
 
+def publish_lock_script(config, replace=False):
+    if config.mode != "enforce" or not config.publish_lock:
+        return ""
+    name = "publish_lock"
+    hook, priority = CHAINS[name]
+    script = [f"add table {TABLE}"]
+    if replace:
+        script.extend((f"flush chain {TABLE} {name}", f"delete chain {TABLE} {name}"))
+    script.extend((f"add chain {TABLE} {name} {{ type filter hook {hook} priority {priority}; policy accept; }}",
+                   f"flush chain {TABLE} {name}"))
+    script.extend(f'{rule} comment "{rule_id(rule)}"' for rule in publication_rules(config))
+    return "\n".join(script) + "\n"
+
+
+def bootstrap_publish_lock(config, audit):
+    script = publish_lock_script(config)
+    if not script:
+        audit.emit("publish_lock_bootstrap_inactive")
+        return
+    deadline = time.monotonic() + PUBLISH_LOCK_RECOVERY_WAIT
+    waited = False
+    expected = expected_rule_ids(config)
+    marker = RUN_DIR / "trial.json"
+    trial_message = "complete or roll back the pending MojaTinySec trial before starting Docker"
+    while not waited or time.monotonic() < deadline:
+        if marker.exists():
+            raise ValueError(trial_message)
+        try:
+            lock = service_lock()
+        except ValueError:
+            issues = running_publish_lock_issues(expected, deadline)
+            if not issues:
+                if marker.exists():
+                    raise ValueError(trial_message) from None
+                audit.emit("publish_lock_bootstrap_already_loaded")
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not waited:
+                audit.emit("publish_lock_bootstrap_waiting", 4, detail=", ".join(issues))
+                waited = True
+            time.sleep(min(POLL, remaining))
+        else:
+            with lock:
+                if marker.exists():
+                    raise ValueError(trial_message)
+                _, replace = firewall_drift(firewall_snapshot(), None)
+                if "publish_lock" in replace:
+                    script = publish_lock_script(config, replace=True)
+                nft("-f", "-", script=script)
+            audit.emit("publish_lock_bootstrap_loaded")
+            return
+    raise ValueError("the running service could not verify the installed Publish Lock policy before the deadline")
+
+
+def running_publish_lock_issues(expected, deadline):
+    try:
+        active = json.loads((RUN_DIR / "active.json").read_text())
+        fingerprint = active.get("rule_fingerprint") if isinstance(active, dict) else None
+        same_policy = (fingerprint and active.get("mode") == "enforce" and active.get("rule_ids") == expected
+                       and not active.get("trial_expires_at"))
+    except (OSError, ValueError):
+        same_policy = False
+    if not same_policy:
+        raise ValueError("the running service could not verify the installed Publish Lock policy") from None
+    try:
+        issues, _ = firewall_drift(firewall_snapshot(deadline=deadline), expected, fingerprint)
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        raise ValueError("the running service could not verify the installed Publish Lock policy before the deadline") from error
+    return issues
+
+
 def element(verb, name, entries):
     joined = ", ".join(entries)
     return f"{verb} element {TABLE} {name} {{ {joined} }}"
@@ -618,12 +790,16 @@ def fleet_set_names(config):
     return ("fleet", "fleetrep") if config.fleet_reportedip else ("fleet",)
 
 
+def fleet_family_entries(rows, family):
+    return ((ip, expiry) for ip, expiry in rows.items() if address(ip).version == family)
+
+
 def fleet_elements(config, snapshot, now):
     for label, rows in zip(fleet_set_names(config), snapshot or ({}, {})):
         for family in (4, 6):
             name = f"{label}{family}"
             yield f"flush set {TABLE} {name}"
-            entries = ((ip, expiry) for ip, expiry in rows.items() if address(ip).version == family)
+            entries = fleet_family_entries(rows, family)
             yield from element_batches(name, timed_elements(entries, now))
 
 
@@ -632,24 +808,334 @@ def nft(*args, script=None, check=True, timeout=30):
                           check=check, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
 
 
-def firewall_exists():
+def firewall_exists(timeout=5):
     # Distinguish an absent table from an unavailable or unauthorized firewall.
-    tables = json.loads(nft("-j", "list", "tables", timeout=5).stdout)["nftables"]
+    tables = json.loads(nft("-j", "list", "tables", timeout=timeout).stdout)["nftables"]
     return any(entry.get("table", {}).get("family") == "inet"
                and entry["table"].get("name") == "mojatinysec" for entry in tables)
 
 
-def firewall_snapshot():
-    # A terse snapshot lists chains and rules without dumping potentially huge set contents.
-    result = nft("-j", "-t", "list", "table", *TABLE.split(), check=False, timeout=5)
-    if result.returncode:
-        if "No such file or directory" in result.stderr and not firewall_exists():
-            return None
+def firewall_snapshot(*, deadline=None):
+    def timeout():
+        remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("nftables snapshot deadline exceeded")
+        return remaining
+
+    # Older nft versions can load large sets even for a terse table listing.
+    snapshot = []
+    for name in CHAINS:
+        result = nft("-j", "-t", "list", "chain", *TABLE.split(), name, check=False, timeout=timeout())
+        if result.returncode and "No such file or directory" in result.stderr:
+            continue
         result.check_returncode()
-    return json.loads(result.stdout)["nftables"]
+        snapshot.extend(json.loads(result.stdout)["nftables"])
+    if snapshot or firewall_exists(timeout=timeout()):
+        return snapshot
+    return None
 
 
-def firewall_drift(snapshot, expected):
+def firewall_expression_digest(snapshot):
+    observed = {name: [] for name in CHAINS}
+    for item in snapshot:
+        rule = item.get("rule")
+        if not rule or rule["chain"] not in observed:
+            continue
+        expressions = []
+        for expression in rule["expr"]:
+            counter = expression.get("counter")
+            if isinstance(counter, dict):
+                expression = {**expression, "counter": {
+                    key: value for key, value in counter.items() if key not in ("packets", "bytes")
+                }}
+            expressions.append(expression)
+        observed[rule["chain"]].append(expressions)
+    return hashlib.sha256(json.dumps(observed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def interval_bounds(value):
+    if isinstance(value, dict):
+        if "elem" in value:
+            return interval_bounds(value["elem"]["val"])
+        if "range" in value:
+            first, last = map(address, value["range"])
+            if first.version != last.version or first > last:
+                raise ValueError("invalid nftables address range")
+            return first.version, int(first), int(last)
+        value = f'{value["prefix"]["addr"]}/{value["prefix"]["len"]}'
+    block = ipaddress.ip_network(value)
+    return block.version, int(block.network_address), int(block.broadcast_address)
+
+
+def merged_intervals(values):
+    merged = []
+    for family, first, last in sorted(map(interval_bounds, values)):
+        if merged and merged[-1][0] == family and first <= merged[-1][2] + 1:
+            merged[-1] = (family, merged[-1][1], max(last, merged[-1][2]))
+        else:
+            merged.append((family, first, last))
+    return merged
+
+
+def covers_intervals(cover, wanted):
+    spans = iter(cover)
+    current = next(spans, None)
+    for family, first, last in wanted:
+        while current is not None and (current[0], current[2]) < (family, first):
+            current = next(spans, None)
+        if current is None or current[0] != family or current[1] > first or current[2] < last:
+            return False
+    return True
+
+
+def coverage_counts(previous, candidate):
+    baseline = merged_intervals(previous)
+    desired = merged_intervals(candidate)
+    old_size = sum(last - first + 1 for _, first, last in baseline)
+    new_size = sum(last - first + 1 for _, first, last in desired)
+    shared = 0
+    left = right = 0
+    while left < len(baseline) and right < len(desired):
+        old_family, old_start, old_end = baseline[left]
+        new_family, new_start, new_end = desired[right]
+        if old_family == new_family:
+            shared += max(0, min(old_end, new_end) - max(old_start, new_start) + 1)
+        if (old_family, old_end) <= (new_family, new_end):
+            left += 1
+        else:
+            right += 1
+    return old_size, new_size, shared
+
+
+def feed_delta(previous, candidate, shared, limit, *, percentage=False):
+    added, removed = candidate - shared, previous - shared
+    changed = added + removed
+    report = {"previous": previous, "candidate": candidate, "added": added, "removed": removed, "limit": limit}
+    if percentage:
+        report["change_percent"] = 100 * changed / previous if previous else None
+        report["exceeds_limit"] = bool(limit and previous and 100 * changed > limit * previous)
+    else:
+        report["exceeds_limit"] = bool(limit and previous and changed > limit)
+    return report
+
+
+def host_feed_delta(previous, candidate, limit):
+    return feed_delta(len(previous), len(candidate), len(set(previous).intersection(candidate)), limit)
+
+
+def validate_data_update(config, previous, candidate, now, *, previous_config=None):
+    previous_config = previous_config or config
+    if limit := config.refresh_limits.get("reputation_changes"):
+        for label in ("reputation", "reportedip", "crowdsec"):
+            if (getattr(config, label) != getattr(previous_config, label)
+                    or (label == "reputation" and config.min_score != previous_config.min_score)):
+                continue
+            before = {ip for ip, expiry in getattr(previous, label).items() if expiry > now}
+            after = {ip for ip, expiry in getattr(candidate, label).items() if expiry > now}
+            check_feed_hosts(label, before, after, limit)
+    if limit := config.refresh_limits.get("cidr_coverage_percent"):
+        same_geo = (config.geo_path, config.geo_format, config.countries) == (
+            previous_config.geo_path, previous_config.geo_format, previous_config.countries)
+        same_drop = config.spamhaus_drop == previous_config.spamhaus_drop
+        for family in (4, 6):
+            if same_geo:
+                check_feed_coverage("geo", family, previous.geo[family], candidate.geo[family], limit)
+            if same_drop:
+                old_drop, old_expiry = previous.drop.get(family, ((), 0))
+                new_drop, new_expiry = candidate.drop.get(family, ((), 0))
+                check_feed_coverage("spamhaus_drop", family,
+                                    map(str, old_drop) if old_expiry > now else (),
+                                    map(str, new_drop) if new_expiry > now else (), limit)
+
+
+def check_feed_hosts(label, previous, candidate, limit):
+    changes = host_feed_delta(previous, candidate, limit)
+    if changes["exceeds_limit"]:
+        raise ValueError(f"{label} update exceeds the configured address change limit "
+                         f"({changes['added']} added, {changes['removed']} removed, limit {limit})")
+
+
+def check_feed_coverage(label, family, previous, candidate, limit):
+    changes = feed_delta(*coverage_counts(previous, candidate), limit, percentage=True)
+    if changes["exceeds_limit"]:
+        raise ValueError(f"{label} IPv{family} update exceeds the configured coverage change limit "
+                         f"({changes['added']} added, {changes['removed']} removed, limit {limit}% of previous coverage)")
+
+
+def matching_expiry(element, deadline, started, finished, write_delay):
+    remaining = element.get("elem", {}).get("expires") if isinstance(element, dict) else None
+    # nftables reports remaining whole seconds sampled during the dump. A write
+    # adds a relative timeout, so the time spent committing it can shift the upper bound.
+    return (type(remaining) is int and remaining >= 0
+            and finished + remaining >= deadline - SET_EXPIRY_MARGIN
+            and started + remaining <= deadline + write_delay + SET_EXPIRY_MARGIN)
+
+
+def exact_set_status(elements, entries, family, started, finished, write_delay, preserve_untracked):
+    kind = socket.AF_INET6 if family == 6 else socket.AF_INET
+    # Consume addresses by their binary value, including equivalent IPv6 spellings.
+    expected = {socket.inet_pton(kind, value): (value, deadline) for value, deadline in entries}
+    repairs = []
+    for row in elements:
+        value = row["elem"]["val"] if isinstance(row, dict) else row
+        entry = expected.pop(socket.inet_pton(kind, value), None)
+        if entry is None:
+            if not preserve_untracked:
+                return "contents differ", ()
+            continue
+        _, expiry = entry
+        if not preserve_untracked and expiry <= started - SET_EXPIRY_MARGIN:
+            return "contents differ", ()
+        if len(repairs) < BAN_BATCH and not matching_expiry(row, expiry, started, finished, write_delay):
+            repairs.append(entry)
+    if any(expiry > finished + SET_EXPIRY_MARGIN for _, expiry in expected.values()):
+        return "contents differ", ()
+    if repairs:
+        return "expiry differs", tuple(repairs)
+    return "matches", ()
+
+
+def kernel_set_status(name, entries, items, started, finished, *, preserve_untracked=False, write_delay=0):
+    if items is None:
+        return "missing", ()
+    definition = next((item["set"] for item in items if item.get("set", {}).get("name") == name), None)
+    if definition is None:
+        raise ValueError("nftables set was not returned")
+    family = 6 if name.endswith(("6", "6net")) else 4
+    permanent = name.startswith(("allow", "geo"))
+    flags = {"interval"} if permanent else {"interval", "timeout"} if name.startswith("drop") else {"timeout"}
+    actual_flags = definition.get("flags", [])
+    if isinstance(actual_flags, str):
+        actual_flags = [actual_flags]
+    size = 100000 if name.startswith(("ban", "trialban")) else 200000
+    if (definition.get("type") != f"ipv{family}_addr" or set(actual_flags) != flags
+            or definition.get("timeout", 0) != 0
+            or not permanent and definition.get("size") != size):
+        return "definition differs", ()
+    elements = definition.get("elem", [])
+    if not isinstance(elements, list):
+        elements = [elements]
+    if flags == {"timeout"}:
+        return exact_set_status(elements, entries, family, started, finished, write_delay, preserve_untracked)
+    required = []
+    allowed = []
+    deadlines = set()
+    for value, expires in entries:
+        if expires is not None:
+            deadlines.add(expires)
+        if expires is None or expires > started - SET_EXPIRY_MARGIN:
+            allowed.append(value)
+        if expires is None or expires > finished + SET_EXPIRY_MARGIN:
+            required.append(value)
+    actual = merged_intervals(elements)
+    if not covers_intervals(actual, merged_intervals(required)):
+        return "contents differ", ()
+    if not preserve_untracked and not covers_intervals(merged_intervals(allowed), actual):
+        return "contents differ", ()
+    if not permanent and elements:
+        if len(deadlines) != 1:
+            raise ValueError("a timed prefix set must have one feed deadline")
+        deadline = deadlines.pop()
+        if any(not matching_expiry(row, deadline, started, finished, write_delay) for row in elements):
+            return "expiry differs", ()
+    return "matches", ()
+
+
+def verify_set_dump(name, entries, dump, started, finished, write_delay):
+    items = json.load(dump)["nftables"] if dump is not None else None
+    return kernel_set_status(name, entries, items, started, finished,
+                             preserve_untracked=name.startswith(("ban", "trialban")), write_delay=write_delay)
+
+
+def set_verify_command(arguments):
+    # Keep this private verifier compatible with a running daemon during file replacement.
+    name, descriptor, started, finished, delay = arguments
+    with os.fdopen(int(descriptor), encoding="utf-8") as expected:
+        rows = (line.rstrip("\n").split("\t", 1) for line in expected)
+        entries = ((value, float(deadline) if deadline else None) for value, deadline in rows)
+        outcome = verify_set_dump(name, entries, sys.stdin.buffer, float(started), float(finished), float(delay))
+    print(json.dumps(outcome))
+    return 0
+
+
+class NftSetCheck:
+    def __init__(self, name, entries, context, write_delay=0):
+        self.name = name
+        self.context = context
+        self.outcome = None
+        self.lock = Lock()
+        self.cancelled = False
+        self.process = None
+        self.thread = Thread(target=self.run, args=(entries, write_delay), name="nft-set-check", daemon=True)
+        self.thread.start()
+
+    def execute(self, args, timeout, **options):
+        with self.lock:
+            if self.cancelled:
+                raise OSError("set verification cancelled")
+            self.process = subprocess.Popen(args, stderr=subprocess.PIPE, text=True,
+                                            env={**os.environ, "LC_ALL": "C"}, **options)
+        with self.process as process:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+    def read(self, dump):
+        args = ["nft", "-j", "list", "set", *TABLE.split(), self.name]
+        result = self.execute(args, FIREWALL_SET_TIMEOUT, stdout=dump)
+        if result.returncode and "No such file or directory" in result.stderr:
+            return False
+        result.check_returncode()
+        return True
+
+    def verify_large(self, entries, dump, started, finished, write_delay):
+        # Send files by descriptor and keep the raw JSON and comparison allocations out of the daemon.
+        with TemporaryFile(mode="w+t", encoding="utf-8") as expected:
+            expected.writelines(f"{value}\t{deadline if deadline is not None else ''}\n" for value, deadline in entries)
+            expected.seek(0)
+            fd = expected.fileno()
+            args = [sys.executable, "-EsB", os.path.abspath(__file__), SET_VERIFY_COMMAND,
+                    self.name, str(fd), str(started), str(finished), str(write_delay)]
+            result = self.execute(args, FIREWALL_COMPARE_TIMEOUT, stdin=dump, stdout=subprocess.PIPE, pass_fds=(fd,))
+            result.check_returncode()
+        state, repairs = json.loads(result.stdout)
+        return state, tuple((value, deadline) for value, deadline in repairs)
+
+    def run(self, entries, write_delay):
+        local_ban = self.name.startswith(("ban", "trialban"))
+        try:
+            # Snapshot local bans before listing the kernel. Later additions are allowed.
+            if local_ban:
+                entries = tuple(entries)
+            # Spool the dump so a large subprocess pipe buffer never accumulates in the daemon.
+            with TemporaryFile() as dump:
+                started = time.time()
+                found = self.read(dump)
+                finished = time.time()
+                dump.seek(0)
+                if found and os.fstat(dump.fileno()).st_size > FIREWALL_INLINE_SET_BYTES:
+                    state, repairs = self.verify_large(entries, dump, started, finished, write_delay)
+                else:
+                    state, repairs = verify_set_dump(self.name, entries, dump if found else None,
+                                                     started, finished, write_delay)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+            self.outcome = "unverified", error_text(error), ()
+        else:
+            self.outcome = state, None, repairs
+
+    def close(self):
+        with self.lock:
+            self.cancelled = True
+            if self.process is not None and self.process.poll() is None:
+                self.process.kill()
+        self.thread.join(timeout=POLL)
+
+
+def firewall_drift(snapshot, expected, fingerprint=None):
     if snapshot is None:
         return ["table absent"], []
     issues = []
@@ -673,20 +1159,74 @@ def firewall_drift(snapshot, expected):
             issues.append(f"{name} rules differ")
     if not any(observed.values()):
         issues.append("no MojaTinySec rules loaded")
+    if not issues and fingerprint is not None and firewall_expression_digest(snapshot) != fingerprint:
+        issues.append("rule expressions differ")
     return issues, replace
 
 
+def set_verifier_state(record):
+    revision = record.get("verification_revision")
+    if not isinstance(revision, str):
+        return "unverified"
+    try:
+        reply = exchange_control({"action": "verification-status"}, timeout=1)
+    except (OSError, ValueError):
+        return "unavailable"
+    if isinstance(reply, dict) and reply.get("ok") is True and reply.get("verification_revision") == revision:
+        return "running"
+    return "unverified"
+
+
 def firewall_status():
-    snapshot = firewall_snapshot()
-    if snapshot is None:
-        return {"state": "absent", "active": False, "table_present": False, "issues": [], "counters": []}
     try:
         active = json.loads((RUN_DIR / "active.json").read_text())
-        expected = active.get("rule_ids") if isinstance(active, dict) and active.get("mode") == "enforce" else None
+        active = active if isinstance(active, dict) else {}
     except (OSError, ValueError):
-        expected = None
-    issues, _ = firewall_drift(snapshot, expected)
-    state = "degraded" if issues else "active" if expected is not None else "unverified"
+        active = {}
+    mode = active.get("mode")
+    context = {"policy_mode": mode if mode in ("observe", "enforce") else None, "set_verifier": "unverified"}
+    if isinstance(active.get("policy_engine"), dict):
+        last_contact = active["policy_engine"].get("last_contact")
+        status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
+        context["policy_engine"] = {"state": status, "last_contact": last_contact}
+    try:
+        snapshot = firewall_snapshot()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return {"state": "degraded", "active": False, "table_present": None, "rules_loaded": None,
+                "rule_verification": "unverified", "set_checks": {},
+                "issues": [f"nftables snapshot unavailable: {error_text(error)}"], "counters": [], **context}
+    if mode == "enforce":
+        context["set_verifier"] = set_verifier_state(active)
+    if snapshot is None:
+        return {"state": "absent", "active": False, "table_present": False, "rules_loaded": False,
+                "issues": [], "counters": [], **context}
+    if mode != "enforce":
+        active = {}
+    expected, fingerprint = active.get("rule_ids"), active.get("rule_fingerprint")
+    issues, _ = firewall_drift(snapshot, expected, fingerprint)
+    rules_loaded = any("rule" in item for item in snapshot)
+    if mode == "observe" and rules_loaded:
+        issues.append("recorded policy is observe and MojaTinySec rules are still loaded in nftables")
+    if expected is not None and not fingerprint and "rule_fingerprint" in active:
+        issues.append("rule expression verification unavailable")
+    if detail := active.get("rule_check_error"):
+        issues.append(f"firewall rule check failed: {detail}")
+    set_checks = active.get("set_checks") or {}
+    issues.extend(f"{name} set {check['state']}" for name, check in set_checks.items() if check["state"] != "matches")
+    expected_sets = active.get("expected_sets")
+    if not isinstance(expected_sets, list) or not all(isinstance(name, str) for name in expected_sets):
+        expected_sets = []
+    pending_sets = [name for name in expected_sets if name not in set_checks]
+    verified = expected is not None and fingerprint and expected_sets and not pending_sets
+    verifier = context["set_verifier"]
+    if verifier == "unavailable":
+        issues.append("firewall set verifier did not respond")
+    state = "degraded" if issues else "active" if verified else "unverified"
+    if state == "active" and verifier != "running":
+        state = "unverified"
+        issues.append("live firewall set verification revision unavailable")
+    if fingerprint and not expected_sets:
+        issues.append("set verification inventory unavailable")
     counters = []
     labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
               "fleet": "Fleet quarantine", "fleetrep": "Fleet ReportedIP",
@@ -718,18 +1258,26 @@ def firewall_status():
         counters.append({"reason": reason, "family": family, "protocol": protocol,
                          "action": "drop" if any("drop" in entry for entry in expressions) else "return",
                          "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
-    return {"state": state, "active": state == "active", "table_present": True,
-            "issues": issues, "counters": counters}
+    return {"state": state, "active": state == "active", "table_present": True, "rules_loaded": rules_loaded,
+            "rule_verification": "expressions" if fingerprint else "identifiers" if expected is not None else "unverified",
+            "set_checks": set_checks, "pending_sets": pending_sets,
+            "issues": issues, "counters": counters, **context}
 
 
 def print_firewall_status(report):
     state = report["state"]
+    if engine_status := report.get("policy_engine"):
+        print(f"Policy engine: {engine_status['state']}")
+    if mode := report.get("policy_mode"):
+        print(f"Recorded policy mode: {mode}")
     if state == "absent":
         print("MojaTinySec firewall table is absent")
         return
     print(f"MojaTinySec firewall state: {state}")
     for issue in report["issues"]:
         print(f"- {issue}")
+    if pending := report.get("pending_sets"):
+        print(f"- Awaiting set checks for {', '.join(pending)}")
     counters = report["counters"]
     if not counters:
         print("No active packet counters")
@@ -743,41 +1291,64 @@ def print_firewall_status(report):
 
 
 class Audit:
-    def __init__(self, graylog):
+    def __init__(self, graylog, *, component=None):
         self.graylog = graylog
-        self.hostname = socket.gethostname()
+        self.hostname = graylog.get("source") or socket.gethostname()
+        self.component = component
         self.outbox = Queue(maxsize=1024) if graylog else None
         self.output_lock = Lock()
+        self.forward_lock = Lock()
+        self.losses = {}
         self.worker = None
-        self.dropped_at = 0
+        self.closing = False
+        self.sent = False
         if self.outbox is not None:
-            self.worker = Thread(target=self.forward, name="graylog", daemon=True)
+            forward = self.forward_tls if graylog.get("transport") == "tls" else self.forward
+            self.worker = Thread(target=forward, name="graylog", daemon=True)
             self.worker.start()
 
     def emit(self, event, level=6, **fields):
+        if self.component:
+            fields["component"] = self.component
         stamp = self.local(event, level, fields)
-        if self.outbox is not None:
+        if self.outbox is not None and not self.closing:
             payload = {"version": "1.1", "host": self.hostname, "timestamp": stamp,
                        "short_message": f"mojatinysec {event}", "level": level, "_event": event}
             payload.update({f"_{name}": value for name, value in fields.items()
                             if isinstance(value, (str, int, float))})
+            if "_source" in payload:
+                # Graylog maps GELF host to source and ignores the additional _source field.
+                payload["_log_source"] = payload["_source"]
             try:
-                self.outbox.put_nowait(payload)
+                with self.forward_lock:
+                    if not self.closing:
+                        self.outbox.put_nowait(payload)
             except Full:
-                now = time.monotonic()
-                if now >= self.dropped_at:
-                    self.dropped_at = now + 30
-                    self.local("graylog_queue_full", 4, {})
+                self.report_losses("graylog_queue_full")
+
+    def report_losses(self, event, count=1, *, flush=False):
+        with self.forward_lock:
+            pending, report_at = self.losses.get(event, (0, 0))
+            pending += count
+            if not pending:
+                return
+            now = time.monotonic()
+            if not flush and now < report_at:
+                self.losses[event] = pending, report_at
+                return
+            self.losses[event] = 0, now + GRAYLOG_RETRY
+        self.local(event, 4, {"dropped": pending})
+
+    def next_payload(self):
+        if self.closing and self.outbox.empty():
+            return None
+        return self.outbox.get()
 
     def forward(self):
         remote = None
         resolve_at = 0
-        while True:
-            payload = self.outbox.get()
-            if payload is None:
-                if remote:
-                    remote.close()
-                return
+        disconnected = False
+        while (payload := self.next_payload()) is not None:
             now = time.monotonic()
             if now >= resolve_at:
                 try:
@@ -799,6 +1370,8 @@ class Audit:
                     resolve_at = now + GRAYLOG_RETRY
                     self.local("graylog_dns_refresh_failed" if remote else "graylog_unavailable", 4, {})
             if remote is None:
+                disconnected = True
+                self.report_losses("graylog_delivery_dropped")
                 continue
             try:
                 remote.sendto(json.dumps(payload).encode(), target)
@@ -808,14 +1381,85 @@ class Audit:
                     remote = None
                 resolve_at = now + GRAYLOG_RETRY
                 self.local("graylog_unavailable", 4, {})
+                disconnected = True
+                self.report_losses("graylog_delivery_dropped")
+            else:
+                self.sent = True
+                if disconnected:
+                    self.report_losses("graylog_delivery_dropped", 0, flush=True)
+                    disconnected = False
+        if remote is not None:
+            remote.close()
+        self.report_losses("graylog_delivery_dropped", 0, flush=True)
 
-    def close(self):
-        if self.outbox is not None:
+    def forward_tls(self):
+        remote = None
+        reconnect_at = 0
+        host = self.graylog["host"]
+        while (payload := self.next_payload()) is not None:
+            now = time.monotonic()
+            if now < reconnect_at:
+                self.report_losses("graylog_delivery_dropped")
+                continue
+            if remote is not None and now >= refresh_at:
+                remote.close()
+                remote = None
             try:
-                self.outbox.put_nowait(None)
-            except Full:
+                if remote is None:
+                    context = ssl.create_default_context(cafile=self.graylog.get("ca_file"))
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
+                    if "client_cert" in self.graylog:
+                        context.load_cert_chain(self.graylog["client_cert"], self.graylog["client_key"], password=lambda: b"")
+                    with socket.create_connection((host, self.graylog.get("port", 12201)), timeout=3) as raw:
+                        remote = context.wrap_socket(raw, server_hostname=self.graylog.get("server_name", host))
+                    refresh_at = now + GRAYLOG_DNS_REFRESH
+                remote.sendall(json.dumps(payload).encode() + b"\0")
+            except (OSError, ValueError) as error:
+                if remote is not None:
+                    remote.close()
+                    remote = None
+                reconnect_at = time.monotonic() + GRAYLOG_RETRY
+                self.local("graylog_tls_unavailable", 4, {"detail": error_text(error)})
+                self.report_losses("graylog_delivery_dropped")
+            else:
+                self.sent = True
+                if reconnect_at:
+                    self.report_losses("graylog_delivery_dropped", 0, flush=True)
+                    reconnect_at = 0
+        if remote is not None:
+            remote.close()
+        self.report_losses("graylog_delivery_dropped", 0, flush=True)
+
+    def close(self, timeout=0.25):
+        with self.forward_lock:
+            if self.closing:
                 return
-            self.worker.join(timeout=0.25)
+            self.closing = True
+            worker_running = self.worker is not None and self.worker.is_alive()
+            if worker_running:
+                try:
+                    self.outbox.put_nowait(None)
+                except Full:
+                    pass
+        if worker_running:
+            self.worker.join(timeout=timeout)
+        dropped = 0
+        if self.outbox is not None:
+            with self.forward_lock:
+                while True:
+                    try:
+                        payload = self.outbox.get_nowait()
+                    except Empty:
+                        break
+                    if payload is not None:
+                        dropped += 1
+                if self.worker is not None and self.worker.is_alive():
+                    # The worker may be inside get() or busy with one payload.
+                    self.outbox.put_nowait(None)
+        if dropped:
+            self.local("graylog_shutdown_dropped", 4, {"dropped": dropped})
+        self.report_losses("graylog_queue_full", 0, flush=True)
+        self.report_losses("graylog_delivery_dropped", 0, flush=True)
 
     def local(self, event, level, fields):
         stamp = time.time()
@@ -1062,10 +1706,10 @@ def ban_statements(rows, now):
 
 class BanStore:
     def __init__(self):
-        path = RUN_DIR / "bans.sqlite3"
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.path = RUN_DIR / "bans.sqlite3"
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         os.close(fd)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(self.path)
         try:
             self.db.execute("""CREATE TABLE IF NOT EXISTS bans (
                 trial INTEGER NOT NULL, target TEXT NOT NULL, expiry REAL NOT NULL,
@@ -1086,6 +1730,16 @@ class BanStore:
         self.expire()
         return [(trial, address(ip), expiry) for trial, ip, expiry in self.db.execute(
             "SELECT trial, target, expiry FROM bans WHERE trial <= ?", (int(include_trial),))]
+
+    def kernel_entries(self, name):
+        trial = name.startswith("trialban")
+        # The verifier uses its own short-lived read-only connection.
+        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+            rows = db.execute("SELECT target, expiry FROM bans WHERE trial = ? AND expiry > ?",
+                              (int(trial), time.time())).fetchall()
+        for value, expiry in rows:
+            if ban_set(address(value), trial) == name:
+                yield value, expiry
 
     def expire(self):
         with self.db:
@@ -1162,8 +1816,27 @@ def atomic_json(path, value, mode=0o600):
         file.write("\n")
 
 
+def fleet_snapshot_budget(limits, scope):
+    budget = fleet.SnapshotBudget(limits)
+    if scope and (directory := os.environ.get("STATE_DIRECTORY")):
+        identifier = hashlib.sha256(scope.encode()).hexdigest()
+        state = absolute(directory) / f"fleet-budget-{identifier}.json"
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        budget.restore_state(state, lambda content: atomic_json(state, content), boot)
+    return budget
+
+
+class HTTPSFeedRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != "https":
+            raise ValueError("reputation feed redirects require HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_feed(url):
-    with urlopen(url, timeout=20) as response:
+    if urlsplit(url).scheme != "https":
+        raise ValueError("reputation feeds require HTTPS")
+    with build_opener(HTTPSFeedRedirect()).open(url, timeout=20) as response:
         content = response.read(MAX_FEED_BYTES + 1)
     if len(content) > MAX_FEED_BYTES:
         raise ValueError(f"reputation download exceeds {MAX_FEED_BYTES} bytes")
@@ -1292,7 +1965,82 @@ def crowdsec_hosts(content):
     return sorted(hosts, key=lambda ip: (ip.version, int(ip)))
 
 
-def update_crowdsec(output, audit, credentials_file):
+@contextmanager
+def publish_reputation(config, output, provider, approve):
+    limit = config.refresh_limits.get("cidr_coverage_percent" if provider == "spamhaus-drop" else "reputation_changes")
+    if not limit:
+        with atomic_writer(output, 0o640) as file:
+            yield file
+        return
+    key = hashlib.sha256(os.fsencode(output.name)).hexdigest()[:24]
+    lock_path = output.parent / f".reputation-update-{key}.lock"
+    with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "wb") as lock:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError("reputation update lock must be a regular file")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with atomic_writer(output, 0o640) as file:
+            yield file
+            file.flush()
+            check_feed_replacement(config, provider, Path(file.name), approve)
+
+
+def check_feed_replacement(config, provider, candidate, approve, *, report=False):
+    if provider in ("geo", "spamhaus-drop"):
+        if provider == "geo":
+            output = config.geo_path
+            reader = dbip_blocks if config.geo_format == "dbip" else geo_blocks
+
+            def read(path):
+                return by_family(reader(path, config.countries))
+        else:
+            output = config.spamhaus_drop
+            now = time.time()
+
+            def read(path):
+                return {family: tuple(map(str, blocks)) for family, (blocks, _) in spamhaus_entries(path, now).items()}
+
+        if not output:
+            raise ValueError(f"{provider} is absent from the policy")
+        updated = read(candidate)
+        limit = config.refresh_limits.get("cidr_coverage_percent")
+        if report or (limit and not approve):
+            try:
+                prior = read(output)
+            except FileNotFoundError:
+                prior = {4: (), 6: ()}
+            if report:
+                allow = by_family(config.allow)
+                return {f"ipv{family}": {
+                    **feed_delta(*coverage_counts(prior[family], updated[family]), limit, percentage=True),
+                    "allowlist_overlap": coverage_counts(allow[family], updated[family])[2],
+                } for family in (4, 6)}
+            for family in (4, 6):
+                check_feed_coverage(provider, family, prior[family], updated[family], limit)
+    else:
+        output, score = {"local-csv": (config.reputation, config.min_score),
+                         "crowdsec": (config.crowdsec, 100),
+                         "reportedip": (config.reportedip, REPORTEDIP_MIN_SCORE)}[provider]
+        if not output:
+            raise ValueError(f"{provider} is absent from the policy")
+        now = time.time()
+        updated = reputation_entries(candidate, score, now=now)
+        limit = config.refresh_limits.get("reputation_changes")
+        if report or (limit and not approve):
+            try:
+                prior = reputation_entries(output, score, now=now)
+            except FileNotFoundError:
+                prior = {}
+            if report:
+                allow = {family: range_index(map(network, entries))
+                         for family, entries in by_family(config.allow).items()}
+                return {"hosts": {
+                    **host_feed_delta(prior, updated, limit),
+                    "allowlist_overlap": sum(in_ranges(ip, allow[ip.version]) for ip in updated),
+                }}
+            check_feed_hosts(provider, prior, updated, limit)
+
+
+def update_crowdsec(config, output, audit, credentials_file, approve):
     directory = os.environ.get("CREDENTIALS_DIRECTORY")
     path = credentials_file or (Path(directory) / CROWDSEC_CREDENTIALS.name if directory else CROWDSEC_CREDENTIALS)
     if output.resolve() == path.resolve():
@@ -1319,29 +2067,31 @@ def update_crowdsec(output, audit, credentials_file):
         state.truncate()
         state.flush()
         os.fsync(state.fileno())
-        hosts = crowdsec_hosts(download_crowdsec(identifier, user, password))
+        content = download_crowdsec(identifier, user, password)
+        hosts = crowdsec_hosts(content)
         expires_at = now + 2 * CROWDSEC_INTERVAL
-        with atomic_writer(output, 0o640) as file:
+        with publish_reputation(config, output, "crowdsec", approve) as file:
             file.write("# CrowdSec Raw IP List snapshot. Entries expire 48 hours after download.\n")
             writer = csv.writer(file)
             writer.writerow(("ip", "score", "expires_at"))
             writer.writerows((str(ip), 100, expires_at) for ip in hosts)
-        audit.emit("reputation_updated", provider="crowdsec", path=str(output), ips=len(hosts), expires_at=expires_at)
+        audit.emit("reputation_updated", provider="crowdsec", path=str(output), ips=len(hosts), expires_at=expires_at,
+                   source_sha256=hashlib.sha256(content).hexdigest(), large_change_approved=approve)
 
 
-def update_reputation(config, provider, audit, if_configured=False, credentials_file=None):
+def update_reputation(config, provider, audit, if_configured=False, credentials_file=None, *, approve=False):
     output = {"reportedip": config.reportedip, "spamhaus-drop": config.spamhaus_drop, "crowdsec": config.crowdsec}[provider]
     if not output:
         if if_configured:
             return
         raise ValueError(f"configure the {provider} reputation file before updating it")
     if provider == "crowdsec":
-        update_crowdsec(output, audit, credentials_file)
+        update_crowdsec(config, output, audit, credentials_file, approve)
     elif provider == "reportedip":
         metadata = json.loads(fetch_feed(REPORTEDIP_URL + "metadata.json"))
         content = fetch_feed(REPORTEDIP_URL + "blacklist-all.csv")
         rows = reportedip_rows(content, metadata, time.time())
-        with atomic_writer(output, 0o640) as file:
+        with publish_reputation(config, output, provider, approve) as file:
             file.write("# ReportedIP / Patrick Schlesinger, CC BY 4.0: https://creativecommons.org/licenses/by/4.0/\n"
                        "# Source: https://github.com/reportedip/reportedip-blacklist\n"
                        "# Modified: selected recent web attack IPs and added local expiries.\n")
@@ -1349,19 +2099,25 @@ def update_reputation(config, provider, audit, if_configured=False, credentials_
             writer.writerow(("ip", "score", "expires_at"))
             writer.writerows(rows)
         audit.emit("reputation_updated", provider=provider, path=str(output), ips=len(rows),
-                   source_date=metadata["generatedAt"])
+                   source_date=metadata["generatedAt"], source_sha256=metadata["checksums"]["blacklist-all.csv"],
+                   large_change_approved=approve)
     else:
-        snapshot = {f"ipv{family}": [json.loads(line) for line in fetch_feed(SPAMHAUS_DROP_URL.format(family)).splitlines()
-                                     if line.strip()] for family in (4, 6)}
         now = time.time()
-        prefixes = {}
+        snapshot = {}
+        details = {}
         for family in (4, 6):
-            blocks, expiry = drop_networks(snapshot[f"ipv{family}"], family, now)
+            content = fetch_feed(SPAMHAUS_DROP_URL.format(family))
+            key = f"ipv{family}"
+            snapshot[key] = [json.loads(line) for line in content.splitlines() if line.strip()]
+            blocks, expiry = drop_networks(snapshot[key], family, now)
             if expiry <= now:
                 raise ValueError(f"expired Spamhaus DROP IPv{family} snapshot")
-            prefixes[f"ipv{family}_prefixes"] = len(blocks)
-        atomic_json(output, snapshot, mode=0o640)
-        audit.emit("reputation_updated", provider=provider, path=str(output), **prefixes)
+            details.update({f"{key}_prefixes": len(blocks), f"{key}_source_sha256": hashlib.sha256(content).hexdigest(),
+                            f"{key}_source_timestamp": snapshot[key][-1]["timestamp"]})
+        with publish_reputation(config, output, provider, approve) as file:
+            json.dump(snapshot, file, indent=2)
+            file.write("\n")
+        audit.emit("reputation_updated", provider=provider, path=str(output), large_change_approved=approve, **details)
 
 
 def scope_report(config):
@@ -1372,20 +2128,14 @@ def scope_report(config):
     return report
 
 
-def active_report(config, expiry=None):
+def active_report(config, expiry=None, fingerprint=None):
     return {"mode": config.mode, "scope": scope_report(config), "geo_mode": config.geo_mode,
             "countries": sorted(config.countries), "trial_expires_at": expiry,
             "reportedip": bool(config.reportedip), "spamhaus_drop": bool(config.spamhaus_drop),
             "crowdsec": bool(config.crowdsec),
             "fleet": list(fleet_set_names(config)) if config.fleet_kernel else [],
-            "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None}
-
-
-def restore_firewall(config, data, restored=(), **options):
-    if config.mode == "enforce":
-        apply_policy(config, data, restored=restored, reset_trial=True, **options)
-    elif firewall_exists():
-        nft("delete", "table", *TABLE.split())
+            "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None,
+            "rule_fingerprint": fingerprint}
 
 
 def recover_trial(audit):
@@ -1477,16 +2227,20 @@ class Control:
                 pass
 
 
-def control_request(**request):
+def exchange_control(request, *, timeout=75):
     payload = json.dumps(request).encode() + b"\n"
     if len(payload) > MAX_CONTROL:
         raise ValueError("trial configuration exceeds 1 MiB")
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(75)
+        connection.settimeout(timeout)
         connection.connect(str(RUN_DIR / "control.sock"))
         connection.sendall(payload)
         with connection.makefile("rb") as response:
-            result = json.loads(response.readline(MAX_LINE))
+            return json.loads(response.readline(MAX_LINE))
+
+
+def control_request(**request):
+    result = exchange_control(request)
     if not result["ok"]:
         raise ValueError(result["detail"])
     print(json.dumps(result, indent=2))
@@ -1515,11 +2269,16 @@ def fleet_inventory(config, trial=False):
 
 
 class Runtime:
+    reads_logs = True
+    waits_for_fleet_snapshot = False
+    audit_component = "instance"
+    fleet_vote_guard = None
+
     def __init__(self, config, audit):
         self.config = config
         self.audit = audit
         self.enforce = config.mode == "enforce"
-        self.followers = [Follower(source) for source in config.sources]
+        self.followers = [Follower(source) for source in config.sources] if self.reads_logs else []
         self.policy = Policy(config)
         self.counts = Counter()
         self.recent = OrderedDict()
@@ -1539,8 +2298,175 @@ class Runtime:
         self.control = None
         self.fleet_probe = None
         self.fleet_snapshot = ({}, {})
+        self.fleet_received = False
         self.fleet_applied = None
         self.fleet_retry_at = 0
+        self.rule_fingerprint = None
+        self.rule_verification_retry_at = 0
+        self.rule_check_error = None
+        self.verification_revision = None
+        self.set_checks = {}
+        self.set_check_index = 0
+        self.set_check = None
+        self.set_check_at = 0
+        self.set_check_revision = object()
+        self.ban_check_revisions = {}
+        self.feed_write_delay = 0
+        self.fleet_write_delay = 0
+        self.ban_write_delay = 0
+
+    def load_policy(self, config, data, restored=(), **options):
+        started = time.monotonic()
+        apply_policy(config, data, restored=restored, **options)
+        delay = time.monotonic() - started
+        self.feed_write_delay = self.fleet_write_delay = delay
+        if restored:
+            self.ban_write_delay = max(self.ban_write_delay, delay)
+        self.set_check_revision = object()
+        self.set_checks = {name: check for name, check in self.set_checks.items() if check["state"] != "matches"}
+
+    def capture_firewall_rules(self, config, trial=False):
+        self.set_check_revision = object()
+        self.set_checks.clear()
+        self.set_check_index = 0
+        if config.mode != "enforce":
+            self.rule_fingerprint = None
+            return
+        try:
+            snapshot = firewall_snapshot()
+            issues, _ = firewall_drift(snapshot, expected_rule_ids(config, trial))
+            if issues:
+                raise ValueError(", ".join(issues))
+            self.rule_fingerprint = firewall_expression_digest(snapshot)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            self.rule_fingerprint = None
+            self.rule_verification_retry_at = time.monotonic() + REFRESH
+            self.audit.emit("firewall_rule_verification_unavailable", 4, detail=error_text(error))
+
+    def active_state(self):
+        report = active_report(self.config, self.trial.expires_at if self.trial else None, self.rule_fingerprint)
+        expected_sets = []
+        checks = {}
+        if self.enforce:
+            for name, entries in self.monitored_sets():
+                expected_sets.append(name)
+                if entries is None:
+                    checks[name] = {"state": "unverified", "checked_at": None}
+                elif name in self.set_checks:
+                    checks[name] = self.set_checks[name]
+        return {**report, "expected_sets": expected_sets, "set_checks": checks,
+                "rule_check_error": self.rule_check_error}
+
+    def write_active_state(self):
+        # A failed publication must leave the previous on-disk revision unconfirmed.
+        self.verification_revision = None
+        revision = fleet.secrets.token_hex(16)
+        atomic_json(RUN_DIR / "active.json", {**self.active_state(), "verification_revision": revision})
+        self.verification_revision = revision
+
+    def publish_active_state(self):
+        try:
+            self.write_active_state()
+        except OSError as error:
+            self.audit.emit("firewall_status_write_failed", 4, detail=error_text(error))
+
+    def monitored_sets(self):
+        for family in (4, 6):
+            yield f"allow{family}", ((value, None) for value in self.data.allow[family])
+            if self.config.geo_mode != "off":
+                yield f"geo{family}", ((value, None) for value in self.data.geo[family])
+            yield from self.data.feed_entries(self.config, family)
+            if self.config.fleet_kernel:
+                snapshots = self.fleet_applied if self.fleet_applied == self.fleet_snapshot else (None, None)
+                for label, rows in zip(fleet_set_names(self.config), snapshots):
+                    yield f"{label}{family}", fleet_family_entries(rows, family) if rows is not None else None
+        names = ("ban4", "ban6", "ban6net")
+        if self.trial:
+            names += ("trialban4", "trialban6", "trialban6net")
+        for name in names:
+            yield name, self.store.kernel_entries(name) if self.store else None
+
+    def set_check_context(self, name):
+        fleet_state = (self.fleet_snapshot, self.fleet_applied) if name.startswith("fleet") else ()
+        return self.set_check_revision, self.data, self.trial, self.ban_check_revisions.get(name), *fleet_state
+
+    def check_firewall_sets(self, monotonic):
+        if self.set_check is not None:
+            job = self.set_check
+            if job.thread.is_alive():
+                return
+            self.set_check = None
+            self.set_check_at = monotonic + FIREWALL_SET_CHECK
+            if self.enforce and all(old is current for old, current in
+                                    zip(job.context, self.set_check_context(job.name))):
+                outcome = job.outcome or ("unverified", "set verifier exited without a result")
+                self.apply_set_check(job.name, *outcome)
+            return
+        if not self.enforce or monotonic < self.set_check_at:
+            return
+        pool = tuple((name, entries) for name, entries in self.monitored_sets() if entries is not None)
+        name, entries = pool[self.set_check_index % len(pool)]
+        self.set_check_index += 1
+        delay = self.feed_write_delay
+        if name.startswith("fleet"):
+            delay = self.fleet_write_delay
+        elif name.startswith(("ban", "trialban")):
+            delay = self.ban_write_delay
+        try:
+            self.set_check = NftSetCheck(name, entries, self.set_check_context(name), delay)
+        except RuntimeError as error:
+            self.set_check_at = monotonic + FIREWALL_SET_CHECK
+            self.apply_set_check(name, "unverified", error_text(error))
+
+    def apply_set_check(self, name, state, detail, repairs=()):
+        previous = self.set_checks.get(name, {}).get("state")
+        local_ban = name.startswith(("ban", "trialban"))
+        if detail is not None and state != previous:
+            self.audit.emit("firewall_set_check_failed", 4, set_name=name, detail=detail)
+        if local_ban and state == "definition differs":
+            if state != previous:
+                self.audit.emit("firewall_set_repair_required", 3, set_name=name, reason=state)
+        elif state in ("contents differ", "expiry differs", "missing", "definition differs"):
+            try:
+                if local_ban and state == "expiry differs":
+                    if not self.repair_ban_expiries(name, repairs):
+                        return
+                else:
+                    trial = bool(self.trial)
+                    replace_sets = (name,) if state == "definition differs" else ()
+                    self.load_policy(self.config, self.data, restored=self.saved_bans(trial), trial=trial,
+                                     replace_sets=replace_sets, **self.fleet_options(self.config))
+                self.audit.emit("firewall_set_reloaded", 4, set_name=name, reason=state)
+                state = "awaiting recheck"
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+                if state != previous:
+                    self.audit.emit("firewall_set_repair_failed", 3, set_name=name, detail=error_text(error))
+        elif state == "matches" and previous not in (None, "matches"):
+            self.audit.emit("firewall_set_verified", set_name=name, previous=previous)
+        self.set_checks[name] = {"state": state, "checked_at": int(time.time())}
+        self.publish_active_state()
+
+    def repair_ban_expiries(self, name, repairs):
+        trial = name.startswith("trialban")
+        started = time.monotonic()
+        now = time.time()
+        targets = []
+        keep = []
+        for value, deadline in repairs:
+            row = self.store.db.execute("SELECT expiry FROM bans WHERE trial = ? AND target = ?",
+                                        (int(trial), value)).fetchone()
+            if (row is not None and row[0] != deadline) or (row is None and deadline > now):
+                # The address has a newer lease or no longer belongs to this snapshot.
+                continue
+            target = str(address(value))
+            targets.append(target)
+            keep.append((target, deadline))
+        if not targets:
+            return False
+        script = [element("delete", name, targets), *element_batches(name, timed_elements(keep, time.time()))]
+        nft("-f", "-", script="\n".join(script) + "\n", timeout=5)
+        self.ban_write_delay = max(self.ban_write_delay, time.monotonic() - started)
+        return True
 
     def start_fleet(self):
         if not self.config.fleet_credentials:
@@ -1550,14 +2476,32 @@ class Runtime:
         except (OSError, ValueError) as error:
             self.audit.emit("fleet_credentials_unavailable", 3, detail=error_text(error))
             return
+        try:
+            budget = fleet_snapshot_budget(self.config.fleet_limits, f"probe:{url}")
+        except (OSError, ValueError, RecursionError) as error:
+            self.audit.emit("fleet_budget_state_unavailable", 3, detail=error_text(error))
+            return
+        try:
+            proof = fleet.QuorumProof(self.config.fleet_quorum) if self.config.fleet_quorum is not None else None
+            if proof and proof.keys and (directory := os.environ.get("STATE_DIRECTORY")):
+                scope = fleet.hash_token(f"{url}/{proof.realm}")
+                state = absolute(directory) / f"quorum-{scope}.json"
+                proof.restore_state(state, lambda content: atomic_json(state, content))
+        except (OSError, ValueError, RecursionError) as error:
+            self.audit.emit("fleet_quorum_config_invalid", 3, detail=error_text(error))
+            return
+        if proof:
+            self.audit.emit("fleet_quorum_configured", signing=bool(proof.signer), verifying=bool(proof.keys),
+                            trusted_keys=len(proof.keys), minimum_votes=proof.minimum_votes)
         self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
                                        fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
-                                       inventory=fleet_inventory(self.config, self.trial))
+                                       inventory=fleet_inventory(self.config, self.trial), quorum_proof=proof,
+                                       budget=budget, vote_guard=self.fleet_vote_guard)
+        self.fleet_probe.set_vote_policy(bool(self.trial), self.config.fleet_rules)
         self.fleet_probe.start()
 
     def fleet_options(self, config):
-        if config.fleet_kernel and (config.fleet_credentials, config.fleet_reportedip) == (
-                self.config.fleet_credentials, self.config.fleet_reportedip):
+        if config.fleet_kernel and config.fleet_snapshot_settings == self.config.fleet_snapshot_settings:
             return {"fleet_snapshot": self.fleet_snapshot}
         return {}
 
@@ -1566,29 +2510,50 @@ class Runtime:
             return
         try:
             snapshot = self.fleet_probe.outbox.get_nowait()
+            self.fleet_received = True
         except Empty:
+            if self.waits_for_fleet_snapshot and not self.fleet_received:
+                return
             snapshot = self.fleet_snapshot
-        if snapshot != self.fleet_snapshot:
+        self.update_fleet(snapshot, monotonic)
+
+    def update_fleet(self, snapshot, monotonic):
+        snapshot_changed = snapshot != self.fleet_snapshot
+        if snapshot_changed:
             added = snapshot[0].keys() - self.fleet_snapshot[0].keys()
             for ip in sorted(added)[:20]:
                 self.audit.emit("fleet_quarantine_received", ip=ip, expires_at=snapshot[0][ip],
                                 mode=self.config.fleet_mode)
-            self.audit.emit("fleet_synced", quarantines=len(snapshot[0]), reportedip_ips=len(snapshot[1]))
+            self.audit.emit("fleet_synced", quarantines=len(snapshot[0]), reportedip_ips=len(snapshot[1]),
+                            signed_quorum=self.config.fleet_quorum is not None
+                            and "trusted_keys" in self.config.fleet_quorum)
             self.fleet_snapshot = snapshot
         if not self.config.fleet_kernel or self.fleet_applied == snapshot or monotonic < self.fleet_retry_at:
+            if self.control and self.config.fleet_kernel and snapshot_changed:
+                self.publish_active_state()
             return
+        started = time.monotonic()
         now = time.time()
         try:
-            changes = list(fleet_elements(self.config, snapshot, now))
-            nft("-f", "-", script="\n".join(changes) + "\n", timeout=5)
+            self.install_fleet(snapshot, now)
         except (OSError, subprocess.SubprocessError) as error:
             self.fleet_retry_at = monotonic + fleet.SYNC_INTERVAL
             self.audit.emit("fleet_apply_failed", 3, detail=error_text(error))
+            if self.control:
+                self.publish_active_state()
             return
+        self.fleet_write_delay = time.monotonic() - started
         self.fleet_applied = snapshot
+        if self.control:
+            self.publish_active_state()
         count = sum(expiry > now for expiry in snapshot[0].values())
-        self.fleet_probe.applied = count
+        if self.fleet_probe:
+            self.fleet_probe.applied = count
         self.audit.emit("fleet_applied", quarantines=count, reportedip_ips=len(snapshot[1]))
+
+    def install_fleet(self, snapshot, now):
+        changes = list(fleet_elements(self.config, snapshot, now))
+        nft("-f", "-", script="\n".join(changes) + "\n", timeout=5)
 
     def observe_fleet(self, source, event, now, monotonic):
         if not self.fleet_probe or (self.config.fleet_kernel and source.ingress == "direct"):
@@ -1604,20 +2569,23 @@ class Runtime:
                 break
 
     def switch(self, config, data, versions):
-        fleet_changed = (config.fleet_credentials, config.fleet_reportedip, config.graylog) != (
-            self.config.fleet_credentials, self.config.fleet_reportedip, self.config.graylog)
+        fleet_changed = config.fleet_snapshot_settings != self.config.fleet_snapshot_settings
         if self.fleet_probe and fleet_changed:
-            self.fleet_probe.close()
+            self.fleet_probe.close(reason="configuration_changed")
             self.fleet_probe = None
             self.fleet_snapshot = ({}, {})
+            self.fleet_received = False
         self.fleet_applied = None
         followers = {follower.source: follower for follower in self.followers}
-        self.followers = [followers.pop(source, None) or Follower(source) for source in config.sources]
+        self.followers = ([followers.pop(source, None) or Follower(source) for source in config.sources]
+                          if self.reads_logs else [])
         for follower in followers.values():
             follower.close()
         if config.graylog != self.config.graylog:
             self.audit.close()
-            self.audit = Audit(config.graylog)
+            self.audit = Audit(config.graylog, component=self.audit_component)
+            if self.fleet_probe:
+                self.fleet_probe.audit = self.audit
         self.config = config
         self.enforce = config.mode == "enforce"
         self.policy = Policy(config)
@@ -1635,9 +2603,12 @@ class Runtime:
             self.fleet_probe.applied = 0
             self.fleet_probe.http_guards = config.fleet_http_guards
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
+            self.fleet_probe.set_vote_policy(bool(self.trial), config.fleet_rules)
 
     def command(self, request):
         action = request["action"]
+        if action == "verification-status":
+            return {"verification_revision": self.verification_revision if self.running else None}
         if action == "trial":
             return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600))
         if action == "unban":
@@ -1646,6 +2617,7 @@ class Runtime:
             if type(trial) is not bool:
                 raise ValueError("unban trial must be a boolean")
             target = remove_ban(ip, trial, self.store)
+            self.ban_check_revisions[ban_set(target, trial)] = object()
             self.recent.pop(("direct", target), None)
             if (trial, target) in self.pending:
                 self.pop_pending((trial, target))
@@ -1674,10 +2646,12 @@ class Runtime:
             raise ValueError("an existing MojaTinySec table is active in observe mode; clear it before a trial")
         versions = signature(candidate)
         data = Data(candidate)
-        if doctor(candidate, data, self.audit):
+        validate_data_update(candidate, self.data, data, time.time(), previous_config=baseline)
+        if self.trial_check(candidate, data):
             raise ValueError("candidate failed preflight")
         self.clear_trial_snapshot()
-        state = {"active": active_report(baseline), "candidate": candidate.raw, "confirmed": active_report(candidate),
+        state = {"active": active_report(baseline, fingerprint=self.rule_fingerprint),
+                 "candidate": candidate.raw, "confirmed": active_report(candidate),
                  "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False)
                  if self.enforce else None,
                  "feed_elements": {name: list(entries) for family in (4, 6)
@@ -1685,16 +2659,22 @@ class Runtime:
         atomic_json(marker, state)
         trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds)
         self.trial = trial
+        if self.fleet_probe:
+            self.fleet_probe.set_vote_policy(True)
         try:
-            apply_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True,
-                         **self.fleet_options(candidate))
+            self.load_policy(candidate, data, restored=self.saved_bans(False), trial=True, reset_trial=True,
+                             **self.fleet_options(candidate))
             self.switch(candidate, data, versions)
-            atomic_json(RUN_DIR / "active.json", active_report(candidate, trial.expires_at))
+            self.capture_firewall_rules(candidate, trial=True)
+            self.write_active_state()
         except (OSError, ValueError, subprocess.SubprocessError):
             self.finish_trial(False, "activation_failed")
             raise
         self.audit.emit("trial_started", expires_at=trial.expires_at, seconds=seconds)
         return {"trial_expires_at": trial.expires_at, "scope": scope_report(candidate)}
+
+    def trial_check(self, candidate, data):
+        return doctor(candidate, data, self.audit)
 
     def finish_trial(self, confirm, reason):
         trial = self.trial
@@ -1702,24 +2682,34 @@ class Runtime:
         if confirm:
             if Config(CONFIG_PATH).raw != trial.config.raw:
                 raise ValueError("installed configuration changed during the trial")
+            if signature(self.config) != self.versions:
+                raise ValueError("policy data changed during the trial. Check the service journal and wait for a successful reload")
             # Trial bans are isolated. Confirmation retains the policy and existing production bans.
-            apply_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True,
-                         **self.fleet_options(self.config))
+            self.load_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True,
+                             **self.fleet_options(self.config))
+            self.capture_firewall_rules(self.config)
             state = json.loads(marker.read_text())
+            state["confirmed"] = active_report(self.config, fingerprint=self.rule_fingerprint)
             atomic_json(marker, {**state, "confirming": True})
             atomic_json(CONFIG_PATH, self.config.raw, mode=0o640)
         else:
-            restore_firewall(trial.config, trial.data, self.saved_bans(False), **self.fleet_options(trial.config))
+            if trial.config.mode == "enforce":
+                self.load_policy(trial.config, trial.data, restored=self.saved_bans(False), reset_trial=True,
+                                 **self.fleet_options(trial.config))
+            elif firewall_exists():
+                nft("delete", "table", *TABLE.split())
             self.switch(trial.config, trial.data, None)
+            self.capture_firewall_rules(self.config)
         self.clear_trial_snapshot()
         marker.unlink()
         self.trial = None
         if self.fleet_probe:
             self.fleet_probe.inventory = fleet_inventory(self.config)
+            self.fleet_probe.set_vote_policy(False, self.config.fleet_rules)
         self.recent.clear()
         self.pending.clear()
         self.pending_count.clear()
-        atomic_json(RUN_DIR / "active.json", active_report(self.config))
+        self.write_active_state()
         action = "trial_confirmed" if confirm else "trial_rolled_back"
         self.audit.emit(action, reason=reason)
         return {"event": action}
@@ -1735,6 +2725,13 @@ class Runtime:
     def stop(self, signum, frame):
         self.running = False
 
+    def report_observation_firewall(self):
+        try:
+            if firewall_exists():
+                self.audit.emit("firewall_table_present_in_observe", 4)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            self.audit.emit("observe_firewall_check_unavailable", 4, detail=error_text(error))
+
     def refresh(self):
         config = self.config
         self.local_peers = local_addresses()
@@ -1747,16 +2744,22 @@ class Runtime:
             versions = signature(config)
             if versions != self.versions:
                 candidate = Data(config)
-                if self.enforce:
-                    apply_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial),
-                                 **self.fleet_options(config))
+                validate_data_update(config, self.data, candidate, time.time())
+                self.install_refreshed_policy(config, candidate)
                 self.data = candidate
                 self.versions = versions
+                if self.control:
+                    self.publish_active_state()
                 self.audit.emit("data_reloaded",
                                 geo_ranges=sum(map(len, candidate.geo.values())),
                                 **candidate.feed_counts())
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
             self.audit.emit("data_reload_failed", 3, detail=error_text(error))
+
+    def install_refreshed_policy(self, config, candidate):
+        if self.enforce:
+            self.load_policy(config, candidate, restored=self.saved_bans(bool(self.trial)), trial=bool(self.trial),
+                             **self.fleet_options(config))
     def saved_bans(self, include_trial):
         try:
             return self.store.active(include_trial) if self.store else []
@@ -1774,18 +2777,45 @@ class Runtime:
                 self.store = None
 
     def check_firewall(self):
-        if not self.enforce:
+        if not self.enforce or not self.running:
             return
+        changed = False
         try:
+            snapshot = firewall_snapshot()
+            if not self.running:
+                return
             trial = bool(self.trial)
-            issues, replace = firewall_drift(firewall_snapshot(), expected_rule_ids(self.config, trial))
-            if issues:
+            issues, replace = firewall_drift(snapshot, expected_rule_ids(self.config, trial), self.rule_fingerprint)
+            now = time.monotonic()
+            needs_baseline = self.rule_fingerprint is None and now >= self.rule_verification_retry_at
+            if issues or needs_baseline:
+                if needs_baseline:
+                    self.rule_verification_retry_at = now + REFRESH
                 rows = self.saved_bans(trial)
-                apply_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
-                             **self.fleet_options(self.config))
-                self.audit.emit("firewall_restored", 4, bans=len(rows), detail=", ".join(issues))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            self.audit.emit("firewall_check_failed", 3, detail=error_text(error))
+                self.load_policy(self.config, self.data, restored=rows, trial=trial, replace_chains=replace,
+                                 **self.fleet_options(self.config))
+                changed = True
+                if self.rule_fingerprint is None:
+                    self.capture_firewall_rules(self.config, trial)
+                    if self.rule_fingerprint:
+                        self.audit.emit("firewall_rule_verification_restored")
+                if issues:
+                    self.audit.emit("firewall_restored", 4, bans=len(rows), detail=", ".join(issues))
+            if self.rule_check_error is not None:
+                self.rule_check_error = None
+                changed = True
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            if (not self.running and isinstance(error, subprocess.CalledProcessError)
+                    and error.returncode in (-signal.SIGTERM, -signal.SIGINT)):
+                return
+            detail = error_text(error)
+            if detail != self.rule_check_error:
+                self.rule_check_error = detail
+                self.audit.emit("firewall_check_failed", 3, detail=detail)
+            # Retry publishing a failed check even if its diagnostic has not changed.
+            changed = True
+        if changed:
+            self.publish_active_state()
 
     def process(self):
         now = time.time()
@@ -1823,7 +2853,7 @@ class Runtime:
                 if rule := self.policy.match(source, event):
                     if (self.fleet_probe and not trial and source.ingress == "direct"
                             and rule.name in self.config.fleet_rules
-                            and not self.fleet_probe.signal(event.client, rule.name, event.stamp)):
+                            and not self.report_vote(source, event, rule)):
                         self.counts[(source.name, "fleet_queue_full")] += 1
                     if self.enforce and source.ingress == "direct":
                         if self.pending_count[target.version] < MAX_PENDING_BANS:
@@ -1837,6 +2867,9 @@ class Runtime:
                         self.remember(key, monotonic + rule.duration)
         self.apply_pending()
         return any(follower.more for follower in self.followers)
+
+    def report_vote(self, source, event, rule):
+        return self.fleet_probe.signal(event.client, rule.name, event.stamp)
 
     def apply_pending(self):
         if not self.pending:
@@ -1857,7 +2890,7 @@ class Runtime:
                     batch.append((trial, target, expiry))
         for group, rows in batches.items():
             try:
-                nft("-f", "-", script="\n".join(ban_statements(rows, now)) + "\n", timeout=5)
+                self.install_bans(rows, now)
             except (OSError, subprocess.SubprocessError) as error:
                 self.retry_bans[group] = monotonic + FIREWALL_CHECK
                 self.batch_sizes[group] = max(1, len(rows) // 2)
@@ -1874,16 +2907,22 @@ class Runtime:
                                     count=len(rows), detail=detail)
                 continue
             self.batch_sizes.pop(group, None)
-            if self.store:
-                try:
-                    self.store.save(rows)
-                except sqlite3.Error as error:
-                    self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
             for trial, target, expiry in rows:
                 source, event, rule, _ = self.pop_pending((trial, target))
                 emit_decision(self.audit, "ban", source, event, rule, ingress=source.ingress,
                               expires_at=expiry, trial=trial)
                 self.remember(("direct", target), monotonic + max(0, expiry - now))
+
+    def install_bans(self, rows, now):
+        started = time.monotonic()
+        queued = max(0, time.time() - now)
+        nft("-f", "-", script="\n".join(ban_statements(rows, now)) + "\n", timeout=5)
+        self.ban_write_delay = max(self.ban_write_delay, time.monotonic() - started + queued)
+        if self.store:
+            try:
+                self.store.save(rows)
+            except sqlite3.Error as error:
+                self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
 
     def pop_pending(self, key):
         self.pending_count[key[1].version] -= 1
@@ -1907,10 +2946,11 @@ class Runtime:
                     self.audit.emit("ban_snapshot_unavailable", 3, detail=str(error))
                 self.clear_trial_snapshot()
             if self.enforce:
-                apply_policy(self.config, self.data, restored=self.saved_bans(False))
+                self.load_policy(self.config, self.data, restored=self.saved_bans(False))
+                self.capture_firewall_rules(self.config)
             if self.enforce or os.environ.get("NOTIFY_SOCKET"):
                 self.control = Control()
-                atomic_json(RUN_DIR / "active.json", active_report(self.config))
+                self.write_active_state()
             self.start_fleet()
             if os.environ.get("NOTIFY_SOCKET"):
                 notify_systemd(b"READY=1")
@@ -1919,8 +2959,11 @@ class Runtime:
                             publish_lock=self.config.publish_lock,
                             geo_ranges=sum(map(len, self.data.geo.values())),
                             **self.data.feed_counts())
+            if self.control and not self.enforce:
+                self.report_observation_firewall()
             refresh_at = time.monotonic() + REFRESH
             firewall_at = time.monotonic() + FIREWALL_CHECK
+            self.set_check_at = time.monotonic() + FIREWALL_SET_CHECK
             watchdog_at = 0
             watchdog_seconds = int(os.environ.get("WATCHDOG_USEC", "0")) / 3_000_000
             while self.running:
@@ -1944,10 +2987,13 @@ class Runtime:
                         self.policy.saturated = 0
                     refresh_at = start + REFRESH
                 self.sync_fleet(start)
+                self.check_firewall_sets(start)
                 # Under backlog, start another bounded round with control and timers before reading.
                 if not self.process():
                     time.sleep(max(0, POLL - (time.monotonic() - start)))
         finally:
+            if self.set_check is not None:
+                self.set_check.close()
             if self.fleet_probe:
                 self.fleet_probe.close()
             if self.control:
@@ -1958,6 +3004,338 @@ class Runtime:
                 follower.close()
             self.audit.emit("stopped")
             self.audit.close()
+
+
+class FirewallRuntime(Runtime):
+    reads_logs = False
+    audit_component = "firewall"
+
+    def __init__(self, config, audit, account):
+        super().__init__(config, audit)
+        self.account = account
+        self.engine_socket = None
+        self.engine_seen = 0
+        self.engine_seen_at = None
+        self.engine_report_at = 0
+        self.engine_generation = fleet.secrets.token_hex(16)
+        self.last_engine_unban = None
+        self.engine_fleet_budget = self.load_engine_fleet_budget(config)
+        self.engine_fleet_after = 0
+
+    def run(self):
+        self.engine_socket = engine.FirewallSocket(RUN_DIR / "engine.sock", self.account.pw_uid, self.account.pw_gid)
+        try:
+            super().run()
+        finally:
+            self.engine_socket.close()
+
+    def start_fleet(self):
+        # The unprivileged process holds the credentials and owns all Fleet sessions.
+        return
+
+    def load_engine_fleet_budget(self, config):
+        try:
+            scope = f"firewall:{config.fleet_credentials}" if config.fleet_credentials else None
+            return fleet_snapshot_budget(config.fleet_limits, scope)
+        except (OSError, ValueError, RecursionError) as error:
+            self.audit.emit("fleet_budget_state_unavailable", 3, detail=error_text(error))
+            return None
+
+    def trial_check(self, candidate, data):
+        return doctor(candidate, data, self.audit, inspect_sources=False)
+
+    def switch(self, config, data, versions):
+        if config.fleet_snapshot_settings != self.config.fleet_snapshot_settings:
+            self.fleet_snapshot = ({}, {})
+            self.engine_fleet_budget = self.load_engine_fleet_budget(config)
+        super().switch(config, data, versions)
+        self.engine_generation = fleet.secrets.token_hex(16)
+        self.last_engine_unban = None
+        self.engine_fleet_after = 0
+
+    def finish_trial(self, confirm, reason):
+        result = super().finish_trial(confirm, reason)
+        self.engine_generation = fleet.secrets.token_hex(16)
+        self.last_engine_unban = None
+        return result
+
+    def command(self, request):
+        result = super().command(request)
+        if request["action"] == "unban":
+            self.last_engine_unban = (self.engine_generation, str(ban_target(address(request["ip"]))), request["trial"])
+            self.engine_generation = fleet.secrets.token_hex(16)
+        return result
+
+    def process(self):
+        self.engine_socket.poll(self.engine_command)
+        now = time.monotonic()
+        if now >= self.engine_report_at:
+            self.engine_report_at = now + 5
+            self.publish_active_state()
+        return False
+
+    def active_state(self):
+        return {**super().active_state(), "policy_engine": {"last_contact": self.engine_seen_at}}
+
+    def sync_fleet(self, monotonic):
+        if self.fleet_applied is not None or any(self.fleet_snapshot):
+            self.update_fleet(self.fleet_snapshot, monotonic)
+
+    def engine_command(self, request):
+        action = request.get("action")
+        generation = request.get("generation")
+        if action == "policy":
+            settings(request, "action generation")
+            if time.monotonic() - self.engine_seen > 10:
+                self.audit.emit("policy_engine_connected")
+            self.engine_seen = time.monotonic()
+            self.engine_seen_at = int(time.time())
+            if self.last_engine_unban and generation == self.last_engine_unban[0]:
+                _, target, trial = self.last_engine_unban
+                return {"generation": self.engine_generation, "trial": bool(self.trial), "unban": [target, trial]}
+            return {"generation": self.engine_generation, "trial": bool(self.trial),
+                    **({"config": self.config.raw} if generation != self.engine_generation else {})}
+        if generation != self.engine_generation:
+            raise ValueError("the policy changed; read the current policy before submitting decisions")
+        if action == "trial-unavailable":
+            settings(request, "action generation")
+            if self.trial:
+                try:
+                    self.finish_trial(False, "policy_engine_preflight_failed")
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    raise OSError(error_text(error)) from None
+            return {}
+        if action == "bans":
+            settings(request, "action generation rows")
+            if not self.enforce:
+                raise ValueError("local enforcement is disabled")
+            self.install_engine_bans(request.get("rows"))
+            return {}
+        if action == "fleet":
+            settings(request, "action generation leases reportedip")
+            if not self.config.fleet_kernel:
+                raise ValueError("Fleet enforcement is disabled")
+            self.install_engine_fleet(request.get("leases"), request.get("reportedip"))
+            return {}
+        raise ValueError("unknown policy engine operation")
+
+    def install_engine_bans(self, raw):
+        if not isinstance(raw, list) or not 1 <= len(raw) <= BAN_BATCH:
+            raise ValueError("invalid policy engine ban batch")
+        now = time.time()
+        sources = {source.name: source for source in self.config.sources if source.ingress == "direct"}
+        rules = {rule.name: rule for rule in self.config.rules}
+        rows = {}
+        for item in raw:
+            if not isinstance(item, list) or len(item) != 4:
+                raise ValueError("invalid policy engine ban record")
+            client, source, rule, expiry = item
+            if (not all(isinstance(value, str) for value in (client, source, rule)) or source not in sources
+                    or rule not in rules or rules[rule].sources and source not in rules[rule].sources
+                    or len(client) > 45
+                    or type(expiry) not in (int, float) or not 0 < expiry <= now + rules[rule].duration):
+                raise ValueError("ban must match a configured direct source and rule duration")
+            ip = address(client)
+            if (self.policy.allowed(ip) or ip in self.local_peers
+                    or not sources[source].allow_private_clients and any(ip in prefix for prefix in PRIVATE_RANGES)):
+                raise ValueError("ban target is exempt from direct enforcement")
+            if expiry > now:
+                rows[ban_target(ip)] = expiry
+        if rows:
+            try:
+                self.install_bans([(bool(self.trial), ip, expiry) for ip, expiry in rows.items()], now)
+            except subprocess.SubprocessError as error:
+                raise OSError(error_text(error)) from None
+            self.audit.emit("policy_engine_bans_applied", count=len(rows), trial=bool(self.trial))
+
+    def engine_addresses(self, raw, now, label, count_limit, lifetime):
+        if not isinstance(raw, dict) or len(raw) > count_limit:
+            raise ValueError(f"{label} exceeds the local Fleet address limit")
+        result = {}
+        for ip, expiry in raw.items():
+            if len(ip) > 45:
+                raise ValueError(f"invalid {label} address")
+            ip = fleet.public_ip(ip)
+            if type(expiry) is not int or not 0 < expiry <= now + lifetime:
+                raise ValueError(f"invalid {label} expiry")
+            if expiry > now:
+                result[ip] = expiry
+        return result
+
+    def install_engine_fleet(self, raw_leases, raw_feed):
+        monotonic = time.monotonic()
+        if monotonic < self.engine_fleet_after:
+            raise ValueError("Fleet snapshot retry is too soon")
+        self.engine_fleet_after = monotonic + 1
+        now = int(time.time())
+        budget = self.engine_fleet_budget
+        if budget is None:
+            raise ValueError("the local Fleet quarantine budget state is unavailable")
+        limits = budget.limits
+        leases = self.engine_addresses(raw_leases, now, "quarantines", limits["max_quarantines"],
+                                       limits["max_quarantine_ttl"] + 30)
+        leases = {ip: min(expiry, now + limits["max_quarantine_ttl"]) for ip, expiry in leases.items()}
+        feed = self.engine_addresses(raw_feed, now, "ReportedIP",
+                                     limits["max_reportedip_ips"] if self.config.fleet_reportedip else 0, 3 * 86400)
+        # Check both parts before advancing either accepted baseline.
+        if self.config.fleet_reportedip:
+            budget.check_reputation(feed, now)
+        budget.quarantine(leases, now, now, monotonic)
+        budget.reportedip = feed
+        snapshot = (leases, feed)
+        self.update_fleet(snapshot, monotonic)
+        if self.fleet_applied != snapshot:
+            raise OSError("the firewall service is retrying this Fleet snapshot")
+
+
+class RemoteRuntime(Runtime):
+    waits_for_fleet_snapshot = True
+
+    def __init__(self, message, firewall):
+        config = Config(raw=message["config"])
+        super().__init__(config, Audit(config.graylog, component="instance"))
+        self.firewall = firewall
+        self.generation = message["generation"]
+        self.trial = message["trial"]
+        self.votes = []
+        self.warn_at = 0
+
+    def report_vote(self, source, event, rule):
+        if len(self.votes) == fleet.MAX_SIGNALS:
+            return False
+        self.votes.append((source, event, rule))
+        return True
+
+    def send_votes(self):
+        if not self.votes:
+            return
+        votes, self.votes = self.votes, []
+        generation = self.generation
+        if not self.poll_policy() or self.trial or generation != self.generation:
+            return
+        for source, event, rule in votes:
+            if not super().report_vote(source, event, rule):
+                self.counts[(source.name, "fleet_queue_full")] += 1
+
+    def install_bans(self, rows, now):
+        messages = []
+        for trial, target, expiry in rows:
+            source, event, rule, _ = self.pending[(trial, target)]
+            messages.append([str(event.client), source.name, rule.name, expiry])
+        self.firewall.request("bans", generation=self.generation, rows=messages)
+
+    def install_fleet(self, snapshot, now):
+        self.firewall.request("fleet", generation=self.generation, leases=snapshot[0], reportedip=snapshot[1])
+
+    def install_refreshed_policy(self, config, candidate):
+        # The firewall service reads the local data independently.
+        return
+
+    def fleet_vote_guard(self):
+        generation = self.generation
+        try:
+            message = self.firewall.request("policy", generation=generation, deadline=time.monotonic() + 1)
+        except (OSError, ValueError, RecursionError):
+            return False
+        return (not self.trial and generation == self.generation == message.get("generation")
+                and message.get("trial") is False)
+
+    def policy_update(self):
+        message = self.firewall.request("policy", generation=self.generation)
+        if message["generation"] == self.generation:
+            return
+        if "unban" in message:
+            target, trial = message["unban"]
+            ip = address(target)
+            self.recent.pop(("direct", ip), None)
+            if (trial, ip) in self.pending:
+                self.pop_pending((trial, ip))
+            self.generation = message["generation"]
+            return
+        if message["trial"] and self.fleet_probe:
+            self.fleet_probe.set_vote_policy(True)
+        candidate = Config(raw=message["config"])
+        try:
+            data = Data(candidate)
+            versions = signature(candidate)
+            self.check_trial_sources(candidate, message, data)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error):
+            if message["trial"]:
+                self.firewall.request("trial-unavailable", generation=message["generation"])
+            raise
+        self.trial = message["trial"]
+        self.switch(candidate, data, versions)
+        self.generation = message["generation"]
+
+    def check_trial_sources(self, config, message, data):
+        if message["trial"] and doctor(config, data, self.audit, inspect_kernel=False):
+            raise ValueError("the policy engine could not read the trial inputs")
+
+    def poll_policy(self):
+        try:
+            self.policy_update()
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error) as error:
+            now = time.monotonic()
+            if now >= self.warn_at:
+                self.audit.emit("policy_engine_sync_failed", 4, detail=error_text(error))
+                self.warn_at = now + 30
+            return False
+        return True
+
+    def run(self):
+        signal.signal(signal.SIGINT, self.stop)
+        signal.signal(signal.SIGTERM, self.stop)
+        self.local_peers = local_addresses()
+        self.start_fleet()
+        self.audit.emit("policy_engine_started", mode=self.config.mode, sources=len(self.followers))
+        policy_at = refresh_at = 0
+        try:
+            while self.running:
+                start = time.monotonic()
+                if start >= policy_at:
+                    policy_at = start + 1
+                    self.poll_policy()
+                if start >= refresh_at:
+                    self.refresh()
+                    for (source, event), count in self.counts.items():
+                        self.audit.emit(event, 4, source=source, count=count)
+                    self.counts.clear()
+                    if self.policy.saturated:
+                        self.audit.emit("tracking_limit", 4, evicted=self.policy.saturated)
+                        self.policy.saturated = 0
+                    refresh_at = start + REFRESH
+                self.sync_fleet(start)
+                more = self.process()
+                self.send_votes()
+                if not more:
+                    time.sleep(max(0, POLL - (time.monotonic() - start)))
+        finally:
+            if self.fleet_probe:
+                self.fleet_probe.close()
+            for follower in self.followers:
+                follower.close()
+            self.audit.close()
+
+
+def run_policy_engine(check_only):
+    with open("/proc/self/status", encoding="ascii") as status:
+        capabilities = next(line for line in status if line.startswith("CapEff:")).split()[1]
+    if not os.geteuid() or int(capabilities, 16):
+        raise ValueError("the policy engine requires an unprivileged user without effective capabilities")
+    firewall = engine.FirewallClient(RUN_DIR / "engine.sock")
+    message = firewall.request("policy", generation=None)
+    if check_only:
+        config = Config(raw=message["config"])
+        return doctor(config, Data(config), Audit({}), inspect_kernel=False)
+    try:
+        runtime = RemoteRuntime(message, firewall)
+        runtime.check_trial_sources(runtime.config, message, runtime.data)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error):
+        if message["trial"]:
+            firewall.request("trial-unavailable", generation=message["generation"])
+        raise
+    runtime.run()
+    return 0
 
 
 def replay(config, source, audit):
@@ -2090,7 +3468,7 @@ def preview(current, candidate, minutes, limit):
 def recent_audit(ip):
     targets = {str(ip), ban_label(ban_target(ip))}
     result = subprocess.run(
-        ["journalctl", "-u", "mojatinysec.service", "--since", "7 days ago", "--no-pager",
+        ["journalctl", "-u", "mojatinysec.service", "-u", "mojatinysec-engine.service", "--since", "7 days ago", "--no-pager",
          "-o", "cat", "--grep", "|".join(re.escape(json.dumps(target)) for target in sorted(targets)), "-n", "30"],
         capture_output=True, text=True, timeout=10
     )
@@ -2132,12 +3510,10 @@ def remove_ban(ip, trial, store):
     if ip.version == 6:
         names.append(("trialban6" if trial else "ban6", ip))
     for name, key in names:
-        if not kernel_element(name, key):
-            continue
         try:
             nft("-f", "-", script=element("delete", name, [str(key)]) + "\n")
-        except subprocess.CalledProcessError:
-            if kernel_element(name, key):
+        except subprocess.CalledProcessError as error:
+            if "No such file or directory" not in (error.stderr or ""):
                 raise
     if store:
         store.remove(target, trial)
@@ -2217,14 +3593,22 @@ def error_text(error):
     return detail.strip()[:600]
 
 
-def doctor(config, data, audit):
+def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
     errors = 0
+    if inspect_sources and config.fleet_credentials:
+        try:
+            fleet.credentials(config.fleet_credentials)
+            if config.fleet_quorum is not None:
+                fleet.QuorumProof(config.fleet_quorum)
+        except (OSError, ValueError) as error:
+            audit.emit("fleet_config_invalid", 3, detail=error_text(error))
+            errors += 1
     interfaces = {name for _, name in socket.if_nameindex()}
     peers = local_addresses()
     for name in sorted(set(config.interfaces) - interfaces):
         audit.emit("interface_missing", 3, interface=name)
         errors += 1
-    for source in config.sources:
+    for source in config.sources if inspect_sources else ():
         follower = Follower(source)
         try:
             follower.open()
@@ -2244,7 +3628,7 @@ def doctor(config, data, audit):
             errors += 1
         finally:
             follower.close()
-    if config.mode == "enforce":
+    if inspect_kernel and config.mode == "enforce":
         try:
             nft("-c", "-f", "-", script=data.ruleset(config))
         except (OSError, subprocess.SubprocessError) as error:
@@ -2458,6 +3842,16 @@ def port_selection(value, choices, suggested):
     return selected
 
 
+def setup_file_status(path):
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        print(f"Could not check {path} from setup: {error.strerror or error}. Check it before enforcement.")
+        return None
+
+
 def setup_sources(raw):
     sources = {source["name"]: source for source in raw.get("sources", [])}
     while True:
@@ -2478,7 +3872,7 @@ def setup_sources(raw):
             print("This log path is already assigned to another source.")
             continue
         sources[name] = {**previous, "name": name, "path": path, "format": format_name, "ingress": ingress}
-        if not Path(path).is_file():
+        if setup_file_status(Path(path)) is False:
             print("Log file is not present yet. Configure the proxy and run doctor before enforcement.")
 
 
@@ -2530,16 +3924,16 @@ def print_feed_setup(config, output):
         if not path:
             continue
         timers.append(f"mojatinysec-reputation-update@{provider}.timer")
-        if not path.is_file():
+        if setup_file_status(path) is False:
             print(f"Seed {provider}: sudo mojatinysec -c {config_arg} update-reputation {provider}")
     if config.crowdsec:
         timers.append("mojatinysec-crowdsec-update.timer")
-        if not config.crowdsec.is_file():
+        if setup_file_status(config.crowdsec) is False:
             print("For CrowdSec, save the Raw IP List credentials locally in /etc/mojatinysec/crowdsec.json with mode 0600.")
             print(f"Seed CrowdSec: sudo mojatinysec -c {config_arg} update-reputation crowdsec")
     if config.reputation == ABUSEIPDB_FILE:
         timers.append("mojatinysec-abuseipdb-update.timer")
-        if not ABUSEIPDB_FILE.is_file():
+        if setup_file_status(ABUSEIPDB_FILE) is False:
             print("For AbuseIPDB, store the key locally in /etc/mojatinysec/abuseipdb.key with mode 0600.")
             print(f"Seed AbuseIPDB: sudo mojatinysec-update-abuseipdb -c {config_arg}")
     if timers:
@@ -2712,15 +4106,63 @@ def fleet_feed_worker(path, audit):
         time.sleep(3600)
 
 
+def fleet_audit_settings(state, path=None):
+    if path is None and state.name == "audit.json":
+        return {}
+    try:
+        raw = json.loads(fleet.read_secret(path or state.with_name("audit.json")))
+    except FileNotFoundError:
+        if path is not None:
+            raise
+        return {}
+    return graylog_settings(settings(raw, "graylog").get("graylog", {}))
+
+
+def fleet_audit(args):
+    try:
+        graylog = fleet_audit_settings(args.state, args.audit_config)
+    except (OSError, ValueError, KeyError, RecursionError):
+        if args.fleet_action == "audit-test":
+            raise ValueError("invalid Fleet Guard audit configuration") from None
+        audit = Audit({}, component="fleet_coordinator")
+        audit.emit("fleet_audit_config_invalid", 3)
+        return audit
+    return Audit(graylog, component="fleet_coordinator")
+
+
+def audit_test(audit, verification_id):
+    if not audit.graylog:
+        raise ValueError("Graylog forwarding is not configured")
+    audit.emit("graylog_test", verification_id=verification_id)
+    audit.close(timeout=7)
+    if not audit.sent:
+        audit.local("graylog_test_send_failed", 3, {"verification_id": verification_id})
+        return 1
+    return 0
+
+
+def audit_test_argument(commands):
+    command = commands.add_parser("audit-test", help="send a verification marker to the configured Graylog input")
+    command.add_argument("verification_id", type=lambda value: strings([value], IDENTIFIER)[0])
+
+
 def fleet_command(args, audit):
     state = args.state
     if args.fleet_action == "join":
         return fleet_join(Path(args.config).absolute(), args)
+    if args.fleet_action == "vote-keygen":
+        print(fleet.generate_vote_key(args.key_file))
+        return 0
     if args.fleet_action == "init":
+        if args.dashboard_auth == "authelia" and args.output_file is not None:
+            raise ValueError("--output-file for fleet init requires basic dashboard authentication")
         state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        password = fleet.initialize(state, args.url, args.quorum, args.window, args.duration)
+        with fleet.new_secret_output(args.output_file) as save:
+            password = fleet.initialize(state, args.url, args.quorum, args.window, args.duration, save_credential=save)
         if args.dashboard_auth == "authelia":
             print("Fleet Guard initialized. Sign in to the dashboard through Authelia.")
+        elif args.output_file is not None:
+            print(f"Dashboard password for admin saved to {args.output_file}")
         else:
             print("Dashboard username: admin")
             print(f"Dashboard password: {password}")
@@ -2728,13 +4170,30 @@ def fleet_command(args, audit):
         def ready():
             Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
 
+        def terminate(_signum, _frame):
+            raise SystemExit(0)
+
         on_ready = ready if args.reportedip or os.environ.get("FLEET_REPORTEDIP") == "1" else None
-        fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
-                    dashboard_auth=args.dashboard_auth)
+        previous_handler = signal.signal(signal.SIGTERM, terminate)
+        try:
+            fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
+                        dashboard_auth=args.dashboard_auth, emit=audit.emit, trusted_edge_peer=args.trusted_edge_peer)
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
+    elif args.fleet_action == "audit-test":
+        return audit_test(audit, args.verification_id)
     elif args.fleet_action == "invite":
-        invite = fleet.create_invite(state, args.name)
+        with fleet.new_secret_output(args.output_file) as save:
+            invite = fleet.create_invite(state, args.name, observer=args.observer, save_credential=save)
         audit.emit("fleet_invite_created", probe=args.name, lifetime=fleet.INVITE_LIFETIME)
-        print(invite)
+        if args.output_file is not None:
+            print(f"Fleet invitation saved to {args.output_file}")
+        else:
+            print(invite)
+    elif args.fleet_action == "vote-permission":
+        allowed = args.permission == "allow"
+        withdrawn = fleet.set_vote_permission(state, args.name, allowed)
+        audit.emit("fleet_vote_permission_changed", probe=args.name, allowed=allowed, quarantines_removed=withdrawn)
     elif args.fleet_action == "revoke":
         withdrawn = fleet.revoke(state, args.name)
         audit.emit("fleet_probe_revoked", probe=args.name, quarantines_removed=withdrawn)
@@ -2752,7 +4211,11 @@ def fleet_arguments(commands):
     command = commands.add_parser("fleet", help="coordinate private security probes")
     command.add_argument("--version", action="version", version=f"MojaTinySec {fleet.VERSION}")
     command.add_argument("--state", type=absolute, default=fleet.STATE, help="coordinator database")
+    command.add_argument("--audit-config", type=absolute, help="private audit JSON (default: audit.json beside the database)")
     actions = command.add_subparsers(dest="fleet_action", required=True)
+    audit_test_argument(actions)
+    actions.add_parser("vote-keygen", help="create a private vote key and print its public key").add_argument(
+        "key_file", type=absolute)
     initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
     initialize.add_argument("--url", default=os.environ.get("FLEET_PUBLIC_URL"),
                             help="public HTTPS URL using the certificate FQDN")
@@ -2765,11 +4228,20 @@ def fleet_arguments(commands):
     serve.add_argument("--tls-cert", type=absolute, help="certificate chain in PEM format")
     serve.add_argument("--tls-key", type=absolute, help="certificate private key in PEM format")
     serve.add_argument("--reportedip", action="store_true", help="refresh the public ReportedIP snapshot daily")
+    serve.add_argument("--trusted-edge-peer", action="store_true",
+                       help="use the source address overwritten by the trusted loopback Authelia gateway")
     for command in (initialize, serve):
         command.add_argument("--dashboard-auth", choices=("basic", "authelia"),
                              default=os.environ.get("FLEET_DASHBOARD_AUTH", "basic"),
                              help="built-in Basic authentication or the private Authelia gateway")
-    actions.add_parser("invite", help="generate a one-use invitation").add_argument("name")
+    invite = actions.add_parser("invite", help="generate a one-use invitation")
+    invite.add_argument("name")
+    invite.add_argument("--observer", action="store_true", help="enroll a probe without Fleet voting permission")
+    for action, credential in ((initialize, "Basic dashboard password"), (invite, "invitation")):
+        action.add_argument("--output-file", type=absolute, help=f"write the {credential} to a new mode 0600 file")
+    votes = actions.add_parser("vote-permission", help="allow or deny an enrolled probe's Fleet votes")
+    votes.add_argument("name")
+    votes.add_argument("permission", choices=("allow", "deny"))
     actions.add_parser("revoke", help="revoke a probe").add_argument("name")
     actions.add_parser("release", help="release a quarantined IP across the fleet").add_argument("ip")
     actions.add_parser("refresh-reportedip", help="download the public ReportedIP snapshot for fleet probes")
@@ -2819,19 +4291,61 @@ def write_guard_file(path, content):
         file.write(content)
 
 
+@contextmanager
+def http_guard_reload_lock(proxy):
+    uid = os.geteuid()
+    directory = Path("/run/mojatinysec-http") if not uid else Path(f"/tmp/.mojatinysec-http-guard-{uid}")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise ValueError("HTTP guard reload lock directory must be private and operator-owned")
+    path = directory / f"{proxy}.lock"
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "w") as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+            raise ValueError("HTTP guard reload lock must be a private operator-owned file")
+        # A proxy can reload includes for several virtual hosts in one operation.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def reload_http_guard(target, previous, content, audit):
+    def check_include(expected, *, allow_previous=False):
+        try:
+            observed = http_guard.read_file(target.snippet)
+        except (OSError, ValueError) as error:
+            observed = None
+            detail = error_text(error)
+        else:
+            detail = "include contents differ"
+        if observed == expected:
+            return True
+        if allow_previous and observed == previous:
+            return False
+        audit.emit("http_guard_include_changed", 3, proxy=target.proxy, host=target.host, detail=detail)
+        raise ValueError("guard include changed during update; inspect the file and verify the running proxy")
+
+    check_include(previous)
+    write_completed = False
     reload_started = False
     try:
         write_guard_file(target.snippet, content)
+        write_completed = True
         local_command(*target.check)
+        check_include(content)
         reload_started = True
         local_command(*target.reload)
+        check_include(content)
     except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+        if not check_include(content, allow_previous=not write_completed):
+            raise
         write_guard_file(target.snippet, previous)
         if reload_started:
             try:
                 local_command(*target.check)
+                check_include(previous)
                 local_command(*target.reload)
+                check_include(previous)
             except (OSError, subprocess.SubprocessError) as error:
                 audit.emit("http_guard_restore_reload_failed", 3, proxy=target.proxy, host=target.host,
                            detail=error_text(error))
@@ -2850,7 +4364,8 @@ def http_guard_command(args, audit):
         return 0
     target = http_guard.Target.load(args.target)
     lock_path = target.directory / ".http-guard.lock"
-    with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
+    reload_lock = http_guard_reload_lock(target.proxy) if args.guard_action != "status" else nullcontext()
+    with reload_lock, os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.guard_action == "init" and not target.snippet.exists():
             content, _ = http_guard.render(None, target.proxy)
@@ -2877,7 +4392,15 @@ def http_guard_command(args, audit):
                 write_guard_file(path, script)
             elif http_guard.read_file(path) != script:
                 raise ValueError(f"generated guard asset differs from the existing {name}")
-        reload_http_guard(target, previous, content, audit)
+
+        def terminate(_signum, _frame):
+            raise KeyboardInterrupt
+
+        previous_handler = signal.signal(signal.SIGTERM, terminate)
+        try:
+            reload_http_guard(target, previous, content, audit)
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
         audit.emit("http_guard_reloaded", proxy=target.proxy, host=target.host,
                    configured=http_guard.snippet_report(content))
     return 0
@@ -2890,14 +4413,24 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     fleet_arguments(commands)
     http_guard_arguments(commands)
+    audit_test_argument(commands)
     commands.add_parser("check", help="validate configuration and local data")
+    feed_check = commands.add_parser("check-feed", help="validate a proposed replacement for one configured feed")
+    feed_check.add_argument("provider", choices=("geo", "local-csv", "reportedip", "spamhaus-drop", "crowdsec"))
+    feed_check.add_argument("candidate", type=Path)
+    feed_check.add_argument("--approve-large-change", action="store_true", help="approve a change beyond local update limits")
+    feed_check.add_argument("--report", action="store_true", help="show the change and local allowlist overlap as JSON")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
     update_cmd.add_argument("provider", choices=("reportedip", "spamhaus-drop", "crowdsec"))
     update_cmd.add_argument("--if-configured", action="store_true", help="skip a feed absent from the configuration")
     update_cmd.add_argument("--credentials-file", type=absolute, help="use a protected CrowdSec credentials file")
+    update_cmd.add_argument("--approve-large-change", action="store_true", help="publish a reviewed feed change beyond local update limits")
     commands.add_parser("ruleset", help="print the generated nftables transaction")
-    commands.add_parser("run", help="start the service")
+    run_cmd = commands.add_parser("run", help="start the service")
+    run_cmd.add_argument("--engine-user", help="delegate log processing and Fleet to this unprivileged system user")
+    engine_cmd = commands.add_parser("engine", help="run the unprivileged policy engine")
+    engine_cmd.add_argument("--check", action="store_true", help="verify access to the active policy inputs")
     status_cmd = commands.add_parser("status", help="show live firewall counters")
     status_formats = status_cmd.add_mutually_exclusive_group()
     status_formats.add_argument("--full", action="store_true", help="dump the full nftables table")
@@ -2930,10 +4463,14 @@ def main():
     publications_cmd = commands.add_parser("publications", help="compare Docker mappings with the configured allowlist")
     publications_cmd.add_argument("--docker-socket", type=absolute, default=Path("/var/run/docker.sock"),
                                   help="local Docker Unix socket")
+    boot_cmd = commands.add_parser("publish-lock-rules", help="print or apply the static Publish Lock chain")
+    boot_cmd.add_argument("--apply", action="store_true", help="apply the installed static policy before Docker starts")
     args = parser.parse_args()
     audit = Audit({})
     try:
         if args.command == "fleet":
+            if args.fleet_action not in ("join", "vote-keygen"):
+                audit = fleet_audit(args)
             return fleet_command(args, audit)
         if args.command == "http-guard":
             return http_guard_command(args, audit)
@@ -2952,6 +4489,8 @@ def main():
                     print(json.dumps(report))
                 else:
                     print_firewall_status(report)
+                if report["table_present"] is None:
+                    return 1
             return 0
         if args.command == "clear":
             with service_lock():
@@ -2982,16 +4521,38 @@ def main():
             else:
                 control_request(action=args.command)
             return 0
+        if args.command == "engine":
+            return run_policy_engine(args.check)
         config = Config(args.config)
+        if args.command == "check-feed":
+            changes = check_feed_replacement(config, args.provider, args.candidate, args.approve_large_change,
+                                             report=args.report)
+            if args.report:
+                allowed = args.approve_large_change or not any(change["exceeds_limit"] for change in changes.values())
+                print(json.dumps({"provider": args.provider, "allowed": allowed,
+                                  "limit_unit": "percent" if "ipv4" in changes else "hosts",
+                                  "changes": changes}))
+                return int(not allowed)
+            audit.emit("feed_candidate_ok", provider=args.provider, large_change_approved=args.approve_large_change)
+            return 0
+        if args.command == "audit-test":
+            audit = Audit(config.graylog, component="instance")
+            return audit_test(audit, args.verification_id)
         if args.command == "update-reputation":
             if any(path and path.resolve() == Path(args.config).resolve() for path in config.reputation_paths):
                 raise ValueError("a reputation file cannot be the configuration file")
             if args.credentials_file and args.provider != "crowdsec":
                 raise ValueError("--credentials-file is only used by the CrowdSec updater")
-            audit = Audit(config.graylog)
-            update_reputation(config, args.provider, audit, args.if_configured, args.credentials_file)
+            audit = Audit(config.graylog, component="instance")
+            update_reputation(config, args.provider, audit, args.if_configured, args.credentials_file,
+                              approve=args.approve_large_change)
         elif args.command == "publications":
             print(json.dumps(publication_inventory(config, args.docker_socket), indent=2))
+        elif args.command == "publish-lock-rules":
+            if args.apply:
+                bootstrap_publish_lock(config, audit)
+            else:
+                print(publish_lock_script(config), end="")
         elif args.command == "replay":
             source = next((source for source in config.sources if source.name == args.source), None)
             if not source:
@@ -3008,15 +4569,22 @@ def main():
                 print("Doctor: loading policy data. Large GeoIP databases may take a while.",
                       file=sys.stderr, flush=True)
             data = Data(config)
-            if config.fleet_credentials:
-                fleet.credentials(config.fleet_credentials)
             if config.mode == "enforce":
                 print("Doctor: checking log access, interfaces, and nftables.",
                       file=sys.stderr, flush=True)
             return doctor(config, data, audit)
         elif args.command == "run":
-            audit = Audit(config.graylog)
-            if config.mode == "enforce" or os.environ.get("NOTIFY_SOCKET"):
+            audit = Audit(config.graylog, component="firewall" if args.engine_user else "instance")
+            if args.engine_user:
+                try:
+                    account = pwd.getpwnam(args.engine_user)
+                except KeyError:
+                    raise ValueError("create the unprivileged policy engine account before enabling isolation") from None
+                if os.geteuid() != 0 or not account.pw_uid or not account.pw_gid:
+                    raise ValueError("the firewall service requires root and a separate unprivileged engine account")
+                with service_lock():
+                    FirewallRuntime(config, audit, account).run()
+            elif config.mode == "enforce" or os.environ.get("NOTIFY_SOCKET"):
                 with service_lock():
                     Runtime(config, audit).run()
             else:
@@ -3025,6 +4593,8 @@ def main():
             data = Data(config)
             if config.fleet_credentials and args.command == "check":
                 fleet.credentials(config.fleet_credentials)
+                if config.fleet_quorum is not None:
+                    fleet.QuorumProof(config.fleet_quorum)
             if args.command == "ruleset":
                 print(data.ruleset(config), end="")
             else:
@@ -3037,7 +4607,8 @@ def main():
         audit.emit("error", 3, detail=error_text(error))
         return 1
     finally:
-        audit.close()
+        fleet_admin = args.command == "fleet" and args.fleet_action not in ("serve", "join", "audit-test")
+        audit.close(timeout=7 if fleet_admin or args.command == "update-reputation" else 0.25)
     return 0
 
 
@@ -3055,4 +4626,9 @@ def service_lock():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == [SET_VERIFY_COMMAND]:
+        try:
+            sys.exit(set_verify_command(sys.argv[2:]))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            sys.exit(error_text(error))
     sys.exit(main())

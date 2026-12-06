@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import json
 from pathlib import Path
@@ -152,3 +153,28 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(mojatinysec.Config(config).reputation_paths, (None, mojatinysec.REPORTEDIP_FILE, None, None))
             self.run_setup(config, ["", "", "", "done", "none", "y"])
             self.assertNotIn("reputation", json.loads(config.read_text()))
+
+    def test_setup_can_save_with_inaccessible_logs_and_feeds(self):
+        log_path = Path("/var/log/private/access.jsonl")
+        denied = {log_path, mojatinysec.REPORTEDIP_FILE, mojatinysec.CROWDSEC_FILE, mojatinysec.ABUSEIPDB_FILE}
+        original_stat = Path.stat
+
+        def stat_path(path, *args, **kwargs):
+            if path in denied:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return original_stat(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            with patch.object(Path, "stat", stat_path):
+                output = self.run_setup(config, [
+                    "web", "", "", "edge", str(log_path), "json", "direct", "done",
+                    "reportedip crowdsec abuseipdb", "y",
+                ])
+            for path in denied:
+                self.assertIn(f"Could not check {path}", output)
+            self.assertNotIn("Seed ", output)
+            self.assertIn("mojatinysec-reputation-update@reportedip.timer", output)
+            saved = mojatinysec.Config(config)
+            self.assertEqual(saved.sources[0].path, log_path)
+            self.assertEqual(saved.reportedip, mojatinysec.REPORTEDIP_FILE)

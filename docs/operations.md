@@ -55,6 +55,20 @@ Select only the host ports that should be externally reachable. For example, sel
 
 From an external test client, check an approved mapping, an unapproved mapping, and a native service before confirming. Test IPv4 and IPv6 separately if both are exposed. Docker's userspace proxy can accept a connection on the host instead of using forwarded DNAT, including IPv6-to-IPv4 proxying. Direct routing to a container IP, host networking, and Swarm are outside this guard. Keep those paths restricted separately and verify the actual packet path on the target. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
+### Load Publish Lock before Docker
+
+After confirming an enforced Publish Lock policy, enable the optional systemd bootstrap on hosts that should require the guard before starting Docker. It applies the publication chain from the installed configuration, independently of logs, feed loading, and the long-running MojaTinySec service. A bootstrap failure prevents `docker.service` from starting. Keep management access available for the first reboot check.
+
+```sh
+sudo mojatinysec publish-lock-rules
+sudo systemctl enable mojatinysec-publish-lock.service
+sudo systemctl start mojatinysec-publish-lock.service
+```
+
+Verify the ordering and the approved and unapproved paths when testing reboot on the target host. Confirm that a fresh SSH login from the management network succeeds after reboot and during a Docker restart. If MojaTinySec is already running when Docker starts, the bootstrap checks the live rule expressions against the installed policy's fingerprint. With a matching policy record and missing or changed rules, it waits up to eight seconds for the daemon to reconcile them. `publish_lock_bootstrap_waiting` records the discrepancy. Docker starts after verification succeeds. If the check times out, inspect and recover the firewall before starting Docker again. Complete or roll back an active policy trial before restarting Docker.
+
+On a host that uses a full nftables replacement, include the output of `mojatinysec publish-lock-rules` inside the same firewall replacement transaction. Refresh that exported fragment after policy changes. A full replacement performed elsewhere can leave a gap before the daemon reconciles its table.
+
 ## Compare, trial, confirm
 
 1. Copy the installed configuration, make the changes in the copy, and run `preview`. The default window is 60 minutes. Use `--minutes` from 1 to 1440 and `--limit` from 0 to 1000 to control the report. The report identifies unreadable logs and samples truncated by size. Feed comparisons use today's configured data, and the output lists observed direct sites separately from the port scope. A log line without listener information cannot prove which site shares which port.
@@ -63,6 +77,8 @@ From an external test client, check an approved mapping, an unapproved mapping, 
 4. Run `confirm` before the deadline to save the policy, or run `rollback`. The service restores the previous policy if the trial expires. The systemd stop hook can recover an interrupted trial from its saved rollback state.
 
 Keep edits in the candidate file until confirmation. MojaTinySec retains bans already in its regular sets. Bans generated during a trial use separate sets and are removed at confirmation or rollback. The installed configuration is written atomically on confirmation.
+
+When a trial keeps an existing feed source and selection, the configured feed change limits apply to its data. A different feed path, country selection, or CSV score threshold is evaluated as part of the proposed policy. If a feed file changes during a trial, confirmation waits until the running service successfully reloads the current file. Check the journal for a rejected update, restore the last valid file or stage a validated replacement, then retry confirmation while the trial is active. [Feed change budgets](configuration.md#reputation)
 
 ## Read the audit output
 
@@ -87,13 +103,31 @@ These kernel records are local and include source IPs. The option defaults to of
 
 On a live nftables error, `ban_batch_failed` or `ban_set_full` indicates a retry. For each set, `ban_set_full` is logged at most once per minute, with an `attempts` count that includes the suppressed failures. Retries continue while logging is rate limited. The daemon keeps following its current log files while each address family has a separate retry budget. The queues are bounded. `ban_queue_full` counts decisions that could not be queued and `pending_ban_expired` counts decisions that reached their expiry before installation.
 
-The service checks the table and its managed chains about every two seconds in enforcement mode. It reloads the policy and unexpired bans saved under `/run/mojatinysec` if the table disappears, a managed chain is flushed, or its expected rule IDs differ. Traffic can pass during the recovery interval. The saved bans survive service restarts within the same boot and are cleared by reboot or `mojatinysec clear`.
+### Firewall status and recovery
 
-The `status --json` field `state` is `active` when the expected rules and chain definitions are present, `degraded` for detected drift, `absent` if the table is missing, or `unverified` if the table is present but the expected rule IDs are unavailable. The boolean `table_present` reports existence separately. Packet counters can reset when the chains are rebuilt.
+The service reads the managed chains directly about every two seconds in enforcement mode. Large sets are checked separately. It reloads the policy and unexpired bans saved under `/run/mojatinysec` if the table disappears, a managed chain is flushed, or its expected rules differ. Traffic can pass during the recovery interval. The saved bans survive service restarts within the same boot and are cleared by reboot or `mojatinysec clear`.
+
+The `status --json` field `state` is `active` when the rule expressions and every expected set have passed verification for the current load and the service confirms the verification record. It is `unverified` while initial checks are pending or when a previous service version supplied no set inventory, `degraded` when a check fails or its baseline is unavailable, and `absent` when the table is confirmed missing. `pending_sets` lists the sets still awaiting a check. `table_present` and `rules_loaded` are `null` if the command cannot read nftables, and the command exits with status 1 after printing the report. The `rule_verification` field identifies expression-level and identifier-only checks. The service captures rule expressions after a successful policy load, excludes packet and byte counters from the comparison, and retries baseline capture after reapplying the policy. Packet counters can reset when the chains are rebuilt.
+
+`set_verifier` reports `running` when the enforcing service confirms that it supplied the current set verification record. A stopped service or one that fails to answer the local status request reports `unavailable`. With rules still loaded, the overall status is then `degraded`. Cached set results remain visible with their check times. During a restart, a record change or a mixed-version upgrade, the result can be `unverified` until the service and record agree.
+
+`policy_mode` is the mode from the last service record. `rules_loaded` reports rules present in MojaTinySec's managed chains. Retained rules keep filtering after a change to `observe`. In that case the status is `degraded`, and an observation-mode systemd service emits `firewall_table_present_in_observe` at startup. Use the explicit [procedure for returning to observation](#upgrade-or-disable-enforcement) when you intend to remove the retained policy.
+
+The service checks the contents and definition of one MojaTinySec set at a time in a read-only background worker. It waits five seconds between checks and allows up to 90 seconds for an nftables set dump. For dumps larger than 256 KiB, a separate local process decodes and compares the data with its own 60-second timeout. The `set_checks` field reports the last check time and result. A set without usable verification data is recorded as `unverified` with a null check time. The main loop discards a result superseded by a policy change or a relevant unban. A detected mismatch stays degraded until the repaired set passes a new check, and a policy reload requires fresh results across the inventory.
+
+For timed entries, the service compares the kernel's remaining lifetime with the expected deadline. It allows for whole-second rounding, the time spanned by the dump and the measured load time. A successful timeout repair emits `firewall_set_reloaded` with `reason: "expiry differs"`. Regular and trial ban checks restore missing unexpired entries from the ban journal and repair individual timeouts only for leases that still match the checked journal snapshot. The set check treats entries outside that snapshot as untracked. If a ban-set definition differs, `firewall_set_repair_required` identifies the set for operator review. Inspect it with `sudo nft -j list set inet mojatinysec ban4`, substituting the reported set name. Replacing it automatically could discard untracked entries. The service emits `firewall_set_verified` once a previously degraded set passes a check again.
 
 `explain` checks nftables set membership and looks for matching MojaTinySec records in the past seven days of available journal history. Kernel and journal permissions are independent. A missing trigger can mean that the matching audit event is outside retention or that the kernel ban outlived the available journal.
 
-For Graylog, create a GELF UDP input and set `graylog.host` and optionally `graylog.port` (default 12201). While sending events, MojaTinySec refreshes the hostname resolution every five minutes. If a refresh fails, it retries after 30 seconds and keeps using the last known address while that socket is usable. The local log remains available independently of the UDP destination. GELF UDP is best effort. When you need TLS or durable forwarding, send the journal through your existing log shipper. [Graylog GELF documentation](https://go2docs.graylog.org/1380099/getting_in_log_data/gelf.html)
+### Graylog
+
+For a GELF UDP input, use `graylog.host` and optionally `graylog.port` (default 12201) in the instance configuration. While sending events, MojaTinySec refreshes the hostname resolution every five minutes. If a refresh fails, it retries after 30 seconds and keeps using the last known address while that socket is usable. The local log remains available independently of the UDP destination. GELF UDP is best effort. [Graylog GELF documentation](https://go2docs.graylog.org/current/getting_in_log_data/gelf_format.html)
+
+For direct encrypted forwarding, enable TLS on a GELF TCP input, keep the null-byte delimiter enabled, and set `graylog.transport` to `tls`. The client checks the collector's certificate and hostname. It uses the system trust store or the optional absolute `ca_file` path. Set `server_name` when the address used to connect differs from the name on the certificate. For mutual TLS, give it both `client_cert` and `client_key` as absolute paths and protect the private key. Configure the Graylog input to trust the issuer of the client certificate. TLS failures keep the audit log available in journald and appear as `graylog_tls_unavailable`. Use a journal shipper for durable remote delivery. [Graylog GELF format](https://go2docs.graylog.org/current/getting_in_log_data/gelf_format.html) · [Graylog inputs](https://go2docs.graylog.org/current/getting_in_log_data/inputs.htm)
+
+`graylog.source` sets the sender label indexed in Graylog as `source`. It defaults to the machine hostname. For events tied to an access log, `log_source` contains the name of the source from the MojaTinySec policy. After validating the JSON, run `sudo mojatinysec -c /etc/mojatinysec/config.json audit-test node-01-check` and look for `event:graylog_test AND verification_id:"node-01-check"` in Graylog. The command exits with an error when the sender cannot complete a send. Confirm delivery in Graylog before relying on the input. Restart the instance to read the new configuration and confirm subsequent audit events arrive. Fleet Guard uses the same block in a separate audit file. [Coordinator setup](fleet.md#forward-coordinator-audit-to-graylog)
+
+Local events `graylog_queue_full` and `graylog_delivery_dropped` count events excluded from a full queue or discarded after a transport failure or during its retry delay. On shutdown or audit reconfiguration, `graylog_shutdown_dropped` counts events still in the queue when the bounded drain ends. The `dropped` field covers events the sender explicitly discarded. Check ingestion separately in Graylog.
 
 ## Troubleshoot
 

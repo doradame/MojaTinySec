@@ -17,8 +17,9 @@ mojatinysec -c ./examples/config.json check
 | `allow` | `[]` | Exempt trusted IPv4 and IPv6 CIDRs from MojaTinySec blocks. |
 | `geo` | Off | Allow or deny selected countries using a local database. |
 | `reputation` | Omitted | Use ReportedIP, Spamhaus DROP, CrowdSec, and an optional local IP CSV. |
+| `refresh_limits` | Omitted | Optional change budgets for managed feed updates and live reloads. |
 | `rules` | `[]` | Match access-log events and issue temporary bans. |
-| `graylog` | Omitted | Forward audit events to a GELF UDP input. |
+| `graylog` | Omitted | Forward audit events to Graylog via GELF UDP or TLS. |
 
 ## Traffic scope
 
@@ -82,9 +83,7 @@ Publish replacements by atomic rename at the configured path. Geographic data ca
 
 See [third-party data terms and attribution](../THIRD_PARTY.md#ip-geolocation-and-reputation-data) before using or sharing a provider's data.
 
-For DB-IP on a systemd host, the optional [update script](../examples/update-dbip-country)
-and [systemd units](../examples/systemd/) check daily for the current month's Country
-Lite CSV and skip the download if that release is already installed.
+For DB-IP on a systemd host, the optional updater and its units check daily for the current month's Country Lite CSV and skip the download if that release is already installed. Downloads and redirects require HTTPS. The updater caps the compressed download at 128 MiB, including when the server omits its length. The reader separately caps decompressed data. [Update script](../examples/update-dbip-country) · [systemd units](../examples/systemd/)
 
 1. Install `curl`, the updater as `/usr/local/sbin/mojatinysec-update-dbip` with mode `0755`,
    and the matching service and timer under `/etc/systemd/system/`.
@@ -98,7 +97,25 @@ Lite CSV and skip the download if that release is already installed.
 4. Run `sudo mojatinysec doctor`, then start or restart MojaTinySec. Enable
    `mojatinysec-dbip-update.timer` with `sudo systemctl enable --now`.
 
+The bundled DB-IP unit runs without Linux capabilities. It keeps `config.json` read-only and allows publication in `/etc/mojatinysec`. Keep the stock configuration and archive readable by the updater through their normal file ownership and mode. For an existing custom unit, check its effective paths and permissions before adopting the bundled sandbox. [DB-IP service](../examples/systemd/mojatinysec-dbip-update.service)
+
 ### Reputation
+
+Local GeoIP CSV readers cap each decompressed input at 128 MiB and limit the number of selected ranges. Local reputation snapshots have a 32 MiB file limit, in addition to entry and expiry checks. Regular files are required for these inputs.
+
+Set `refresh_limits.reputation_changes` to an address change budget for each active CSV feed. Set `refresh_limits.cidr_coverage_percent` to limit the address-space change in each address family for GeoIP and Spamhaus DROP. The coverage comparison measures the address space added or removed as a percentage of the previous coverage. For example, two adjacent IPv4 prefixes that cover exactly the same range as one larger prefix have zero coverage change. An empty or expired previous feed establishes a new baseline.
+
+The bundled ReportedIP, CrowdSec, Spamhaus DROP, DB-IP and AbuseIPDB updaters check the relevant limits before replacing the active file. A rejected update leaves the previous file and its original expiries available across a service restart. Rejections include the counts and limit that blocked the change. Audit output records upstream timestamps or SHA-256 values where available. To validate a manually supplied replacement without publishing it, run `sudo mojatinysec check-feed geo /path/to/candidate.csv.gz` for geographic data or use `check-feed local-csv` for a generic reputation CSV.
+
+Add `--report` to see the proposed change against the active file on disk.
+
+```sh
+sudo mojatinysec check-feed local-csv /path/to/candidate.csv --report
+```
+
+The JSON shows the previous and proposed counts, additions, removals, configured limit and candidate overlap with the local `allow` networks. CSV comparisons count active hosts. GeoIP and DROP comparisons count distinct addresses for IPv4 and IPv6 separately, and the limit applies to the sum of additions and removals as a percentage of previous coverage. The local allowlist takes precedence in enforcement. The report still exits with code 1 when the configured budget rejects the candidate. Keep a checksum of the exact candidate when reviewing a manual exception.
+
+A rejected live reload keeps the last accepted in-memory policy. Startup validates the files and establishes its baseline from disk. For feed publishers outside the bundled updaters, use `check-feed` before an atomic replacement so the same limits apply across restarts. After reviewing an exceptional change, use the updater's `--approve-large-change` option or validate the specific candidate with that option before publishing it. Restart the service through the normal rollout workflow to use the approved file as the new live baseline. CrowdSec's download interval still applies.
 
 `mojatinysec setup` accepts multiple feed names. Use `keep` to retain the current choices or `none` to remove reputation from the configuration. Each feed is optional. The fields below take absolute paths.
 
@@ -133,7 +150,7 @@ sudo systemctl enable --now mojatinysec-reputation-update@reportedip.timer
 sudo systemctl enable --now mojatinysec-reputation-update@spamhaus-drop.timer
 ```
 
-Both timers run daily. ReportedIP selects web attack categories with a score of at least 90 and a report within the last seven days. An entry also expires at most three days after the upstream snapshot date. The updater verifies the CSV against the upstream manifest and retains attribution in the generated file.
+Both timers run daily. The updaters require HTTPS for downloads and redirects. ReportedIP selects web attack categories with a score of at least 90 and a report within the last seven days. An entry also expires at most three days after the upstream snapshot date. The updater verifies the CSV against the upstream manifest and retains attribution in the generated file.
 
 DROP matches the exact address coverage of the published IPv4 and IPv6 prefixes. Blocking uses explicit addresses and prefixes, independent of their cloud provider or autonomous system. Each address family's snapshot expires 48 hours after its upstream timestamp. Add specific trusted client IPs or CIDRs to `allow` when they need an exemption.
 

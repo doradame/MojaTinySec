@@ -2,28 +2,33 @@
 """Fleet Guard coordinator, enrollment, and probe transport."""
 
 import base64
+from collections import Counter, OrderedDict, deque
 from contextlib import closing, contextmanager
+import csv
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import ipaddress
 import json
 import os
 from pathlib import Path
-from queue import Empty, Full, Queue
+from queue import Empty, Queue
 import re
 import secrets
+import signal
 import socket
 import sqlite3
 import ssl
 import stat
-from threading import BoundedSemaphore, Event, Thread
+import subprocess
+import sys
+from threading import BoundedSemaphore, Event, Lock, Thread
 import time
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import mojatinysec_http as http_guard
 
@@ -35,7 +40,26 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 MAX_PROBES = 128
 MAX_LEASES = 4096
 MAX_SIGNALS = 64
+MAX_QUEUED_SIGNALS = 512
+MAX_WITNESSES = 10
+MAX_PROOF_LEASES = 128
+MAX_PROOF_HISTORY = 8192
+MAX_PROOF_STATE_BYTES = 2 * 1024 * 1024
+MAX_BUDGET_STATE_BYTES = 512 * 1024
+SIGNATURE = re.compile(r"[0-9a-f]{128}")
+PUBLIC_KEY = re.compile(r"[0-9a-f]{64}")
 MAX_REQUEST = 32 * 1024
+MAX_HTTP_INPUT = MAX_REQUEST + 32 * 1024
+TLS_HANDSHAKE_TIMEOUT = 5
+HTTP_DEADLINE = 8
+PROBE_REQUEST_TIMEOUT = 4
+MAX_CONNECTIONS = 16
+MAX_PEER_CONNECTIONS = 8
+MAX_GATEWAY_PEER_CONNECTIONS = 12
+PEER_REQUEST_RATE = 40
+PEER_REQUEST_BURST = 80
+MAX_PEER_BUDGETS = 2048
+ADMISSION_LOG_INTERVAL = 30
 MAX_RESPONSE = 2 * 1024 * 1024
 SIGNAL_LIFETIME = 3600
 INVITE_LIFETIME = 600
@@ -44,22 +68,35 @@ ONLINE_AGE = 30
 HEARTBEAT_BUCKET = 300
 HISTORY_SECONDS = 7 * 86400
 MAX_QUARANTINE_HISTORY = 8192
+LIMITS = {
+    "max_quarantines": (MAX_LEASES, 1, MAX_LEASES),
+    "max_quarantine_ttl": (3600, 30, 3600),
+    "max_quarantine_changes_per_minute": (MAX_LEASES, 1, MAX_LEASES),
+    "max_continuous_quarantine": (86400, 30, 604800),
+    "max_reportedip_ips": (200000, 1, 200000),
+    "max_reportedip_changes": (20000, 1, 200000),
+}
 PROTOCOL = 1
 PROBE_INFO = "probe-info-v1"
 HTTP_GUARDS = "http-guards-v1"
-CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO)
+SIGNAL_ACK = "signal-ack-v1"
+QUORUM_PROOF = "quorum-proof-v1"
+CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK, QUORUM_PROOF)
 CAPABILITY_LABELS = {
     "quarantines-v1": "Fleet quarantines",
     "signals-v1": "Rule votes",
     "reportedip-v1": "ReportedIP snapshots",
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
+    SIGNAL_ACK: "Signal acknowledgments",
+    QUORUM_PROOF: "Signed quorum evidence",
 }
 MAX_INVENTORY = 24
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
 CAPABILITY = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 ADMIN_PROXY_HEADER = "X-MojaTinySec-Admin"
 ADMIN_IDENTITY = re.compile(r"[A-Za-z0-9_.@+:-]{1,128}")
+EDGE_PEER_HEADER = "X-MojaTinySec-Edge-Peer"
 
 
 def build_version():
@@ -68,7 +105,7 @@ def build_version():
     if not entry.is_file():
         entry = folder / "mojatinysec"
     build = hashlib.sha256()
-    for path in (entry, Path(__file__), Path(http_guard.__file__)):
+    for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
     return "0.1.0-dev+" + build.hexdigest()[:12]
 
@@ -120,6 +157,11 @@ def hash_token(value):
     return hashlib.sha256(value.encode("ascii")).hexdigest()
 
 
+def signal_receipt(signals):
+    encoded = json.dumps(signals, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hash_token(encoded)
+
+
 def token(value):
     if not isinstance(value, str) or not TOKEN.fullmatch(value):
         raise ValueError("invalid Fleet Guard token")
@@ -158,15 +200,40 @@ def public_ip(value):
     return str(ip)
 
 
-def read_secret(path):
+def read_secret(path, limit=8192):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
         mode = os.fstat(file.fileno()).st_mode
         if not stat.S_ISREG(mode) or mode & 0o077:
             raise ValueError("Fleet Guard secrets require a regular file with mode 0600 or stricter")
-        data = file.read(8193)
-    if len(data) > 8192:
+        data = file.read(limit + 1)
+    if len(data) > limit:
         raise ValueError("Fleet Guard secret file is too large")
     return data
+
+
+@contextmanager
+def new_secret_output(path):
+    if path is None:
+        yield None
+        return
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(path.name, flags, 0o600, dir_fd=directory), "w", encoding="ascii") as output:
+            def save(value):
+                output.write(value + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+                os.fsync(directory)
+
+            try:
+                os.fchmod(output.fileno(), 0o600)
+                yield save
+            except BaseException:
+                os.unlink(path.name, dir_fd=directory)
+                raise
+    finally:
+        os.close(directory)
 
 
 def credentials(path):
@@ -175,6 +242,149 @@ def credentials(path):
         return hub_url(raw["url"]), token(raw["token"])
     except (ValueError, KeyError, TypeError):
         raise ValueError("invalid Fleet Guard probe credentials (use a private JSON file created by fleet join)") from None
+
+
+def ed25519():
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    except ImportError:
+        raise ValueError("signed Fleet votes require the python3-cryptography package on the probe") from None
+    return Ed25519PrivateKey, Ed25519PublicKey
+
+
+def generate_vote_key(path):
+    private = ed25519()[0].generate()
+    from cryptography.hazmat.primitives import serialization
+
+    seed = private.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as file:
+        file.write(seed)
+        file.flush()
+        os.fsync(file.fileno())
+    return private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+
+
+class QuorumProof:
+    def __init__(self, raw):
+        if not isinstance(raw, dict) or set(raw) - {"realm", "signer", "trusted_keys", "minimum_votes", "max_vote_age"}:
+            raise ValueError("invalid Fleet quorum proof configuration")
+        self.realm = name(raw.get("realm"))
+        keys = raw.get("trusted_keys", {})
+        self.minimum_votes = raw.get("minimum_votes", 2)
+        self.max_vote_age = raw.get("max_vote_age", 1800)
+        if type(self.minimum_votes) is not int or not 2 <= self.minimum_votes <= MAX_WITNESSES:
+            raise ValueError("Fleet minimum_votes must be an integer from 2 to 10")
+        if type(self.max_vote_age) is not int or not 30 <= self.max_vote_age <= SIGNAL_LIFETIME:
+            raise ValueError("Fleet max_vote_age must be an integer from 30 to 3600")
+        if (not isinstance(keys, dict) or len(keys) > MAX_PROBES
+                or "trusted_keys" in raw and len(keys) < self.minimum_votes):
+            raise ValueError("provide enough independently trusted Fleet keys for the local quorum")
+        if not keys and "signer" not in raw:
+            raise ValueError("configure a Fleet vote signer or independently trusted keys")
+        private_key, public_key = ed25519()
+        self.keys = {}
+        used_keys = set()
+        for label, key in keys.items():
+            name(label)
+            if not isinstance(key, str) or not PUBLIC_KEY.fullmatch(key) or key in used_keys:
+                raise ValueError("each Fleet voter needs a distinct Ed25519 public key in lowercase hex")
+            used_keys.add(key)
+            self.keys[label] = public_key.from_public_bytes(bytes.fromhex(key))
+        self.signer = None
+        self.history = {}
+        self.active = {}
+        self.save_state = None
+        self.verify_cached = lru_cache(maxsize=2048)(self.verify)
+        if "signer" in raw:
+            signer = raw["signer"]
+            if (not isinstance(signer, dict) or set(signer) != {"probe", "key"}
+                    or not isinstance(signer["key"], str) or not Path(signer["key"]).is_absolute()):
+                raise ValueError("Fleet signer needs its enrolled probe name and an absolute private key path")
+            self.signer = (name(signer["probe"]), private_key.from_private_bytes(read_secret(signer["key"])))
+
+    def message(self, label, ip, rule, stamp):
+        return json.dumps([QUORUM_PROOF, self.realm, label, ip, rule, stamp], separators=(",", ":")).encode("ascii")
+
+    def sign(self, events):
+        label, key = self.signer
+        return [key.sign(self.message(label, event["ip"], event["rule"], event["stamp"])).hex() for event in events]
+
+    def verify(self, ip, label, rule, stamp, signature):
+        from cryptography.exceptions import InvalidSignature
+
+        try:
+            self.keys[label].verify(bytes.fromhex(signature), self.message(label, ip, rule, stamp))
+        except InvalidSignature:
+            return False
+        return True
+
+    def select(self, row, ip, now):
+        votes = row.get("votes", [])
+        if not isinstance(votes, list) or len(votes) > MAX_WITNESSES:
+            return None
+        trusted = {}
+        for vote in votes:
+            if not isinstance(vote, list) or len(vote) != 4:
+                continue
+            label, rule, stamp, signature = vote
+            if (not isinstance(label, str) or label not in self.keys
+                    or not isinstance(rule, str) or not NAME.fullmatch(rule)
+                    or type(stamp) is not int or not now - self.max_vote_age < stamp <= now + 30
+                    or not isinstance(signature, str) or not SIGNATURE.fullmatch(signature)):
+                continue
+            if stamp > trusted.get(label, 0) and self.verify_cached(ip, label, rule, stamp, signature):
+                trusted[label] = stamp
+        if len(trusted) < self.minimum_votes:
+            return None
+        return sorted(trusted.values(), reverse=True)[self.minimum_votes - 1]
+
+    def restore_state(self, path, save):
+        try:
+            data = json.loads(read_secret(path, MAX_PROOF_STATE_BYTES))
+        except FileNotFoundError:
+            self.save_state = save
+            return
+        if not isinstance(data, dict) or set(data) != {"history", "active"}:
+            raise ValueError("invalid Fleet proof state")
+        history, active = data["history"], data["active"]
+        if (not isinstance(history, dict) or len(history) > MAX_PROOF_HISTORY
+                or not isinstance(active, dict) or len(active) > MAX_PROOF_LEASES):
+            raise ValueError("invalid Fleet proof state")
+        for ip, record in history.items():
+            if (public_ip(ip) != ip or not isinstance(record, list) or len(record) != 2
+                    or any(type(stamp) is not int or stamp <= 0 for stamp in record)):
+                raise ValueError("invalid Fleet proof state")
+        if any(ip not in history or type(expiry) is not int or expiry != history[ip][1] for ip, expiry in active.items()):
+            raise ValueError("invalid active Fleet proofs in state")
+        self.history = {ip: tuple(record) for ip, record in history.items()}
+        self.active = active
+        self.save_state = save
+
+    def record(self, history, active):
+        if self.save_state is not None and (history != self.history or active != self.active):
+            self.save_state({"history": history, "active": active})
+        self.history = history
+        self.active = active
+
+    def snapshot(self, candidates, rows, current):
+        history = {ip: record for ip, record in self.history.items() if record[0] + self.max_vote_age > current}
+        leases = {}
+        for ip, requested in candidates.items():
+            cutoff = self.select(rows[ip], ip, current)
+            if cutoff is None:
+                continue
+            expires = min(requested, cutoff + self.max_vote_age)
+            if ip in history:
+                previous_cutoff, previous_expiry = history[ip]
+                if cutoff <= previous_cutoff:
+                    if cutoff != previous_cutoff or self.active.get(ip, 0) <= current:
+                        continue
+                    expires = min(expires, previous_expiry)
+            history[ip] = cutoff, expires
+            leases[ip] = expires
+        if len(history) > MAX_PROOF_HISTORY:
+            raise ValueError("Fleet quorum proof history is full")
+        return leases, history
 
 
 SCHEMA = """
@@ -208,6 +418,13 @@ HISTORY_SCHEMA = (
 def ensure_history(db):
     db.execute("CREATE TABLE IF NOT EXISTS http_guard_reports (probe TEXT PRIMARY KEY, guards TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS probe_info_reports (probe TEXT PRIMARY KEY, info TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS probe_vote_blocks (probe TEXT PRIMARY KEY)")
+    db.execute("CREATE TABLE IF NOT EXISTS probe_vote_since (probe TEXT PRIMARY KEY, granted INTEGER NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS signal_attestations (probe TEXT NOT NULL, ip TEXT NOT NULL, "
+               "seen INTEGER NOT NULL, signature TEXT NOT NULL, PRIMARY KEY (probe,ip)) WITHOUT ROWID")
+    db.execute("CREATE INDEX IF NOT EXISTS signal_attestations_seen ON signal_attestations (seen)")
+    db.execute("CREATE TRIGGER IF NOT EXISTS remove_signal_attestation AFTER DELETE ON signals BEGIN "
+               "DELETE FROM signal_attestations WHERE probe=OLD.probe AND ip=OLD.ip; END")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='probe_history'").fetchone():
         return
     for statement in HISTORY_SCHEMA:
@@ -223,17 +440,22 @@ def database(path, *, create=False):
         flags |= os.O_CREAT | os.O_EXCL
     fd = os.open(path, flags, 0o600)
     try:
-        mode = os.fstat(fd).st_mode
-        if not stat.S_ISREG(mode) or mode & 0o077:
-            raise ValueError("Fleet Guard database must be a regular file with mode 0600")
-    finally:
-        os.close(fd)
-    with closing(sqlite3.connect(path, timeout=3)) as db, db:
-        db.row_factory = sqlite3.Row
-        yield db
+        try:
+            mode = os.fstat(fd).st_mode
+            if not stat.S_ISREG(mode) or mode & 0o077:
+                raise ValueError("Fleet Guard database must be a regular file with mode 0600")
+        finally:
+            os.close(fd)
+        with closing(sqlite3.connect(path, timeout=3)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
+    except BaseException:
+        if create:
+            path.unlink(missing_ok=True)
+        raise
 
 
-def initialize(path, url, quorum, window, ttl):
+def initialize(path, url, quorum, window, ttl, *, save_credential=None):
     url = hub_url(url)
     hostname = urlsplit(url).hostname
     if not re.fullmatch(r"(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*", hostname):
@@ -246,10 +468,12 @@ def initialize(path, url, quorum, window, ttl):
         db.execute("BEGIN IMMEDIATE")
         db.execute("INSERT INTO metadata VALUES (?, ?, ?, ?, ?)", (url, hash_token(password), quorum, window, ttl))
         ensure_history(db)
+        if save_credential is not None:
+            save_credential(password)
     return password
 
 
-def create_invite(path, probe, now=None):
+def create_invite(path, probe, now=None, *, observer=False, save_credential=None):
     now = int(time.time()) if now is None else now
     name(probe)
     secret = secrets.token_urlsafe(32)
@@ -261,9 +485,15 @@ def create_invite(path, probe, now=None):
         if db.execute("SELECT COUNT(*) FROM invites").fetchone()[0] >= MAX_PROBES:
             raise ValueError("too many pending Fleet Guard invites")
         db.execute("INSERT OR REPLACE INTO invites VALUES (?, ?, ?, NULL)", (hash_token(secret), probe, now + INVITE_LIFETIME))
+        if observer:
+            ensure_history(db)
+            db.execute("INSERT OR IGNORE INTO probe_vote_blocks VALUES (?)", (probe,))
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
-    encoded = base64.urlsafe_b64encode(json.dumps({"url": url, "invite": secret}, separators=(",", ":")).encode())
-    return "mts1." + encoded.decode().rstrip("=")
+        encoded = base64.urlsafe_b64encode(json.dumps({"url": url, "invite": secret}, separators=(",", ":")).encode())
+        invitation = "mts1." + encoded.decode().rstrip("=")
+        if save_credential is not None:
+            save_credential(invitation)
+    return invitation
 
 
 def decode_invite(code):
@@ -285,10 +515,10 @@ def redeem(path, invite, node_token, now):
     digest = hash_token(token(invite))
     node_hash = hash_token(token(node_token))
     with database(path) as db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT * FROM invites WHERE token=? AND expires>?", (digest, now)).fetchone()
-        if row is None:
-            raise Denied("invite expired or unknown")
+        row = invite_row(db, digest, now)
+        if row["redeemed"] is None:
+            db.execute("BEGIN IMMEDIATE")
+            row = invite_row(db, digest, now)
         probe = row["name"]
         if row["redeemed"]:
             if hmac.compare_digest(row["redeemed"], node_hash) and db.execute(
@@ -307,6 +537,41 @@ def redeem(path, invite, node_token, now):
     return probe
 
 
+def invite_row(db, digest, now):
+    row = db.execute("SELECT * FROM invites WHERE token=? AND expires>?", (digest, now)).fetchone()
+    if row is None:
+        raise Denied("invite expired or unknown")
+    return row
+
+
+def withdraw_votes(db, probe, now, reason):
+    db.execute("DELETE FROM signals WHERE probe=?", (probe,))
+    leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>?", (now,))
+    retract = [(row["ip"], row["created"]) for row in leases
+               if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
+    db.executemany("UPDATE quarantine_history SET ended=?, reason=? WHERE ip=? AND created=? AND ended IS NULL",
+                   ((now, reason, ip, created) for ip, created in retract))
+    db.executemany("DELETE FROM leases WHERE ip=? AND created=?", retract)
+    return len(retract)
+
+
+def set_vote_permission(path, probe, allowed, now=None):
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        now = int(time.time()) if now is None else now
+        ensure_history(db)
+        if db.execute("SELECT 1 FROM probes WHERE name=? UNION ALL "
+                      "SELECT 1 FROM invites WHERE name=? AND expires>?", (name(probe), probe, now)).fetchone() is None:
+            raise ValueError("unknown probe")
+        if allowed:
+            if db.execute("DELETE FROM probe_vote_blocks WHERE probe=?", (probe,)).rowcount:
+                db.execute("INSERT INTO probe_vote_since VALUES (?,?) ON CONFLICT(probe) DO UPDATE "
+                           "SET granted=MAX(probe_vote_since.granted,excluded.granted)", (probe, now))
+            return 0
+        db.execute("INSERT OR IGNORE INTO probe_vote_blocks VALUES (?)", (probe,))
+        return withdraw_votes(db, probe, now, "voting disabled")
+
+
 def revoke(path, probe, now=None):
     now = int(time.time()) if now is None else now
     with database(path) as db:
@@ -315,17 +580,9 @@ def revoke(path, probe, now=None):
             raise ValueError("unknown or already revoked probe")
         ensure_history(db)
         db.execute("DELETE FROM invites WHERE name=?", (probe,))
-        db.execute("DELETE FROM signals WHERE probe=?", (probe,))
         db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
-        leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>?", (now,))
-        retract = [(row["ip"], row["created"]) for row in leases
-                   if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
-        db.executemany("UPDATE quarantine_history SET ended=?, reason='probe revoked' "
-                       "WHERE ip=? AND created=? AND ended IS NULL",
-                       ((now, ip, created) for ip, created in retract))
-        db.executemany("DELETE FROM leases WHERE ip=? AND created=?", retract)
-    return len(retract)
+        return withdraw_votes(db, probe, now, "probe revoked")
 
 
 def release(path, ip, now=None):
@@ -341,7 +598,7 @@ def release(path, ip, now=None):
 
 
 def validated_sync(payload, now):
-    if (not isinstance(payload, dict) or set(payload) - {"http_guards", "probe_info"} != {
+    if (not isinstance(payload, dict) or set(payload) - {"http_guards", "probe_info", "quorum_proof", "vote_signatures"} != {
             "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
@@ -349,26 +606,72 @@ def validated_sync(payload, now):
             or payload["feed_version"] is not None
             and (not isinstance(payload["feed_version"], str) or not re.fullmatch(r"[a-f0-9]{0,64}", payload["feed_version"]))):
         raise ValueError("invalid Fleet Guard sync")
+    if type(payload.get("quorum_proof", False)) is not bool:
+        raise ValueError("invalid Fleet quorum proof request")
+    signatures = payload.get("vote_signatures")
+    if "vote_signatures" in payload and (not isinstance(signatures, list) or len(signatures) != len(payload["signals"])
+            or any(not isinstance(value, str) or not SIGNATURE.fullmatch(value) for value in signatures)):
+        raise ValueError("invalid Fleet vote signatures")
     events = []
-    for event in payload["signals"]:
+    for index, event in enumerate(payload["signals"]):
         if not isinstance(event, dict) or set(event) != {"ip", "rule", "stamp"} or type(event["stamp"]) is not int:
             raise ValueError("invalid Fleet Guard signal")
         ip, rule, stamp = public_ip(event["ip"]), name(event["rule"]), event["stamp"]
         if now - SIGNAL_LIFETIME <= stamp <= now + 30:
-            events.append((ip, rule, min(now, stamp)))
+            events.append((ip, rule, min(now, stamp), signatures[index] if signatures and stamp <= now else None))
     info = probe_info(payload["probe_info"]) if "probe_info" in payload else None
     return events, http_guard.validate_report(payload.get("http_guards", [])), info
 
 
+def authorized_probe(db, digest):
+    row = db.execute("SELECT name FROM probes WHERE token=? AND revoked=0", (digest,)).fetchone()
+    if row is None:
+        raise Denied("probe is not authorized")
+    return row["name"]
+
+
+def proof_leases(db):
+    votes = db.execute("""
+        WITH selected AS (
+            SELECT l.ip, l.expires FROM leases l
+            WHERE EXISTS (
+                SELECT 1 FROM signals s
+                JOIN signal_attestations a ON a.probe=s.probe AND a.ip=s.ip AND a.seen=s.seen
+                JOIN probes p ON p.name=s.probe AND p.revoked=0
+                WHERE s.ip=l.ip AND NOT EXISTS (SELECT 1 FROM probe_vote_blocks b WHERE b.probe=s.probe)
+                LIMIT 1 OFFSET 1
+            )
+            ORDER BY l.expires DESC, l.ip LIMIT ?
+        ), witnessed AS (
+            SELECT l.ip, l.expires, s.probe, s.rule, s.seen, a.signature,
+                ROW_NUMBER() OVER (PARTITION BY l.ip ORDER BY s.seen DESC, s.probe) AS rank
+            FROM selected l
+            JOIN signals s ON s.ip=l.ip
+            JOIN signal_attestations a ON a.probe=s.probe AND a.ip=s.ip AND a.seen=s.seen
+            JOIN probes p ON p.name=s.probe AND p.revoked=0
+            WHERE NOT EXISTS (SELECT 1 FROM probe_vote_blocks b WHERE b.probe=s.probe)
+        )
+        SELECT * FROM witnessed WHERE rank<=? ORDER BY ip, rank
+    """, (MAX_PROOF_LEASES, MAX_WITNESSES))
+    leases = {}
+    for row in votes:
+        entry = leases.setdefault(row["ip"], {"ip": row["ip"], "expires": row["expires"], "votes": []})
+        entry["votes"].append([row["probe"], row["rule"], row["seen"], row["signature"]])
+    return list(leases.values())
+
+
 def sync(path, node_token, payload, now):
     digest = hash_token(token(node_token))
-    events, guards, info = validated_sync(payload, now)
     with database(path) as db:
+        authorized_probe(db, digest)
+        events, guards, info = validated_sync(payload, now)
         db.execute("BEGIN IMMEDIATE")
-        probe = db.execute("SELECT name FROM probes WHERE token=? AND revoked=0", (digest,)).fetchone()
-        if not probe:
-            raise Denied("probe is not authorized")
-        probe = probe["name"]
+        probe = authorized_probe(db, digest)
+        if events:
+            if db.execute("SELECT 1 FROM probe_vote_blocks WHERE probe=?", (probe,)).fetchone():
+                events = []
+            elif grant := db.execute("SELECT granted FROM probe_vote_since WHERE probe=?", (probe,)).fetchone():
+                events = [event for event in events if event[2] > grant["granted"]]
         db.execute("UPDATE probes SET seen=?, mode=?, applied=? WHERE name=?", (now, payload["mode"], payload["applied"], probe))
         if info is not None:
             db.execute("INSERT INTO probe_info_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET info=excluded.info "
@@ -387,13 +690,19 @@ def sync(path, node_token, payload, now):
         db.execute("DELETE FROM probe_history WHERE bucket<?", (now - HISTORY_SECONDS,))
         db.execute("DELETE FROM quarantine_history WHERE expires<?", (now - HISTORY_SECONDS,))
         db.execute("DELETE FROM signals WHERE seen<?", (now - SIGNAL_LIFETIME,))
+        db.execute("DELETE FROM signal_attestations WHERE seen<?", (now - SIGNAL_LIFETIME,))
         db.execute("DELETE FROM leases WHERE expires<=?", (now,))
         meta = db.execute("SELECT quorum,window,ttl FROM metadata").fetchone()
         fresh = set()
-        for ip, rule, stamp in events:
+        for ip, rule, stamp, signature in events:
             changed = db.execute("INSERT INTO signals (probe,ip,rule,seen) VALUES (?,?,?,?) "
                                  "ON CONFLICT(probe,ip) DO UPDATE SET rule=excluded.rule, seen=excluded.seen "
                                  "WHERE excluded.seen>signals.seen", (probe, ip, rule, stamp)).rowcount
+            if signature and (changed or db.execute("SELECT 1 FROM signals WHERE probe=? AND ip=? AND seen=? AND rule=?",
+                                                     (probe, ip, stamp, rule)).fetchone()):
+                db.execute("INSERT INTO signal_attestations VALUES (?,?,?,?) ON CONFLICT(probe,ip) DO UPDATE "
+                           "SET seen=excluded.seen,signature=excluded.signature "
+                           "WHERE excluded.seen>signal_attestations.seen", (probe, ip, stamp, signature))
             if changed and stamp >= now - meta["window"]:
                 fresh.add(ip)
         if events:
@@ -417,8 +726,11 @@ def sync(path, node_token, payload, now):
         if created:
             db.execute("DELETE FROM quarantine_history WHERE id<=(SELECT id FROM quarantine_history "
                        "ORDER BY id DESC LIMIT 1 OFFSET ?)", (MAX_QUARANTINE_HISTORY,))
-        active = [dict(row) for row in db.execute("SELECT ip,expires FROM leases ORDER BY ip")]
-    return probe, active, created
+        if payload.get("quorum_proof"):
+            db.commit()
+            return probe, proof_leases(db), created
+        rows = db.execute("SELECT ip,expires FROM leases ORDER BY ip").fetchall()
+    return probe, [dict(row) for row in rows], created
 
 
 def audit(event, **fields):
@@ -433,10 +745,10 @@ def dashboard_data(path, now, days=1):
     with database(path) as db:
         db.execute("BEGIN")
         probes = [dict(row) for row in db.execute(
-            "SELECT name,seen,mode,applied,revoked,info FROM probes LEFT JOIN probe_info_reports ON name=probe "
+            "SELECT name,seen,mode,applied,revoked,info,"
+            "NOT EXISTS (SELECT 1 FROM probe_vote_blocks WHERE probe=name) AS can_vote "
+            "FROM probes LEFT JOIN probe_info_reports ON name=probe "
             "ORDER BY (revoked!=0),name LIMIT 256")]
-        for probe in probes:
-            probe["info"] = json.loads(probe["info"]) if probe["info"] is not None else None
         active = [dict(row) for row in db.execute(
             "SELECT ip,created,expires,evidence FROM leases WHERE expires>? ORDER BY created DESC,ip LIMIT 100", (now,))]
         signals = [dict(row) for row in db.execute(
@@ -454,9 +766,12 @@ def dashboard_data(path, now, days=1):
             "FROM quarantine_history WHERE (ended IS NOT NULL OR expires<=?) AND expires>=? AND "
             "COALESCE(ended,expires)>=? ORDER BY finished DESC,id DESC LIMIT 100",
             (now, now - HISTORY_SECONDS, first))]
-        guards = [(row["probe"], row["seen"], guard) for row in db.execute(
+        guard_reports = db.execute(
             "SELECT probe,seen,guards FROM http_guard_reports JOIN probes ON probe=name "
-            "WHERE revoked=0 ORDER BY probe") for guard in json.loads(row["guards"])]
+            "WHERE revoked=0 ORDER BY probe").fetchall()
+    for probe in probes:
+        probe["info"] = json.loads(probe["info"]) if probe["info"] is not None else None
+    guards = [(row["probe"], row["seen"], guard) for row in guard_reports for guard in json.loads(row["guards"])]
     return {"probes": probes, "leases": active, "signals": signals, "total": total, "days": days,
             "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived,
             "http_guards": guards, **meta}
@@ -524,8 +839,9 @@ def dashboard(data, now):
         online += state == "Online"
         info = row.get("info")
         version = f'<code>{esc(info["identity"]["version"])}</code>' if info else "Unreported"
+        votes = "Enabled" if row.get("can_vote", True) and not row["revoked"] else "Disabled"
         probes.append((esc(row["name"]), f'<span class="state {state.lower()}">{state}</span>',
-                       version, esc(row["mode"]), inventory_cell(info), clock(row["seen"]), esc(row["applied"])))
+                       version, esc(row["mode"]), votes, inventory_cell(info), clock(row["seen"]), esc(row["applied"])))
     leases = [(address_cell(row), evidence(row), clock(row["created"]), clock(row["expires"])) for row in data["leases"]]
     archive = [(address_cell(row), esc(row["reason"].capitalize()), clock(row["created"]), clock(row["finished"]), evidence(row))
                for row in data["archived"]]
@@ -540,7 +856,7 @@ def dashboard(data, now):
                        esc(f'{detail["host"]} · {detail["method"]} {detail["path"]}'), state, clock(expiry)))
     path = "/" if data["days"] == 1 else "/?range=7d"
     content = dashboard_heartbeats(data, now)
-    content += table("Probes", ("Probe", "Status", "Version", "Fleet mode", "Monitoring", "Last sync UTC", "Fleet bans applied"),
+    content += table("Probes", ("Probe", "Status", "Version", "Fleet mode", "Voting", "Monitoring", "Last sync UTC", "Fleet bans applied"),
                     probes, "No probes enrolled.")
     content += table("Temporary HTTP guards", ("Probe", "Proxy", "Guard", "Revision", "Request", "Status", "Expires UTC"),
                      guards, "No HTTP guard configuration reported by probes.")
@@ -622,11 +938,33 @@ def dashboard_heartbeats(data, now):
             + headings + '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div></section>')
 
 
+def peer_network(value):
+    ip = ipaddress.ip_address(value)
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (ip.version, int(ip) if ip.version == 4 else int(ip) >> 64)
+
+
+class PeerRate:
+    def __init__(self):
+        self.budgets = OrderedDict()
+
+    def accept(self, peer, now):
+        credit, previous = self.budgets.pop(peer, (PEER_REQUEST_BURST, now))
+        credit = min(PEER_REQUEST_BURST, credit + (now - previous) * PEER_REQUEST_RATE)
+        allowed = credit >= 1
+        self.budgets[peer] = (credit - 1 if allowed else credit, now)
+        if len(self.budgets) > MAX_PEER_BUDGETS:
+            self.budgets.popitem(last=False)
+        return allowed
+
+
 class Coordinator(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, port, path, bind="127.0.0.1", tls=None, dashboard_auth="basic"):
+    def __init__(self, port, path, bind="127.0.0.1", tls=None, dashboard_auth="basic", *, emit=None,
+                 trusted_edge_peer=False):
         interface = ipaddress.ip_address(bind)
         if not interface.is_loopback and tls is None:
             raise ValueError("native TLS is required when binding Fleet Guard outside loopback")
@@ -634,28 +972,80 @@ class Coordinator(ThreadingHTTPServer):
             raise ValueError("unknown Fleet Guard dashboard authentication mode")
         if dashboard_auth == "authelia" and (not interface.is_loopback or tls is not None):
             raise ValueError("Authelia dashboard authentication requires a private loopback listener behind Caddy")
+        if trusted_edge_peer and dashboard_auth != "authelia":
+            raise ValueError("gateway peer validation requires the private Authelia listener")
         if interface.version == 6:
             self.address_family = socket.AF_INET6
         self.path = path
         self.tls = tls
         self.dashboard_auth = dashboard_auth
-        self.slots = BoundedSemaphore(16)
+        self.trusted_edge_peer = trusted_edge_peer
+        self.emit = emit or audit
+        self.slots = BoundedSemaphore(MAX_CONNECTIONS)
+        self.peer_lock = Lock()
+        self.peers = Counter()
+        self.rate = PeerRate()
+        self.admission_limited = Counter()
+        self.admission_log_at = 0
         super().__init__((bind, port), Handler)
+
+    def report_admission_limits(self, reason=None):
+        now = time.monotonic()
+        with self.peer_lock:
+            if reason is not None:
+                self.admission_limited[reason] += 1
+            if not self.admission_limited or now < self.admission_log_at:
+                return
+            self.admission_log_at = now + ADMISSION_LOG_INTERVAL
+            counts = dict(self.admission_limited)
+            self.admission_limited.clear()
+        self.emit("fleet_admission_limited", **counts)
+
+    def service_actions(self):
+        self.report_admission_limits()
+
+    def admit_peer(self, peer, max_connections):
+        with self.peer_lock:
+            if self.peers[peer] >= max_connections:
+                reason = "peer_concurrency"
+            elif not self.rate.accept(peer, time.monotonic()):
+                reason = "peer_rate"
+            else:
+                self.peers[peer] += 1
+                return True
+        self.report_admission_limits(reason)
+        return False
+
+    def release_peer(self, peer):
+        with self.peer_lock:
+            self.peers[peer] -= 1
+            if not self.peers[peer]:
+                del self.peers[peer]
 
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            self.report_admission_limits("global_concurrency")
+            return
+        if self.tls and not self.admit_peer(peer_network(address[0]), MAX_PEER_CONNECTIONS):
+            self.slots.release()
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, address)
         except BaseException:
-            self.slots.release()
+            self.release_slot(address)
             raise
+
+    def release_slot(self, address):
+        if self.tls:
+            self.release_peer(peer_network(address[0]))
+        self.slots.release()
 
     def process_request_thread(self, request, address):
         try:
             if self.tls:
-                request.settimeout(5)
+                request.settimeout(TLS_HANDSHAKE_TIMEOUT)
                 try:
                     request = self.tls.wrap_socket(request, server_side=True)
                 except OSError:
@@ -663,7 +1053,7 @@ class Coordinator(ThreadingHTTPServer):
                     return
             super().process_request_thread(request, address)
         finally:
-            self.slots.release()
+            self.release_slot(address)
 
     def reportedip(self, version):
         if version is None:
@@ -680,13 +1070,76 @@ class Coordinator(ThreadingHTTPServer):
         return {"feed_version": digest, "reportedip": content.decode("utf-8") if digest != version else None}
 
 
+class DeadlineInput(io.RawIOBase):
+    def __init__(self, connection, deadline):
+        self.connection = connection
+        self.deadline = deadline
+        self.remaining = MAX_HTTP_INPUT
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        remaining_time = self.deadline - time.monotonic()
+        if remaining_time <= 0 or self.remaining <= 0:
+            raise TimeoutError("Fleet Guard input budget exceeded")
+        self.connection.settimeout(remaining_time)
+        size = self.connection.recv_into(buffer, min(len(buffer), self.remaining))
+        self.remaining -= size
+        return size
+
+
 class Handler(BaseHTTPRequestHandler):
-    timeout = 5
     server_version = "MojaTinySec"
     sys_version = ""
 
+    def setup(self):
+        self.edge_peer = None
+        super().setup()
+        self.deadline = time.monotonic() + HTTP_DEADLINE
+        self.rfile.close()
+        self.rfile = io.BufferedReader(DeadlineInput(self.connection, self.deadline))
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if not self.server.trusted_edge_peer or not ipaddress.ip_address(self.client_address[0]).is_loopback:
+            return True
+        peers = self.headers.get_all(EDGE_PEER_HEADER) or []
+        if not peers:
+            return True
+        try:
+            if len(peers) != 1 or len(peers[0]) > 45 or "%" in peers[0]:
+                raise ValueError
+            peer = peer_network(peers[0])
+        except ValueError:
+            self.respond(400, {"error": "invalid gateway peer"})
+            return False
+        if not self.server.admit_peer(peer, MAX_GATEWAY_PEER_CONNECTIONS):
+            self.respond(429, {"error": "gateway peer limit reached"}, headers=(("Retry-After", "1"),))
+            return False
+        self.edge_peer = peer
+        return True
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            if self.edge_peer is not None:
+                self.server.release_peer(self.edge_peer)
+
     def log_message(self, *_):
         pass
+
+    def write_timeout(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Fleet Guard request deadline exceeded")
+        self.connection.settimeout(remaining)
+
+    def flush_headers(self):
+        self.write_timeout()
+        super().flush_headers()
 
     def respond(self, status, body, mime="application/json", headers=()):
         content = (json.dumps(body, ensure_ascii=True) if mime == "application/json" else body).encode("utf-8")
@@ -701,6 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in headers:
             self.send_header(key, value)
         self.end_headers()
+        self.write_timeout()
         self.wfile.write(content)
 
     def do_GET(self):
@@ -757,33 +1211,50 @@ class Handler(BaseHTTPRequestHandler):
                     or self.headers.get("Content-Type") != "application/json"):
                 self.respond(400, {"error": "invalid request body"})
                 return
-            payload = json.loads(self.rfile.read(int(lengths[0])))
+            node_token = None
+            if self.path == "/v1/sync":
+                headers = self.headers.get_all("Authorization") or []
+                if len(headers) != 1 or not headers[0].startswith("Bearer ") or not TOKEN.fullmatch(headers[0][7:]):
+                    raise Denied("probe is not authorized")
+                node_token = headers[0][7:]
+                with database(self.server.path) as db:
+                    authorized_probe(db, hash_token(node_token))
+            body = self.rfile.read(int(lengths[0]))
+            if len(body) != int(lengths[0]):
+                raise ValueError("incomplete Fleet Guard request")
+            payload = json.loads(body)
             now = int(time.time())
             if self.path == "/v1/join":
                 if not isinstance(payload, dict) or set(payload) != {"invite", "token"}:
                     raise ValueError
                 probe = redeem(self.server.path, payload["invite"], payload["token"], now)
-                audit("fleet_join", probe=probe)
+                self.server.emit("fleet_join", probe=probe)
                 answer = {"probe": probe}
             else:
-                authorization = self.headers.get("Authorization", "")
-                if not authorization.startswith("Bearer ") or not TOKEN.fullmatch(authorization[7:]):
-                    raise Denied("probe is not authorized")
-                probe, leases, created = sync(self.server.path, authorization[7:], payload, now)
+                probe, leases, created = sync(self.server.path, node_token, payload, now)
                 for entry in created:
-                    audit("fleet_quarantine", **entry)
+                    evidence = entry["evidence"]
+                    self.server.emit("fleet_quarantine", **entry, witness_count=len(evidence),
+                                     witnesses=",".join(item["probe"] for item in evidence))
                 answer = {"server_time": now, "leases": leases, "coordinator": identity(),
+                          "signal_ack": signal_receipt(payload["signals"]),
                           **self.server.reportedip(payload["feed_version"])}
+                if payload.get("quorum_proof"):
+                    answer["quorum_proof"] = True
+                if "vote_signatures" in payload:
+                    answer["vote_signatures_ack"] = signal_receipt(payload["vote_signatures"])
             self.respond(200, answer)
         except Denied:
             self.respond(403, {"error": "Fleet Guard authorization denied"})
         except (ValueError, KeyError, RecursionError):
             self.respond(400, {"error": "invalid Fleet Guard request"})
+        except TimeoutError:
+            raise
         except (sqlite3.Error, OSError):
             self.respond(503, {"error": "coordinator unavailable"})
 
 
-def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic"):
+def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None, trusted_edge_peer=False):
     if bool(cert) != bool(key):
         raise ValueError("provide both --tls-cert and --tls-key")
     tls = None
@@ -795,17 +1266,12 @@ def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic"):
         db.execute("BEGIN IMMEDIATE")
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
         ensure_history(db)
-    with Coordinator(port, path, bind, tls, dashboard_auth) as server:
-        audit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls), dashboard_auth=dashboard_auth,
-              **identity())
+    with Coordinator(port, path, bind, tls, dashboard_auth, emit=emit, trusted_edge_peer=trusted_edge_peer) as server:
+        server.emit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls),
+                    dashboard_auth=dashboard_auth, **identity())
         if on_ready:
             on_ready()
         server.serve_forever()
-
-
-class RejectRedirects(HTTPRedirectHandler):
-    def redirect_request(self, *_args, **_kwargs):
-        return None
 
 
 class RequestRejected(ValueError):
@@ -814,24 +1280,162 @@ class RequestRejected(ValueError):
         self.status = status
 
 
-def request(url, path, payload, secret=None):
+# Keep the worker code with the running probe so an install can replace files before the service restarts.
+HTTPS_REQUEST_WORKER = """
+import json
+import signal
+import sys
+from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+class RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+try:
+    timeout, limit, url, payload, secret = json.load(sys.stdin)
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, timeout)
     headers = {"Content-Type": "application/json"}
     if secret:
         headers["Authorization"] = "Bearer " + secret
-    message = Request(url + path, data=json.dumps(payload, separators=(",", ":")).encode(), headers=headers)
-    try:
-        with build_opener(RejectRedirects()).open(message, timeout=4) as response:
-            content = response.read(MAX_RESPONSE + 1)
-    except HTTPError as error:
-        error.close()
-        raise RequestRejected(error.code) from None
-    if len(content) > MAX_RESPONSE:
+    message = Request(url, data=json.dumps(payload, separators=(",", ":")).encode(), headers=headers)
+    with build_opener(RejectRedirects()).open(message, timeout=timeout) as response:
+        content = response.read(limit + 1)
+    if len(content) > limit:
         raise ValueError("Fleet Guard response exceeds size limit")
-    return json.loads(content)
+except HTTPError as error:
+    error.close()
+    print(error.code, file=sys.stderr)
+    sys.exit(2)
+except (OSError, ValueError, TypeError, RecursionError, HTTPException) as error:
+    print(str(error)[:180], file=sys.stderr)
+    sys.exit(1)
+sys.stdout.buffer.write(content)
+"""
+
+
+def request(url, path, payload, secret=None):
+    # A separate process bounds DNS and the complete HTTPS exchange without replacing urllib's TLS or proxy handling.
+    if path not in ("/v1/join", "/v1/sync"):
+        raise ValueError("unrecognized Fleet Guard request path")
+    command = [sys.executable, "-I", "-S", "-c", HTTPS_REQUEST_WORKER]
+    request_data = [PROBE_REQUEST_TIMEOUT, MAX_RESPONSE, hub_url(url) + path, payload, secret]
+    message = json.dumps(request_data, separators=(",", ":")).encode()
+    timeout_detail = "Fleet Guard request exceeded the overall deadline"
+    try:
+        result = subprocess.run(command, input=message, capture_output=True, timeout=PROBE_REQUEST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(timeout_detail) from None
+    if result.returncode == -signal.SIGALRM:
+        raise TimeoutError(timeout_detail)
+    if result.returncode:
+        detail = result.stderr[:180].decode("utf-8", errors="replace").strip()
+        if result.returncode == 2 and re.fullmatch(r"[1-5][0-9]{2}", detail):
+            raise RequestRejected(int(detail))
+        raise OSError(detail or "Fleet Guard HTTPS request failed")
+    return json.loads(result.stdout)
+
+
+class SnapshotBudget:
+    def __init__(self, limits):
+        self.limits = {name: bounds[0] for name, bounds in LIMITS.items()} | limits
+        self.leases = {}
+        self.accepted = {}
+        self.changes = deque()
+        self.reportedip = {}
+        self.save_state = None
+        self.saved_state = None
+        self.boot_id = None
+
+    def restore_state(self, path, save, boot_id):
+        try:
+            data = json.loads(read_secret(path, MAX_BUDGET_STATE_BYTES))
+        except FileNotFoundError:
+            data = {"boot_id": boot_id, "leases": {}, "changes": []}
+        if not isinstance(data, dict) or set(data) != {"boot_id", "leases", "changes"}:
+            raise ValueError("invalid Fleet quarantine budget state")
+        leases, changes = data["leases"], data["changes"]
+        if (not isinstance(data["boot_id"], str) or not isinstance(leases, dict) or len(leases) > MAX_LEASES
+                or not isinstance(changes, list) or len(changes) > MAX_LEASES):
+            raise ValueError("invalid Fleet quarantine budget state")
+        for ip, period in leases.items():
+            if (public_ip(ip) != ip or not isinstance(period, list) or len(period) != 2
+                    or any(type(stamp) is not int for stamp in period) or not 0 < period[0] < period[1]):
+                raise ValueError("invalid Fleet quarantine budget lease")
+        now = time.monotonic()
+        previous = -1
+        total = 0
+        for row in changes:
+            if (not isinstance(row, list) or len(row) != 2 or type(row[0]) not in (int, float)
+                    or not 0 <= row[0] < float("inf") or row[0] < previous
+                    or boot_id == data["boot_id"] and row[0] > now
+                    or type(row[1]) is not int or not 1 <= row[1] <= MAX_LEASES):
+                raise ValueError("invalid Fleet quarantine budget changes")
+            previous = row[0]
+            total += row[1]
+        if total > MAX_LEASES:
+            raise ValueError("invalid Fleet quarantine budget changes")
+        self.accepted = {ip: tuple(period) for ip, period in leases.items()}
+        self.changes = deque((stamp, count) for stamp, count in changes
+                             if boot_id == data["boot_id"] and stamp > now - 60)
+        self.boot_id = boot_id
+        self.saved_state = data
+        self.save_state = save
+
+    def quarantine(self, leases, server_time, now, monotonic, commit=None):
+        limits = self.limits
+        if len(leases) > limits["max_quarantines"]:
+            raise ValueError("quarantine count exceeds the local limit")
+        latest_expiry = min(server_time, now) + limits["max_quarantine_ttl"]
+        accepted = {}
+        changed = 0
+        for ip, expires in leases.items():
+            if expires > latest_expiry:
+                raise ValueError("quarantine TTL exceeds the local limit")
+            previous_start, previous = self.accepted.get(ip, (0, 0))
+            started = previous_start if previous > now else now
+            if expires > started + limits["max_continuous_quarantine"]:
+                raise ValueError("continuous quarantine exceeds the local limit")
+            accepted[ip] = (started, expires)
+            changed += expires > previous
+        changes = deque((stamp, count) for stamp, count in self.changes if stamp > monotonic - 60)
+        if changed and changed + sum(count for _, count in changes) > limits["max_quarantine_changes_per_minute"]:
+            raise ValueError("quarantine additions and renewals exceed the local rate limit")
+        if commit is not None:
+            commit()
+        if changed:
+            changes.append((monotonic, changed))
+        if self.save_state is not None:
+            state = {"boot_id": self.boot_id, "leases": {ip: list(period) for ip, period in accepted.items()},
+                     "changes": [list(change) for change in changes]}
+            if state != self.saved_state:
+                self.save_state(state)
+                self.saved_state = state
+        self.changes = changes
+        self.leases = leases
+        self.accepted = accepted
+        return leases
+
+    def check_reputation(self, feed, now):
+        if len(feed) > self.limits["max_reportedip_ips"]:
+            raise ValueError("ReportedIP snapshot exceeds the local address limit")
+        prior = {ip for ip, expiry in self.reportedip.items() if expiry > now}
+        if prior and len(prior.symmetric_difference(feed)) > self.limits["max_reportedip_changes"]:
+            raise ValueError("ReportedIP snapshot change exceeds the local limit")
+
+    def reputation(self, feed, now):
+        self.check_reputation(feed, now)
+        self.reportedip = feed
+        return feed
 
 
 class Probe:
-    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None):
+    def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None,
+                 limits=None, quorum_proof=None, budget=None, vote_guard=None):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -840,33 +1444,98 @@ class Probe:
         self.audit = audit_log
         self.http_guards = http_guards
         self.inventory = inventory
+        self.quorum_proof = quorum_proof
+        self.budget = budget if budget is not None else SnapshotBudget(limits or {})
+        self.rejection_at = {}
         self.coordinator = None
         self.coordinator_seen = False
+        self.signal_ack_required = False
+        self.vote_signature_ack_required = False
         self.retry_extensions_at = 0
         self.legacy_guards = True
-        self.inbox = Queue(maxsize=512)
+        self.inbox = deque()
+        self.pending = []
+        self.signal_lock = Lock()
+        self.votes_paused = False
+        self.vote_rules = None
+        self.vote_guard = vote_guard
         self.outbox = Queue(maxsize=1)
         self.stopping = Event()
+        self.proof_state_lock = Lock()
         self.applied = 0
         self.thread = Thread(target=self.run, name="fleet-guard", daemon=True)
 
     def start(self):
         self.thread.start()
 
-    def close(self):
-        self.stopping.set()
+    def close(self, *, reason="service_stopped"):
+        with self.proof_state_lock, self.signal_lock:
+            if self.stopping.is_set():
+                return
+            self.stopping.set()
+            queued, unconfirmed = len(self.inbox), len(self.pending)
+            self.inbox.clear()
+            self.pending.clear()
+        self.report_discarded(queued, unconfirmed, reason)
+
+    def report_discarded(self, queued, unconfirmed, reason):
+        if queued or unconfirmed:
+            self.audit.emit("fleet_signals_discarded", 4, count=queued + unconfirmed,
+                            queued=queued, unconfirmed=unconfirmed, reason=reason)
+
+    def set_vote_policy(self, paused, rules=()):
+        with self.signal_lock:
+            self.votes_paused = paused
+            if paused:
+                return
+            self.vote_rules = rules
+            queued, unconfirmed = len(self.inbox), len(self.pending)
+            self.inbox = deque(entry for entry in self.inbox if entry["rule"] in rules)
+            self.pending = [entry for entry in self.pending if entry["rule"] in rules]
+            queued -= len(self.inbox)
+            unconfirmed -= len(self.pending)
+        self.report_discarded(queued, unconfirmed, "vote_rules_changed")
 
     def signal(self, ip, rule, stamp):
         try:
-            ip = public_ip(str(ip))
-            self.inbox.put_nowait({"ip": ip, "rule": rule, "stamp": int(stamp)})
-            return True
+            entry = {"ip": public_ip(str(ip)), "rule": rule, "stamp": int(stamp)}
         except ValueError:
             return True
-        except Full:
-            return False
+        with self.signal_lock:
+            if self.stopping.is_set() or len(self.inbox) >= MAX_QUEUED_SIGNALS:
+                return False
+            self.inbox.append(entry)
+        return True
+
+    def signal_batch(self, now):
+        with self.signal_lock:
+            while self.inbox and len(self.pending) < MAX_SIGNALS:
+                self.pending.append(self.inbox.popleft())
+            valid = [entry for entry in self.pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
+            expired = len(self.pending) - len(valid)
+            self.pending = valid
+            return self.pending.copy(), expired
+
+    def retire_signal_batch(self):
+        with self.signal_lock:
+            self.pending.clear()
+
+    def vote_payload(self, base):
+        if not base["signals"]:
+            return base
+        if self.votes_paused or (self.vote_guard is not None and not self.vote_guard()):
+            return {**base, "signals": []}
+        with self.signal_lock:
+            if self.votes_paused:
+                signals = []
+            elif self.vote_rules is None:
+                return base
+            else:
+                signals = [entry for entry in base["signals"] if entry["rule"] in self.vote_rules]
+        return {**base, "signals": signals}
 
     def exchange(self, base, guards):
+        base = self.vote_payload(base)
         extensions = {}
         if self.coordinator and self.coordinator["protocol"] == PROTOCOL and time.monotonic() >= self.retry_extensions_at:
             capabilities = self.coordinator["capabilities"]
@@ -874,24 +1543,36 @@ class Probe:
                 extensions["probe_info"] = {"identity": identity(), "inventory": self.inventory}
             if guards is not None and HTTP_GUARDS in capabilities:
                 extensions["http_guards"] = guards
+            if self.quorum_proof and QUORUM_PROOF in capabilities:
+                if self.quorum_proof.keys:
+                    extensions["quorum_proof"] = True
+                if self.quorum_proof.signer and base["signals"]:
+                    extensions["vote_signatures"] = self.quorum_proof.sign(base["signals"])
         elif self.coordinator_seen and self.coordinator is None and self.legacy_guards and guards is not None:
             extensions["http_guards"] = guards
+        signatures = extensions.get("vote_signatures")
+        if signatures:
+            self.vote_signature_ack_required = True
         try:
             response = request(self.url, "/v1/sync", base | extensions, self.secret)
         except RequestRejected as error:
-            if error.status != 400 or not extensions:
+            if error.status != 400 or not extensions or self.stopping.is_set():
                 raise
+            base = self.vote_payload(base)
             response = request(self.url, "/v1/sync", base, self.secret)
             self.retry_extensions_at = time.monotonic() + 60
             if self.coordinator is None:
                 self.legacy_guards = False
             self.audit.emit("fleet_optional_sync_rejected", 4, extensions=sorted(extensions))
+            signatures = None
         if not isinstance(response, dict):
             raise ValueError("invalid Fleet Guard sync response")
-        try:
-            coordinator = peer_identity(response.get("coordinator"))
-        except ValueError:
-            coordinator = None
+        signatures_confirmed = bool(signatures and response.get("vote_signatures_ack") == signal_receipt(signatures))
+        coordinator = peer_identity(response["coordinator"]) if "coordinator" in response else None
+        reports_ack = (coordinator is not None and coordinator["protocol"] == PROTOCOL
+                       and SIGNAL_ACK in coordinator["capabilities"])
+        if reports_ack or "signal_ack" in response:
+            self.signal_ack_required = True
         if not self.coordinator_seen or self.coordinator != coordinator:
             self.coordinator_seen = True
             self.coordinator = coordinator
@@ -901,38 +1582,68 @@ class Probe:
             self.audit.emit("fleet_coordinator_identified", version=coordinator["version"] if coordinator else None,
                             protocol=coordinator["protocol"] if coordinator else None,
                             capabilities=coordinator["capabilities"] if coordinator else [])
-        return response
+        return response, signatures_confirmed, base["signals"]
+
+    def warn_snapshot_rejected(self, snapshot, error):
+        now = time.monotonic()
+        if now >= self.rejection_at.get(snapshot, 0):
+            self.audit.emit("fleet_snapshot_rejected", 4, snapshot=snapshot, detail=str(error)[:180])
+            self.rejection_at[snapshot] = now + 60
+
+    def accept_quorum(self, response, leases, rows, server_time, current):
+        if response.get("quorum_proof") is not True:
+            self.warn_snapshot_rejected("quorum_proof", "waiting for signed quorum evidence")
+            return self.budget.leases
+        proof = self.quorum_proof
+        verified, history = proof.snapshot(leases, rows, current)
+        if len(verified) != len(leases):
+            self.warn_snapshot_rejected("quorum_proof", "quarantines need a fresh trusted quorum")
+        with self.proof_state_lock:
+            if self.stopping.is_set():
+                return self.budget.leases
+            return self.budget.quarantine(verified, server_time, current, time.monotonic(),
+                                          commit=lambda: proof.record(history, verified))
 
     def run(self):
-        pending = []
         version = "" if self.reportedip else None
         feed = {}
         warning_at = 0
+        ack_warning_at = 0
         guard_errors = set()
         while not self.stopping.is_set():
+            pending, expired = self.signal_batch(int(time.time()))
+            if expired:
+                self.audit.emit("fleet_signals_expired", 4, count=expired)
             try:
-                while len(pending) < MAX_SIGNALS:
-                    pending.append(self.inbox.get_nowait())
-            except Empty:
-                pass
-            now = int(time.time())
-            pending = [entry for entry in pending if entry["stamp"] >= now - SIGNAL_LIFETIME]
-            try:
-                payload = {"mode": self.mode, "applied": self.applied, "signals": pending, "feed_version": version}
+                discovery_only = self.quorum_proof and self.quorum_proof.signer and not self.coordinator_seen
+                signals = [] if discovery_only else pending
+                payload = {"mode": self.mode, "applied": self.applied, "signals": signals, "feed_version": version}
                 guards = None
                 if self.http_guards:
                     guards, unavailable = http_guard.report_files(self.http_guards)
                     for path in unavailable - guard_errors:
                         self.audit.emit("http_guard_status_unavailable", 4, path=str(path))
                     guard_errors = unavailable
-                response = self.exchange(payload, guards)
-                pending.clear()
+                if self.stopping.is_set():
+                    return
+                response, signatures_confirmed, signals = self.exchange(payload, guards)
+                receipt_required = self.signal_ack_required or self.vote_signature_ack_required
+                if receipt_required and signals:
+                    if (response.get("signal_ack") == signal_receipt(signals)
+                            and (not self.vote_signature_ack_required or signatures_confirmed)):
+                        self.retire_signal_batch()
+                    elif (monotonic := time.monotonic()) >= ack_warning_at:
+                        self.audit.emit("fleet_signal_ack_unconfirmed", 4, count=len(signals))
+                        ack_warning_at = monotonic + 60
                 stamp = response["server_time"]
                 current = int(time.time())
                 rows = response["leases"]
                 if type(stamp) is not int or abs(stamp - current) > 30 or not isinstance(rows, list) or len(rows) > MAX_LEASES:
                     raise ValueError("invalid Fleet Guard lease response or out-of-sync clocks")
                 leases = {}
+                proof_rows = {} if self.quorum_proof and self.quorum_proof.keys else None
+                if proof_rows is not None and response.get("quorum_proof") is True and len(rows) > MAX_PROOF_LEASES:
+                    raise ValueError("too many Fleet quorum proofs")
                 for row in rows:
                     expiry = row["expires"]
                     ip = public_ip(row["ip"])
@@ -940,17 +1651,43 @@ class Probe:
                         raise ValueError("invalid Fleet Guard lease expiry")
                     if expiry > current:
                         leases[ip] = expiry
+                        if proof_rows is not None:
+                            if ip in proof_rows:
+                                raise ValueError("duplicate Fleet quorum proof")
+                            proof_rows[ip] = row
+                valid_snapshot = True
+                try:
+                    if proof_rows is not None:
+                        leases = self.accept_quorum(response, leases, proof_rows, stamp, current)
+                    else:
+                        with self.proof_state_lock:
+                            if self.stopping.is_set():
+                                return
+                            leases = self.budget.quarantine(leases, stamp, current, time.monotonic())
+                except (OSError, ValueError) as error:
+                    self.warn_snapshot_rejected("quarantines", error)
+                    leases = self.budget.leases
+                    valid_snapshot = False
                 if self.reportedip:
-                    incoming = response["feed_version"]
-                    if incoming != version:
-                        content = response["reportedip"]
-                        if incoming:
-                            if not isinstance(content, str) or hashlib.sha256(content.encode()).hexdigest() != incoming:
-                                raise ValueError("Fleet Guard ReportedIP snapshot checksum mismatch")
-                            feed = self.parse_feed(content)
-                        else:
-                            feed = {}
-                        version = incoming
+                    try:
+                        incoming = response["feed_version"]
+                        if not isinstance(incoming, str) or (incoming and not re.fullmatch(r"[a-f0-9]{64}", incoming)):
+                            raise ValueError("invalid Fleet Guard ReportedIP snapshot version")
+                        if incoming != version:
+                            content = response["reportedip"]
+                            if incoming:
+                                if not isinstance(content, str) or hashlib.sha256(content.encode()).hexdigest() != incoming:
+                                    raise ValueError("Fleet Guard ReportedIP snapshot checksum mismatch")
+                                candidate = self.parse_feed(content)
+                            else:
+                                candidate = {}
+                            feed = self.budget.reputation(candidate, current)
+                            version = incoming
+                    except (ValueError, KeyError, TypeError, csv.Error) as error:
+                        self.warn_snapshot_rejected("reportedip", error)
+                        valid_snapshot = False
+                if valid_snapshot and not receipt_required and signals:
+                    self.retire_signal_batch()
                 try:
                     self.outbox.get_nowait()
                 except Empty:
@@ -958,6 +1695,8 @@ class Probe:
                 self.outbox.put_nowait((leases, feed))
                 warning_at = 0
             except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+                if self.stopping.is_set():
+                    return
                 if time.monotonic() >= warning_at:
                     self.audit.emit("fleet_sync_failed", 4, detail=str(error)[:180])
                     warning_at = time.monotonic() + 60

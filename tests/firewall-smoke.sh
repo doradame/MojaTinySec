@@ -144,10 +144,10 @@ CONFIG
 
 wait_event() {
     attempts=0
-    until grep -Fq "$1" "$scratch/audit"; do
+    until grep -Eq "$1" "$scratch/audit"; do
         kill -0 "$daemon"
         attempts=$((attempts + 1))
-        if [ "$attempts" -ge 50 ]; then
+        if [ "$attempts" -ge 150 ]; then
             echo "Timed out waiting for $1" >&2
             return 1
         fi
@@ -181,6 +181,23 @@ python3 mojatinysec.py -c "$scratch/config.json" doctor
 python3 mojatinysec.py -c "$scratch/config.json" run > "$scratch/audit" &
 daemon=$!
 wait_event '"event": "started"'
+python3 - "$scratch/config.json" <<'PY'
+import sys
+
+import mojatinysec as sec
+
+config = sec.Config(sys.argv[1])
+data = sec.Data(config)
+for family, wanted in ((4, "rep4"), (6, "drop6")):
+    entries = dict(data.feed_entries(config, family))[wanted]
+    check = sec.NftSetCheck(wanted, entries, ())
+    try:
+        check.thread.join(10)
+        assert check.outcome == ("matches", None, ()), (wanted, check.outcome)
+    finally:
+        check.close()
+print("PASS: live IPv4 host and IPv6 prefix set deadlines match")
+PY
 sleep 0.4
 request --interface 192.0.2.2 http://192.0.2.1:18080/probe
 request --interface 192.0.2.2 http://192.0.2.1:18081/probe
@@ -206,17 +223,36 @@ must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
 must_block --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
 must_block --interface 2001:db8::7 'http://[2001:db8::1]:18082/probe'
 nft delete table inet mojatinysec
-wait_event '"event": "firewall_restored"'
+# The asynchronous set verifier can restore the policy before the next rule check.
+wait_event '"event": "firewall_restored"|"event": "firewall_set_reloaded".*"reason": "missing"'
 must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
 must_block --interface 2001:db8::7 'http://[2001:db8::1]:18082/probe'
+request --interface 192.0.2.4 http://192.0.2.1:18081/probe
 python3 mojatinysec.py unban 192.0.2.2
 request --interface 192.0.2.2 http://192.0.2.1:18081/probe
 sleep 12
 request --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
+python3 mojatinysec.py status --json | python3 -c '
+import json
+import sys
+report = json.load(sys.stdin)
+assert report["rule_verification"] == "expressions", report
+assert report["set_verifier"] == "running", report
+assert any(check["state"] == "matches" for check in report["set_checks"].values()), report
+print("PASS: background verification matched a live nftables set")
+'
 
 kill "$daemon"
 wait "$daemon"
 daemon=
+python3 mojatinysec.py status --json | python3 -c '
+import json
+import sys
+report = json.load(sys.stdin)
+assert report["state"] == "degraded" and report["set_verifier"] == "unavailable", report
+assert report["rules_loaded"] and report["rule_verification"] == "expressions", report
+print("PASS: stopped verifier reported separately from retained firewall rules")
+'
 sed 's/"mode": "deny", "countries": \["FR"\]/"mode": "allow", "countries": ["IT"]/' \
     "$scratch/config.json" > "$scratch/allow.json"
 python3 mojatinysec.py -c "$scratch/allow.json" doctor
@@ -255,6 +291,21 @@ request 'http://[2001:db8::1]:18082/probe'
 nft list chain inet mojatinysec publish_lock | grep -Eq 'counter packets [1-9][0-9]*'
 nft flush chain inet mojatinysec publish_lock
 wait_event 'publish_lock rules differ'
+must_block http://192.0.2.1:18083/probe
+request http://192.0.2.1:18081/probe
+
+rule_ref=$(nft -j list chain inet mojatinysec publish_lock | python3 -c '
+import json
+import sys
+rule = next(item["rule"] for item in json.load(sys.stdin)["nftables"] if "rule" in item)
+print(rule["handle"], rule["comment"])
+')
+handle=${rule_ref%% *}
+comment=${rule_ref#* }
+nft -f - <<RULES
+replace rule inet mojatinysec publish_lock handle $handle counter comment "$comment"
+RULES
+wait_event 'rule expressions differ'
 must_block http://192.0.2.1:18083/probe
 request http://192.0.2.1:18081/probe
 

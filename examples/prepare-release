@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Prepare, install or check a release from a trusted SSH-signed Git tag."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+ORIGIN = "https://github.com/doradame/MojaTinySec.git"
+OBJECT_ID = re.compile(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})")
+INSTALLED_COMMAND = Path("/usr/local/sbin/mojatinysec")
+RELEASE_RECORD = Path("/usr/local/share/mojatinysec/last-verified-release.json")
+INSTALL_DIRS = {INSTALLED_COMMAND.parent, RELEASE_RECORD.parent, Path("/etc/systemd/system")}
+INSTALL_MODES = ("0644", "0755")
+SYSTEMD_RUNTIME = Path("/run/systemd/system")
+
+
+def require_root(option):
+    if os.geteuid() != 0:
+        raise ValueError(f"run {option} with sudo on the target host")
+
+
+@contextmanager
+def install_lock(*, exclusive):
+    path = RELEASE_RECORD.with_suffix(".lock")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, 0o600), "wb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("the installation lock must be a protected operator-owned file")
+        fcntl.flock(file, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+
+
+@contextmanager
+def regular_file(path, *, owned=False):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or (owned and info.st_uid != os.geteuid()):
+            raise ValueError("expected an operator-owned regular file" if owned else "expected a regular file")
+        yield file, stat.S_IMODE(info.st_mode)
+
+
+def file_metadata(path, *, owned=False):
+    with regular_file(path, owned=owned) as (file, mode):
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: file.read(65536), b""):
+            digest.update(chunk)
+    return {"mode": f"{mode:04o}", "sha256": digest.hexdigest()}
+
+
+def install_path(value):
+    path = Path(value)
+    if (path.parent not in INSTALL_DIRS or str(path) != value or path.name == ".."
+            or path in (RELEASE_RECORD, RELEASE_RECORD.with_suffix(".lock"))):
+        raise ValueError(f"invalid installed file path: {value}")
+    return path
+
+
+def expected_host_files(source):
+    manifest = source / "examples/host-install.files"
+    try:
+        manifest.lstat()
+    except FileNotFoundError:
+        return None  # Releases predating the host file list still use the build check.
+    if not manifest.resolve(strict=True).is_relative_to(source):
+        raise ValueError("the host file list must be inside the verified source")
+    with regular_file(manifest) as (file, _):
+        lines = file.read().decode("ascii").splitlines()
+    expected = {}
+    for line in lines:
+        mode, relative, destination = line.split()
+        path = source / relative
+        if (mode not in INSTALL_MODES or destination in expected or Path(relative).is_absolute()
+                or not path.resolve(strict=True).is_relative_to(source)):
+            raise ValueError("invalid row in the signed host file list")
+        install_path(destination)
+        expected[destination] = {**file_metadata(path), "mode": mode}
+    if str(INSTALLED_COMMAND) not in expected:
+        raise ValueError("the installed executable is missing from the signed host file list")
+    return expected
+
+
+def host_file_issues(files):
+    if not isinstance(files, dict) or str(INSTALLED_COMMAND) not in files:
+        raise ValueError("invalid installed file record")
+    issues = {}
+    for destination, expected in files.items():
+        path = install_path(destination)
+        if (not isinstance(expected, dict) or set(expected) != {"mode", "sha256"}
+                or expected["mode"] not in INSTALL_MODES or not isinstance(expected["sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", expected["sha256"])):
+            raise ValueError("invalid installed file metadata")
+        try:
+            current = file_metadata(path, owned=True)
+        except (OSError, ValueError) as error:
+            issues[destination] = [getattr(error, "strerror", None) or str(error)]
+        else:
+            differences = [f"{field} differs" for field in expected if current[field] != expected[field]]
+            if differences:
+                issues[destination] = differences
+    return issues
+
+
+def verify_installed():
+    require_root("--verify-installed")
+    with install_lock(exclusive=False):
+        with regular_file(RELEASE_RECORD, owned=True) as (file, mode):
+            if mode & 0o077:
+                raise ValueError("the installed release record must be private")
+            receipt = json.load(file)
+        if not isinstance(receipt, dict) or not all(isinstance(receipt.get(key), str) and receipt[key]
+                                                    for key in ("tag", "commit", "build")):
+            raise ValueError("invalid installed release record")
+        identity = {key: receipt[key] for key in ("tag", "commit", "build")}
+        if "files" not in receipt:
+            return {"release": identity, "state": "unverified", "files_checked": 0,
+                    "issues": {"installation": ["the release record predates host file verification"]}}
+        files = receipt["files"]
+        issues = host_file_issues(files)
+        return {"release": identity, "state": "changed" if issues else "verified",
+                "files_checked": len(files), "issues": issues}
+
+
+def copy_stock_file(source, destination):
+    subprocess.run(["/usr/bin/cp", "-aT", "--", str(source), str(destination)], check=True)
+
+
+def restore_host_files(backup, paths, absent):
+    errors = {}
+    for path in paths:
+        try:
+            if path in absent:
+                path.unlink(missing_ok=True)
+            else:
+                with tempfile.TemporaryDirectory(prefix=".mojatinysec-restore-", dir=path.parent) as directory:
+                    replacement = Path(directory) / "restored"
+                    copy_stock_file(backup / path.relative_to("/"), replacement)
+                    replacement.replace(path)
+        except (OSError, subprocess.SubprocessError) as error:
+            errors[str(path)] = str(error)
+    if SYSTEMD_RUNTIME.is_dir():
+        try:
+            subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as error:
+            errors["systemd daemon-reload"] = str(error)
+    return errors
+
+
+@contextmanager
+def restore_failed_install(files):
+    if files is None:
+        yield
+        return
+    paths = [*map(install_path, files), RELEASE_RECORD]
+    backup = Path(tempfile.mkdtemp(prefix=".install-backup-", dir=RELEASE_RECORD.parent))
+    absent = set()
+    keep_backup = False
+    try:
+        for path in paths:
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                absent.add(path)
+                continue
+            if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                raise ValueError(f"cannot back up {path} before the installer runs")
+            copy = backup / path.relative_to("/")
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy_stock_file(path, copy)
+        (backup / "previously-absent.json").write_text(json.dumps(sorted(map(str, absent))) + "\n", encoding="utf-8")
+        try:
+            yield
+        except BaseException as original:
+            keep_backup = True
+            previous_signals = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+            try:
+                if errors := restore_host_files(backup, paths, absent):
+                    detail = str(original) or type(original).__name__
+                    raise ValueError(f"{detail}. Stock file restoration incomplete. Backup: {backup}. "
+                                     f"Problems: {json.dumps(errors)}") from original
+                keep_backup = False
+                print("Restored stock files and the release record from before installation.", file=sys.stderr)
+            finally:
+                for sig, previous in previous_signals.items():
+                    signal.signal(sig, previous)
+            raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def launch_installer(source, env):
+    command = ["/bin/sh", "install.sh"]
+    with subprocess.Popen(command, cwd=source, env=env, start_new_session=True) as installer:
+        try:
+            result = installer.wait()
+        except BaseException:
+            try:
+                os.killpg(installer.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            installer.wait()
+            raise
+    if result:
+        raise subprocess.CalledProcessError(result, command)
+
+
+def prepare(args):
+    signers = args.signers.resolve(strict=True)
+    if not signers.is_file():
+        raise ValueError("the allowed-signers path must be a regular file")
+    if args.commit and not OBJECT_ID.fullmatch(args.commit):
+        raise ValueError("the expected commit must be a full Git object ID")
+
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(PATH="/usr/bin:/bin", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https:ssh:file")
+    ref = f"refs/tags/{args.tag}"
+    local_source = Path(args.source)
+    source_url = str(local_source.resolve()) if local_source.exists() else args.source
+    with tempfile.TemporaryDirectory(prefix="mojatinysec-verify-", dir=args.directory) as directory:
+        work = Path(directory)
+        repo = work / "repo"
+        repo.mkdir()
+
+        def git(operation, *command):
+            result = subprocess.run(["git", "-C", str(repo), *command], env=env, capture_output=True)
+            if result.returncode:
+                raise ValueError(operation)
+            return result.stdout
+
+        git("the release tag is invalid", "check-ref-format", ref)
+        git("could not initialize a private Git repository", "init", "--bare", "--template=")
+        git("could not fetch the requested release tag", "-c", "fetch.fsckObjects=true",
+            "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", source_url, f"{ref}:{ref}")
+        tag = git("the release must be an annotated Git tag", "cat-file", "tag", ref)
+        header = tag.split(b"\n\n", 1)[0].splitlines()
+        if len(header) < 3 or header[1:3] != [b"type commit", b"tag " + args.tag.encode("utf-8")]:
+            raise ValueError("the annotated tag must name the requested release and point directly to a commit")
+        # Verify against a private copy of the operator's keyring.
+        trusted = work / "allowed-signers"
+        shutil.copyfile(signers, trusted)
+        git("the release tag did not pass SSH signature verification",
+            "-c", f"gpg.ssh.allowedSignersFile={trusted}", "-c", "gpg.ssh.program=/usr/bin/ssh-keygen",
+            "-c", "gpg.openpgp.program=/bin/false", "-c", "gpg.x509.program=/bin/false",
+            "verify-tag", "--", ref)
+        commit = git("could not resolve the verified release commit", "rev-parse", "--verify", f"{ref}^{{commit}}")
+        commit = commit.decode("ascii").strip()
+        if args.commit and args.commit.lower() != commit:
+            raise ValueError("the signed tag does not match the expected commit")
+
+        # Preserve the signed tree even if a generic source archive uses export attributes.
+        attributes = repo / "info" / "attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("* -export-ignore -export-subst\n", encoding="ascii")
+        archive = work / "source.tar"
+        git("could not archive the verified commit", "-c", "tar.umask=0022",
+            "archive", "--format=tar", f"--output={archive}", commit)
+        deployment = Path(tempfile.mkdtemp(prefix="mojatinysec-release-", dir=args.directory)).resolve()
+        try:
+            source = deployment / "source"
+            source.mkdir()
+            subprocess.run(["tar", "--extract", "--file", str(archive), "--directory", str(source),
+                            "--no-same-owner", "--same-permissions"], check=True, env=env)
+            receipt = {"tag": args.tag, "commit": commit}
+            (deployment / "release.json").write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+        except BaseException:
+            shutil.rmtree(deployment)
+            raise
+        print(f"Verified {args.tag} at {commit}", file=sys.stderr)
+        return deployment
+
+
+def install_release(args):
+    require_root("--install")
+    with tempfile.TemporaryDirectory(prefix="mojatinysec-install-", dir="/tmp") as directory:
+        args.directory = Path(directory)
+        deployment = prepare(args)
+        source = deployment / "source"
+        for path in (source / "mojatinysec.py", source / "install.sh"):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"the verified release has no regular {path.name}")
+        receipt = json.loads((deployment / "release.json").read_text(encoding="utf-8"))
+        files = expected_host_files(source)
+        env = {"PATH": "/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONNOUSERSITE": "1"}
+        expected = subprocess.check_output(["/usr/bin/python3", "mojatinysec.py", "--version"],
+                                           cwd=source, env=env, text=True).strip()
+        if not expected:
+            raise ValueError("the verified release did not report a build version")
+        RELEASE_RECORD.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+        def terminate(_signal, _frame):
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            with install_lock(exclusive=True), restore_failed_install(files):
+                launch_installer(source, env)
+                if files is not None:
+                    if issues := host_file_issues(files):
+                        raise ValueError(f"installed files do not match the verified source: {json.dumps(issues)}")
+                    receipt["files"] = files
+                installed = subprocess.check_output([str(INSTALLED_COMMAND), "--version"], env=env, text=True).strip()
+                if installed != expected:
+                    raise ValueError("the installed build does not match the verified source")
+                receipt["build"] = installed
+                record = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".verified-release-",
+                                                    dir=RELEASE_RECORD.parent, delete=False)
+                temporary = Path(record.name)
+                try:
+                    with record:
+                        json.dump(receipt, record)
+                        record.write("\n")
+                    temporary.replace(RELEASE_RECORD)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        return RELEASE_RECORD
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", help="expected signed release tag")
+    parser.add_argument("--signers", type=Path, help="trusted SSH allowed-signers file")
+    parser.add_argument("--commit", help="expected full Git commit ID, if available")
+    parser.add_argument("--source", default=ORIGIN, help="Git remote URL or path to a local mirror")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--directory", type=Path, help="parent directory for the private installation tree")
+    mode.add_argument("--install", action="store_true", help="install the verified release on this host as root")
+    mode.add_argument("--verify-installed", action="store_true", help="check the files in the local installed release record")
+    args = parser.parse_args()
+    if args.verify_installed and (args.tag is not None or args.signers is not None or args.commit is not None
+                                  or args.source != ORIGIN):
+        parser.error("--verify-installed uses the local record without release arguments")
+    if not args.verify_installed and (args.tag is None or args.signers is None):
+        parser.error("--tag and --signers are required to prepare or install a release")
+    try:
+        if args.verify_installed:
+            report = verify_installed()
+            print(json.dumps(report, indent=2))
+            return int(report["state"] != "verified")
+        print(install_release(args) if args.install else prepare(args))
+    except KeyboardInterrupt:
+        parser.exit(130, "Release operation interrupted.\n")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"Release verification failed. {error}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

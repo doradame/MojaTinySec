@@ -7,5 +7,11 @@ ConditionPathExists=/etc/mojatinysec/abuseipdb.key
 [Service]
 Type=oneshot
 UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
 LoadCredential=abuseipdb.key:/etc/mojatinysec/abuseipdb.key
 ExecStart=/usr/local/sbin/mojatinysec-update-abuseipdb --if-configured

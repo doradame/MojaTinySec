@@ -7,32 +7,47 @@ current="$directory/dbip-country-lite.csv.gz"
 release=$(date -u +%Y-%m)
 archive="dbip-country-lite-$release.csv.gz"
 
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--approve-large-change" ]; }; then
+    printf '%s\n' 'Usage: mojatinysec-update-dbip [--approve-large-change]' >&2
+    exit 2
+fi
+
+exec 9>"$directory/.dbip-update.lock"
+flock -n 9 || exit 0
+
 if [ "$(readlink "$current" || true)" = "$archive" ] && [ -s "$current" ]; then
     exit 0
 fi
 
-work=$(mktemp -d "$directory/.dbip-update.XXXXXX")
-trap 'rm -f "$work/$archive" "$work/config.json" "$work/current"; rmdir "$work"' EXIT
-python3 - "$config" "$work/config.json" "$work/$archive" <<'PY'
+python3 - "$config" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-source, candidate, archive = map(Path, sys.argv[1:])
-config = json.loads(source.read_text())
-geo = config.get("geo", {})
+geo = json.loads(Path(sys.argv[1]).read_text()).get("geo", {})
 if geo.get("format") != "dbip" or geo.get("mode") not in ("allow", "deny"):
     raise SystemExit("DB-IP updates require an enabled DB-IP country policy")
-# Validate this download independently so a first run can seed either feed first.
-candidate.write_text(json.dumps({"geo": {**geo, "database": str(archive)}}))
 PY
-curl --fail --silent --show-error --location --retry 2 --max-time 120 \
-    "https://download.db-ip.com/free/$archive" -o "$work/$archive"
-gzip -t "$work/$archive"
-/usr/local/sbin/mojatinysec -c "$work/config.json" check
+
+work=$(mktemp -d "$directory/.dbip-update.XXXXXX")
+trap 'rm -f "$work/$archive" "$work/current"; rmdir "$work"' EXIT
+download_limit=134217728
+(
+    # Older curl versions need a file-size limit for responses of unknown length.
+    blocks=$((download_limit / 512))
+    inherited_limit=$(ulimit -f)
+    if [ "$inherited_limit" = unlimited ] || [ "$inherited_limit" -gt "$blocks" ]; then
+        ulimit -f "$blocks"
+    fi
+    exec curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --retry 2 --max-time 120 --max-filesize "$download_limit" \
+        "https://download.db-ip.com/free/$archive" -o "$work/$archive"
+)
+/usr/local/sbin/mojatinysec -c "$config" check-feed geo "$work/$archive" "$@"
+checksum=$(sha256sum < "$work/$archive")
 
 chmod 0640 "$work/$archive"
 mv -fT "$work/$archive" "$directory/$archive"
 ln -s "$archive" "$work/current"
 mv -fT "$work/current" "$current"
-printf 'Published DB-IP Country Lite %s\n' "$release"
+printf 'Published DB-IP Country Lite %s with source SHA-256 %s\n' "$release" "${checksum%% *}"
