@@ -87,6 +87,10 @@ sudo mojatinysec explain 192.0.2.20
 
 Use `sudo mojatinysec confirm` to keep the change or `sudo mojatinysec rollback` to restore the previous policy immediately. An unconfirmed trial rolls back when it expires. Substitute a real client IP for the documentation address in the example.
 
+To protect remote management access during a policy change, use `ssh-trial` from your management machine. It confirms the candidate through a fresh authenticated SSH connection. [SSH trial](docs/operations.md#confirm-through-a-fresh-ssh-connection)
+
+For HTTPS diagnostics, `mojatinysec tls-check HOST` verifies the certificate and shows the negotiated TLS group separately from the leaf certificate key. [TLS checks](docs/operations.md#check-a-tls-certificate-and-the-negotiated-group)
+
 ## Where it fits
 
 MojaTinySec is designed for services with a known network audience, such as a staging deployment, a region-specific site, or an API called by known datacenter networks. Country rules can reduce scanning noise from traffic outside that audience. Use explicit CIDRs where you know the source networks and keep application authentication in place.

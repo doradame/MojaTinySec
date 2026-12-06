@@ -156,6 +156,33 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(json.loads(self.installed.read_text()), self.proposed)
         self.assertFalse((self.root / "trial.json").exists())
 
+    def test_guarded_trial_requires_its_own_confirmation_id(self):
+        runtime = self.runtime()
+        with patch("mojatinysec.firewall_exists", return_value=False), patch(
+                "mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft"):
+            trial = runtime.command({"action": "ssh-trial", "candidate": self.proposed, "seconds": 60})
+            with self.assertRaisesRegex(ValueError, "does not match the active trial"):
+                runtime.command({"action": "confirm"})
+            with self.assertRaisesRegex(ValueError, "does not match the active trial"):
+                runtime.command({"action": "confirm", "trial_id": "0" * 32})
+            self.assertEqual(json.loads(self.installed.read_text()), self.base)
+            result = runtime.command({"action": "confirm", "trial_id": trial["trial_id"]})
+        self.assertEqual(result["event"], "trial_confirmed")
+        self.assertEqual(json.loads(self.installed.read_text()), self.proposed)
+        self.assertEqual(runtime.audit.emit.call_args.kwargs["confirmation"], "ssh")
+
+    def test_guarded_trial_keeps_the_existing_rollback(self):
+        runtime = self.runtime()
+        with patch("mojatinysec.firewall_exists", side_effect=[False, True]), patch(
+                "mojatinysec.firewall_snapshot", return_value=None), patch("mojatinysec.nft") as nft:
+            trial = runtime.command({"action": "ssh-trial", "candidate": self.proposed, "seconds": 30})
+            with patch.object(mojatinysec.time, "monotonic", return_value=runtime.trial.deadline + 1):
+                with self.assertRaisesRegex(ValueError, "trial expired"):
+                    runtime.command({"action": "confirm", "trial_id": trial["trial_id"]})
+            self.assertEqual(runtime.command({"action": "rollback"})["event"], "trial_rolled_back")
+            nft.assert_called_with("delete", "table", *mojatinysec.TABLE.split())
+        self.assertEqual(json.loads(self.installed.read_text()), self.base)
+
     def test_trial_rollback_restores_the_installed_fleet_voting_policy(self):
         credentials = self.root / "fleet.json"
         credentials.write_text(json.dumps({"url": "https://fleet.example.test", "token": "a" * 43}))

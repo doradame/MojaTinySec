@@ -11,12 +11,14 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec check` | Validate configuration and load configured data files. |
 | `mojatinysec update-reputation PROVIDER` | Validate and publish `reportedip`, `spamhaus-drop`, or `crowdsec` to its configured path. |
 | `mojatinysec doctor` | Validate configured feed data, local interfaces, and log access. In `enforce`, also validate the nftables transaction without applying it. |
+| `mojatinysec tls-check HOST` | Verify an endpoint certificate and report the leaf key and the TLS group negotiated by the check. |
 | `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
 | `mojatinysec status` | Check the loaded policy's rule IDs and show live packet counters. Use `--json` for scripts or `--full` for the nftables table and set contents. |
 | `mojatinysec explain IP` | Show configured scope, recorded active scope, kernel decision, and matching audit history when accessible. |
 | `mojatinysec replay SOURCE < log` | Simulate log-triggered rules for one named source on chronologically ordered input. |
 | `mojatinysec preview CANDIDATE` | Compare the configured policy and the candidate using recent log samples. |
 | `mojatinysec trial CANDIDATE` | Preflight and temporarily apply an enforcement policy through the running systemd service. |
+| `mojatinysec ssh-trial HOST CANDIDATE` | Start a remote trial from a management client and confirm it through a fresh authenticated SSH connection. |
 | `mojatinysec confirm` | Save an active trial candidate as the installed policy. |
 | `mojatinysec rollback` | End an active trial and restore the previous policy immediately. |
 | `mojatinysec unban IP` | Remove a temporary IPv4 ban or the IPv6 `/64` ban containing the address. Clears the saved ban and its decision cooldown. Use `--trial` for the trial set. |
@@ -79,6 +81,35 @@ On a host that uses a full nftables replacement, include the output of `mojatiny
 Keep edits in the candidate file until confirmation. MojaTinySec retains bans already in its regular sets. Bans generated during a trial use separate sets and are removed at confirmation or rollback. The installed configuration is written atomically on confirmation.
 
 When a trial keeps an existing feed source and selection, the configured feed change limits apply to its data. A different feed path, country selection, or CSV score threshold is evaluated as part of the proposed policy. If a feed file changes during a trial, confirmation waits until the running service successfully reloads the current file. Check the journal for a rejected update, restore the last valid file or stage a validated replacement, then retry confirmation while the trial is active. [Feed change budgets](configuration.md#reputation)
+
+### Confirm through a fresh SSH connection
+
+Run the command **from your management machine**, using the same SSH hostname or alias you normally use for the VPS. The target needs a running MojaTinySec service and CLI that support protected SSH trials, an absolute path to the candidate on the target, and either a root SSH login or permission to run the installed command with `sudo -n`. The management machine needs OpenSSH, a trusted host key for that destination, and SSH credentials that work without prompts, such as a key available through your SSH agent.
+
+```sh
+python3 mojatinysec.py ssh-trial my-vps /etc/mojatinysec/proposed.json --seconds 120
+```
+
+The first SSH connection starts the timed trial. Check your other required listeners while the trial is active. Answer `y` to request confirmation. The command then opens a second SSH connection with multiplexing disabled and asks the service to confirm that specific trial. `--yes` authorizes confirmation as soon as the second login succeeds. Use it for automation when SSH is the required external check.
+
+If the login fails or you decline confirmation, the existing timer restores the previous policy. You can also use `mojatinysec rollback` from an authorized console. The service requires the matching trial ID for confirmation, so a plain `confirm` cannot complete a protected trial. If the second connection loses the confirmation reply, verify the journal or installed configuration after access returns. The server may have completed the confirmation before the connection closed.
+
+### Check a TLS certificate and the negotiated group
+
+Run the check from the network whose path you want to test. It uses the OpenSSL command-line client with its current trust store and verifies the server name or IP. Add `--ca-file` for an internal CA. The check opens a TLS connection and sends no application request.
+
+```sh
+mojatinysec tls-check admin.example.net
+mojatinysec tls-check internal.example.net --port 8443 --ca-file /path/to/ca.pem --json
+```
+
+Check the result in this order.
+
+1. **Certificate verification.** Fix an untrusted chain, name mismatch or expired certificate at the TLS endpoint. A valid certificate nearing expiry produces a renewal advisory. Verification failure exits with status 1.
+2. **Session key exchange.** `X25519MLKEM768` and `SecP256r1MLKEM768` are examples of hybrid TLS 1.3 groups. If confidentiality must survive for years and the test negotiates a classical group, consider enabling a hybrid group at the terminating proxy and retest from representative clients. A result of `unknown` means the diagnostic cannot classify the negotiated group from this OpenSSL version's output. [Hybrid TLS 1.3 groups](https://www.rfc-editor.org/rfc/rfc10024.html)
+3. **Certificate authentication.** A leaf key on P-256 remains classical even when the handshake uses a hybrid group. The result also reports the leaf's issuer signature algorithm. For post-quantum authentication, assess the entire certificate chain and the clients that must trust it. [ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
+
+The negotiated group describes the tested connection. A CDN, load balancer or HTTPS proxy can terminate TLS and establish a separate connection to your origin. Test each TLS leg relevant to your deployment.
 
 ## Read the audit output
 
