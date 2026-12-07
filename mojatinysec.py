@@ -2252,6 +2252,7 @@ class Trial:
     data: Data
     deadline: float
     expires_at: float
+    confirmation_id: str | None = None
 
 
 def fleet_inventory(config, trial=False):
@@ -2609,8 +2610,9 @@ class Runtime:
         action = request["action"]
         if action == "verification-status":
             return {"verification_revision": self.verification_revision if self.running else None}
-        if action == "trial":
-            return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600))
+        if action in ("trial", "ssh-trial"):
+            return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600),
+                                    guarded=action == "ssh-trial")
         if action == "unban":
             ip = address(request["ip"])
             trial = request["trial"]
@@ -2627,11 +2629,14 @@ class Runtime:
             raise ValueError("unknown control action")
         if not self.trial:
             raise ValueError("no active trial")
-        if action == "confirm" and time.monotonic() >= self.trial.deadline:
-            raise ValueError("trial expired")
+        if action == "confirm":
+            if time.monotonic() >= self.trial.deadline:
+                raise ValueError("trial expired")
+            if request.get("trial_id") != self.trial.confirmation_id:
+                raise ValueError("confirmation does not match the active trial. Use the original ssh-trial command session")
         return self.finish_trial(action == "confirm", "operator")
 
-    def begin_trial(self, candidate, seconds):
+    def begin_trial(self, candidate, seconds, *, guarded=False):
         marker = RUN_DIR / "trial.json"
         if self.trial or marker.exists():
             raise ValueError("a trial is already active")
@@ -2657,7 +2662,8 @@ class Runtime:
                  "feed_elements": {name: list(entries) for family in (4, 6)
                                    for name, entries in self.data.feed_entries(baseline, family)}}
         atomic_json(marker, state)
-        trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds)
+        confirmation_id = fleet.secrets.token_hex(16) if guarded else None
+        trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds, confirmation_id)
         self.trial = trial
         if self.fleet_probe:
             self.fleet_probe.set_vote_policy(True)
@@ -2670,8 +2676,10 @@ class Runtime:
         except (OSError, ValueError, subprocess.SubprocessError):
             self.finish_trial(False, "activation_failed")
             raise
-        self.audit.emit("trial_started", expires_at=trial.expires_at, seconds=seconds)
-        return {"trial_expires_at": trial.expires_at, "scope": scope_report(candidate)}
+        self.audit.emit("trial_started", expires_at=trial.expires_at, seconds=seconds,
+                        **({"confirmation": "ssh"} if guarded else {}))
+        return {"trial_expires_at": trial.expires_at, "scope": scope_report(candidate),
+                **({"trial_id": confirmation_id} if guarded else {})}
 
     def trial_check(self, candidate, data):
         return doctor(candidate, data, self.audit)
@@ -2711,7 +2719,8 @@ class Runtime:
         self.pending_count.clear()
         self.write_active_state()
         action = "trial_confirmed" if confirm else "trial_rolled_back"
-        self.audit.emit(action, reason=reason)
+        self.audit.emit(action, reason=reason,
+                        **({"confirmation": "ssh"} if confirm and trial.confirmation_id is not None else {}))
         return {"event": action}
 
     def expire_trial(self, now):
@@ -4406,6 +4415,159 @@ def http_guard_command(args, audit):
     return 0
 
 
+def ssh_trial_request(destination, *arguments, timeout):
+    command = shlex.join(("/usr/local/sbin/mojatinysec", *arguments))
+    remote = f'if [ "$(id -u)" = 0 ]; then exec {command}; else exec sudo -n {command}; fi'
+    # Open a fresh authenticated transport even when the operator uses SSH multiplexing.
+    result = subprocess.run(["ssh", "-T", "-S", "none", "-o", "ControlMaster=no", "-o", "BatchMode=yes",
+                             "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5",
+                             "-o", "ClearAllForwardings=yes", "--", destination, remote],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[:600]
+        raise OSError(detail or f"SSH exited with status {result.returncode}")
+    try:
+        reply = json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("expected a JSON reply from the remote MojaTinySec command") from None
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        raise ValueError("remote MojaTinySec did not acknowledge the command")
+    return reply
+
+
+def ssh_policy_trial(args):
+    seconds = integer(args.seconds, 10, 3600)
+    if not args.yes and not sys.stdin.isatty():
+        raise ValueError("run ssh-trial in a terminal or use --yes to authorize confirmation before starting")
+    try:
+        result = ssh_trial_request(args.destination, "trial", "--guard-ssh", "--seconds", str(seconds),
+                                   str(args.candidate), timeout=85)
+        trial_id = result.get("trial_id")
+        if not isinstance(trial_id, str) or not re.fullmatch(r"[a-f0-9]{32}", trial_id):
+            raise ValueError("remote service did not return a guarded trial ID")
+        deadline = datetime.fromtimestamp(result["trial_expires_at"], timezone.utc)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Could not verify the SSH trial start. Any unconfirmed trial will roll back at expiry. "
+                         f"{error_text(error)}") from None
+    print(f"Trial active on {args.destination} until {deadline:%Y-%m-%d %H:%M:%S UTC}.", flush=True)
+    if not args.yes and input("Keep this policy if a fresh SSH login succeeds? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("Trial left unconfirmed. The service will roll it back at expiry.")
+        return 0
+    try:
+        result = ssh_trial_request(args.destination, "confirm", "--trial-id", trial_id, timeout=85)
+        if result.get("event") != "trial_confirmed":
+            raise ValueError("remote service did not acknowledge trial confirmation")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Could not verify confirmation over a fresh SSH connection. "
+                         f"Check the target journal when access returns. An unconfirmed trial rolls back at expiry. "
+                         f"{error_text(error)}") from None
+    print(f"Policy confirmed on {args.destination} over a fresh SSH connection.")
+    return 0
+
+
+def openssl_field(output, pattern):
+    match = re.search(pattern, output, re.MULTILINE | re.IGNORECASE)
+    return match[1].strip() if match else None
+
+
+def check_tls_endpoint(host, port, ca_file):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        hostname = host.rstrip(".").encode("idna").decode("ascii")
+        label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+        if len(hostname) > 253 or not re.fullmatch(rf"{label}(?:\.{label})*", hostname, re.IGNORECASE):
+            raise ValueError("use a hostname or IP address without a scheme, port, or path") from None
+        endpoint = f"{hostname}:{port}"
+        identity = ["-servername", hostname, "-verify_hostname", hostname]
+    else:
+        endpoint = f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+        identity = ["-verify_ip", str(ip).split("%", 1)[0]]
+    try:
+        handshake = subprocess.run(["openssl", "s_client", "-connect", endpoint, *identity,
+                                    "-verify_return_error", "-showcerts", "-no_ign_eof",
+                                    *(["-CAfile", str(ca_file)] if ca_file else [])], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, errors="replace", timeout=12,
+                                   env={**os.environ, "LC_ALL": "C"})
+    except FileNotFoundError:
+        raise ValueError("tls-check requires the OpenSSL command-line client") from None
+    if handshake.returncode:
+        detail = openssl_field(handshake.stderr, r"^verify error:(.+)$") or handshake.stderr.strip()[:400]
+        raise ValueError(f"TLS handshake or certificate verification failed. {detail}")
+    pem = re.search(r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----", handshake.stdout)
+    if pem is None or openssl_field(handshake.stdout, r"^[ \t]*Verify return code:\s*(\d+)") != "0":
+        raise ValueError("OpenSSL did not return a verified peer certificate")
+    leaf = subprocess.run(["openssl", "x509", "-noout", "-enddate", "-text"], input=pem[0] + "\n",
+                          capture_output=True, text=True, errors="replace", check=True, timeout=5,
+                          env={**os.environ, "LC_ALL": "C"}).stdout
+    key = openssl_field(leaf, r"^\s*Public Key Algorithm:\s*(.+)$")
+    curve = openssl_field(leaf, r"^\s*NIST CURVE:\s*(.+)$") or openssl_field(leaf, r"^\s*ASN1 OID:\s*(.+)$")
+    if curve in ("prime256v1", "secp256r1"):
+        curve = "P-256"
+    expires = openssl_field(leaf, r"^notAfter=(.+)$")
+    if not key or not expires:
+        raise ValueError("OpenSSL did not report the leaf certificate key and expiry")
+    expiry = ssl.cert_time_to_seconds(expires)
+    version = (openssl_field(handshake.stdout, r"^[ \t]*Protocol\s*:\s*(TLSv[\d.]+)")
+               or openssl_field(handshake.stdout, r"^New,\s*(TLSv[\d.]+)"))
+    group = openssl_field(handshake.stdout, r"^[ \t]*Negotiated TLS1\.3 group:\s*(\S+)")
+    if group is None:
+        group = openssl_field(handshake.stdout, r"^[ \t]*(?:Server|Peer) Temp Key:\s*(?:ECDH,\s*)?([^,\s]+)")
+    if (group or "").upper() in {"X25519MLKEM768", "SECP256R1MLKEM768", "SECP384R1MLKEM1024"}:
+        exchange = "hybrid"
+    elif re.fullmatch(r"MLKEM(?:512|768|1024)", group or "", re.IGNORECASE):
+        exchange = "post-quantum"
+    elif (group or "").lower() in {"x25519", "x448", "prime256v1", "secp256r1", "secp384r1", "secp521r1", "dh"}:
+        exchange = "classical"
+    else:
+        exchange = "unknown"
+    key_type = key.lower()
+    if key_type in {"id-ecpublickey", "rsaencryption", "rsassapss", "ed25519", "ed448", "dsaencryption"}:
+        leaf_auth = "classical"
+    elif re.match(r"(?:id-)?(?:ml-dsa|mldsa|slh-dsa|slhdsa)[-0-9]", key_type):
+        leaf_auth = "post-quantum"
+    else:
+        leaf_auth = "unknown"
+    guidance = []
+    if exchange == "classical":
+        guidance.append("For traffic that must stay confidential for years, consider a TLS 1.3 hybrid group at the proxy and retest from your actual clients.")
+    if exchange == "unknown":
+        guidance.append("This OpenSSL client could not classify the negotiated key exchange. Check from a client that reports the negotiated group.")
+    if leaf_auth == "classical":
+        label = curve or key
+        guidance.append(f"The leaf key uses classical authentication ({label}). Post-quantum authentication depends on the entire certificate chain and client support.")
+    days = max(0, int((expiry - time.time()) // 86400))
+    if days < 30:
+        guidance.append(f"The leaf certificate expires in {days} full days. Check renewal at the TLS endpoint.")
+    return {"host": host, "port": port, "verified": True, "protocol": version,
+            "key_exchange": {"group": group, "kind": exchange},
+            "certificate": {"public_key": key, "curve": curve, "authentication": leaf_auth,
+                            "issuer_signature": openssl_field(leaf, r"^\s*Signature Algorithm:\s*(.+)$"),
+                            "expires_at": datetime.fromtimestamp(expiry, timezone.utc).isoformat(),
+                            "days_until_expiry": days}, "guidance": guidance}
+
+
+def tls_check_command(args):
+    try:
+        report = check_tls_endpoint(args.host, integer(args.port, 1, 65535), args.ca_file)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        report = {"host": args.host, "port": args.port, "verified": False, "error": error_text(error)}
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif report["verified"]:
+        exchange, cert = report["key_exchange"], report["certificate"]
+        print(f"Certificate verified for {args.host} on port {args.port}. Expires {cert['expires_at']}.")
+        print(f"TLS key exchange  {report['protocol'] or 'unknown'} · {exchange['group'] or 'unknown'} ({exchange['kind']})")
+        print(f"Leaf key  {cert['curve'] or cert['public_key']} ({cert['authentication']})")
+        if cert["issuer_signature"]:
+            print(f"Leaf issuer signature  {cert['issuer_signature']}")
+        for item in report["guidance"]:
+            print(item)
+    else:
+        print(report["error"], file=sys.stderr)
+    return int(not report["verified"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"MojaTinySec {fleet.VERSION}")
@@ -4421,6 +4583,11 @@ def main():
     feed_check.add_argument("--approve-large-change", action="store_true", help="approve a change beyond local update limits")
     feed_check.add_argument("--report", action="store_true", help="show the change and local allowlist overlap as JSON")
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
+    tls_check = commands.add_parser("tls-check", help="verify a TLS certificate and report the negotiated key exchange")
+    tls_check.add_argument("host", help="hostname or literal IP of the endpoint")
+    tls_check.add_argument("--port", type=int, default=443)
+    tls_check.add_argument("--ca-file", type=Path, help="use a custom PEM trust store")
+    tls_check.add_argument("--json", action="store_true", help="print the endpoint report as JSON")
     update_cmd = commands.add_parser("update-reputation", help="download and validate a configured reputation feed")
     update_cmd.add_argument("provider", choices=("reportedip", "spamhaus-drop", "crowdsec"))
     update_cmd.add_argument("--if-configured", action="store_true", help="skip a feed absent from the configuration")
@@ -4450,7 +4617,14 @@ def main():
     trial_cmd = commands.add_parser("trial", help="temporarily apply an enforcement policy")
     trial_cmd.add_argument("candidate")
     trial_cmd.add_argument("--seconds", type=int, default=300)
-    commands.add_parser("confirm", help="persist the active trial policy")
+    trial_cmd.add_argument("--guard-ssh", action="store_true", help=argparse.SUPPRESS)
+    confirm_cmd = commands.add_parser("confirm", help="persist the active trial policy")
+    confirm_cmd.add_argument("--trial-id", help=argparse.SUPPRESS)
+    ssh_trial = commands.add_parser("ssh-trial", help="confirm a trial only over a fresh authenticated SSH connection")
+    ssh_trial.add_argument("destination", help="SSH host or alias from the management machine")
+    ssh_trial.add_argument("candidate", type=absolute, help="absolute candidate path on the remote host")
+    ssh_trial.add_argument("--seconds", type=int, default=120, help="trial duration in seconds (default: 120)")
+    ssh_trial.add_argument("--yes", action="store_true", help="confirm automatically if the new SSH connection succeeds")
     commands.add_parser("rollback", help="end an active trial immediately")
     commands.add_parser("recover-trial", help="restore an interrupted trial after the service stops")
     setup_cmd = commands.add_parser("setup", help="discover listeners and build a configuration interactively")
@@ -4468,6 +4642,10 @@ def main():
     args = parser.parse_args()
     audit = Audit({})
     try:
+        if args.command == "ssh-trial":
+            return ssh_policy_trial(args)
+        if args.command == "tls-check":
+            return tls_check_command(args)
         if args.command == "fleet":
             if args.fleet_action not in ("join", "vote-keygen"):
                 audit = fleet_audit(args)
@@ -4516,8 +4694,10 @@ def main():
                 raise ValueError("trial commands control the installed MojaTinySec systemd service")
             if args.command == "trial":
                 candidate = Config(args.candidate)
-                control_request(action="trial", candidate=candidate.raw,
+                control_request(action="ssh-trial" if args.guard_ssh else "trial", candidate=candidate.raw,
                                 seconds=integer(args.seconds, 10, 3600))
+            elif args.command == "confirm" and args.trial_id is not None:
+                control_request(action="confirm", trial_id=args.trial_id)
             else:
                 control_request(action=args.command)
             return 0

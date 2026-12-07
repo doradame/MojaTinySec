@@ -17,6 +17,8 @@ If a running session does not show the skill yet, start a new session from the c
 - “Inspect this Debian VPS and prepare an observation config for the Caddy container. Protect the public web ports and leave SSH outside the scope.”
 - “Install MojaTinySec on this Ubuntu VPS and start it in observation mode. My Nginx container publishes HTTPS on host port 8443.”
 - “Prepare and preview an enforcement candidate for my staging listener. Leave the installed policy running.”
+- “Trial this candidate from my management machine. Check that I can still authenticate over a fresh SSH connection before confirming the change.”
+- “Check the certificate for `admin.example.net:8443` from my management network. Show its expiry and explain the leaf key and negotiated TLS group separately.”
 - “Set up ReportedIP and Spamhaus DROP in observation mode. Check the scheduled updates for both.”
 - “Set up a Fleet Guard coordinator on this VPS with Authelia and Resend for the admin dashboard. Use my chosen bind IP, HTTPS port, and hostnames. Tell me where to enter the Resend key locally.”
 - “Check for MojaTinySec and Fleet Guard updates on this VPS. Install any available updates using my current deployment settings, verify both services where present, and show me how to try the new features.”
