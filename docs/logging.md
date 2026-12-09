@@ -19,7 +19,22 @@ Create the log directory and grant the HTTP server permission to write there. Ve
 
 If the proxy runs in Docker, bind-mount the **directory** holding the access log. For example, mount `/var/log/mojatinysec/site-a` on the host at `/var/log/mojatinysec` in the container, then configure the host source path as `/var/log/mojatinysec/site-a/access.jsonl`. Configure file ownership for the UID used by the container.
 
-For Apache and Nginx, use rotation that renames the old file and asks the proxy to reopen its logs. MojaTinySec follows the old file to EOF and then opens its replacement. On startup it follows new entries in existing files. Use `replay` or `preview` to inspect historical records. Backlogged files are drained in bounded rounds, with each source and the control loop receiving time between rounds. Live processing counts and skips events over five minutes old or over 30 seconds ahead of the host clock. Keep producer and agent clocks synchronized.
+For Apache and Nginx, use rotation that renames the old file and asks the proxy to reopen its logs. The writer needs search permission on the directories leading to the file in its own mount namespace, and permission to reopen the new file. Check the effective worker UID and group, including any container UID mapping. Use a dedicated group or an ACL when possible. A privileged master can create the new file even when an unprivileged worker cannot reach it. [Nginx log rotation](https://nginx.org/en/docs/control.html#logs)
+
+After the first scheduled rotation, send a normal request that the source logs. Check that the **active file grows** and that writes to the previous file stop after in-flight requests complete. For a rotation scheme with a `.1` suffix, run the following command before and after the request, substituting your host log path. Then run `sudo mojatinysec doctor`. If the old file continues to grow, check the proxy's error log and fix the writer's directory and file access before asking it to reopen again.
+
+```sh
+log=/var/log/mojatinysec/site-a/access.jsonl
+stat -c '%n %s %y' "$log" "$log.1"
+```
+
+### Log source watchdog
+
+The watchdog continues to read the previously opened file through a failed reopen and switches back to the active log as the writer recovers. It keeps at most one previous file open per source and continues to check the active path. The watchdog acts on the reader and reports the failure so the operator can fix the writer's permissions or reopen procedure.
+
+After a MojaTinySec restart, the previous file descriptor is gone. For a trusted `.1` rotation scheme, set `rotation_fallback: true` on the source to allow the watchdog to follow future appends to that file when it is at least five seconds newer than the active file. Only enable this if the rotated file and directory have the same trusted writers as the active source. Both files are read through the source's usual parsing, IP trust rules and enforcement scope.
+
+On startup the reader follows new entries. Use `replay` or `preview` to inspect historical records. Backlogged files are drained in bounded rounds, with each source and the control loop receiving time between rounds. Live processing counts and skips events over five minutes old or over 30 seconds ahead of the host clock. Keep producer and agent clocks synchronized.
 
 ## Set the client IP trust boundary
 

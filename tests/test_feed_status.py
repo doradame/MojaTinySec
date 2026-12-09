@@ -731,6 +731,20 @@ class FeedStatusTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(current.read_bytes(), archive.read_bytes())
 
+        # A mail-only host can use the same updater, including its publication budget.
+        settings["scope"] = {"interfaces": ["lo"]}
+        settings["port_policies"] = [{"name": "imaps", "tcp": [993], "geo": settings.pop("geo")}]
+        config.write_text(json.dumps(settings))
+        current.unlink()
+        current.symlink_to(baseline.name)
+        result = subprocess.run(command, capture_output=True, text=True, env=environment)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("geo (imaps) IPv4 update", result.stdout)
+        self.assertEqual(current.readlink(), Path(baseline.name))
+        result = subprocess.run([*command, "--approve-large-change"], capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(current.read_bytes(), archive.read_bytes())
+
     def test_dbip_download_limits_apply_before_feed_approval(self):
         current = self.directory / "dbip-country-lite.csv.gz"
         previous = self.directory / "previous.csv.gz"

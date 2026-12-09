@@ -16,6 +16,7 @@ mojatinysec -c ./examples/config.json check
 | `sources` | `[]` | Define access logs to follow. |
 | `allow` | `[]` | Exempt trusted IPv4 and IPv6 CIDRs from MojaTinySec blocks. |
 | `geo` | Off | Allow or deny selected countries using a local database. |
+| `port_policies` | `[]` | Give selected TCP or UDP ports their own country policy and trusted IP exemptions. |
 | `reputation` | Omitted | Use ReportedIP, Spamhaus DROP, CrowdSec, and an optional local IP CSV. |
 | `refresh_limits` | Omitted | Optional change budgets for managed feed updates and live reloads. |
 | `rules` | `[]` | Match access-log events and issue temporary bans. |
@@ -29,7 +30,36 @@ mojatinysec -c ./examples/config.json check
 | `tcp`, `udp` | Arrays of port numbers from 1 to 65535. For Docker, use the published host port. Add UDP 443 only if you want the policy to cover HTTP/3. |
 | `destinations` | Optional local destination IP addresses. When omitted, all local destinations on the selected interfaces and ports are in scope. When supplied, include each IPv4 or IPv6 destination you want covered. |
 
-Enforcement requires at least one interface and one TCP or UDP port. Publish Lock is the exception for ports: it accepts an empty approval list to deny all forwarded TCP and UDP publications in scope. The scope is shared by all policy types and log sources. A ban triggered by one site affects that IP across all in-scope listeners, including other virtual hosts on the same address and port. TLS server names and HTTP hosts are available in logs for diagnosis. The firewall scope uses network addresses and ports.
+Enforcement requires at least one interface and one TCP or UDP port. Publish Lock accepts an empty approval list to deny all forwarded TCP and UDP publications in scope. The default inbound policy applies to the ports in `scope` that have no dedicated policy. A ban triggered by one site affects that IP across the default policy's listeners, including other virtual hosts on the same address and port. TLS server names and HTTP hosts are available in logs for diagnosis. The firewall scope uses network addresses and ports.
+
+### Independent country policies by port
+
+Set `port_policies` to an array of up to eight named policies. Each entry has a unique `name`, a nonempty `tcp` or `udp` port list, a `geo` object in `allow` or `deny` mode, and an optional `allow` list of trusted CIDRs. Dedicated policies use the ingress interfaces and destination addresses in `scope`. Each protocol and port can belong to one dedicated policy. A dedicated policy can name a port even if it is absent from `scope.tcp` or `scope.udp`.
+
+The dedicated policy applies its own country decision and exemptions. The top-level geographic policy, reputation feeds, temporary log bans, Fleet quarantines, and top-level `allow` apply to the default policy's ports. Docker Publish Lock uses the explicit `scope.tcp` and `scope.udp` approval lists. Include a dedicated port in those lists as well if it should be approved for a matching Docker bridge publication.
+
+Add this field to a config whose default policy covers web traffic. This applies the Italy allowlist to IMAPS. Include TCP 143 only if clients use it.
+
+```json
+{
+  "port_policies": [
+    {
+      "name": "imaps",
+      "tcp": [993],
+      "geo": {
+        "mode": "allow",
+        "countries": ["IT"],
+        "format": "dbip",
+        "database": "/etc/mojatinysec/dbip-country-lite.csv.gz"
+      }
+    }
+  ]
+}
+```
+
+An IMAPS-only host can keep the port lists in `scope` empty and supply the actual ingress interfaces there. For Internet mail delivery on Plesk, leave TCP 25 out of this policy. Mail submission on TCP 465 and 587 and webmail over HTTPS are separate services. Include any trusted VPN egress addresses in the dedicated `allow` list. [Plesk service ports](https://support.plesk.com/hc/en-us/articles/12377821243159-Which-ports-should-be-opened-in-the-firewall-on-a-Plesk-server)
+
+Use the [timed trial](operations.md#compare-trial-confirm) to test from allowed and excluded IPv4 and IPv6 clients. Check the per-policy counters with `status --json` and use `explain IP --port 993` for the live source-IP decision. Use `--protocol udp` for a UDP port. The policy is evaluated on packets and needs no IMAP access-log source.
 
 ## Publish Lock
 
@@ -42,6 +72,15 @@ Approval follows the host protocol and port. Replacing a container on an approve
 ## Sources and event rules
 
 Each source supplies a unique `name`, an absolute file `path`, and a `format` of `apache`, `caddy`, or `json`. File paths must also be unique. Set `ingress` to `direct` (the default) when the client's IP is visible on the incoming connection. Use `proxied` for reporting on visitors behind a trusted upstream proxy. Set `allow_private_clients` to `true` on a direct source only when its private or shared-address clients are known to be real connection sources. Its default is `false`. Follow the [logging guide](logging.md) before enabling enforcement.
+
+| Optional source field | Default | Purpose |
+| --- | --- | --- |
+| `silent_seconds` | `21600` (6 hours) | Warn after this many seconds without a complete line at runtime, and when the active file is older in `doctor`. Range `0` to `2592000`. Use `0` to disable these timed warnings. Checks for empty files and stalled rotation still run. |
+| `writer_uid` | Omitted | Numeric writer UID as seen on the host. Used for the parent-directory mode-bit advisory in `doctor`. Without it, the advisory checks the execute bit for others. |
+| `writer_gid` | Omitted | Numeric writer GID as seen on the host. Requires `writer_uid`. The advisory uses owner bits, then the supplied group, then others, according to the directory ownership. Check supplementary groups, ACLs and container mounts separately. |
+| `rotation_fallback` | `false` | Permit opening the trusted sibling with the `.1` suffix after losing the previous file descriptor. The reader starts at EOF and reads new appends. A fallback file must have the same trust as the active log and its path cannot also be a configured source. |
+
+Use the new fields after upgrading the host components that read the configuration. Existing source definitions work with the defaults.
 
 | Rule field | Behavior |
 | --- | --- |
@@ -87,8 +126,8 @@ For DB-IP on a systemd host, the optional updater and its units check daily for 
 
 1. Install `curl`, the updater as `/usr/local/sbin/mojatinysec-update-dbip` with mode `0755`,
    and the matching service and timer under `/etc/systemd/system/`.
-2. In `/etc/mojatinysec/config.json`, set `geo.format` to `dbip`, choose `geo.mode`
-   and `geo.countries`, and set `geo.database` to
+2. In `/etc/mojatinysec/config.json`, select format `dbip`, choose the mode and countries,
+   and set the GeoIP database for the default policy or a dedicated port policy to
    `/etc/mojatinysec/dbip-country-lite.csv.gz`. Keep the current service running
    while preparing the feed.
 3. Run `sudo systemctl daemon-reload` and
@@ -96,6 +135,8 @@ For DB-IP on a systemd host, the optional updater and its units check daily for 
    GeoIP download independently of any other feeds before publishing it.
 4. Run `sudo mojatinysec doctor`, then start or restart MojaTinySec. Enable
    `mojatinysec-dbip-update.timer` with `sudo systemctl enable --now`.
+
+Upgrade the updater script along with the CLI. The updater validates all DB-IP policies that use its managed database before publishing it. For a manually staged feed, run `mojatinysec check-feed geo /path/to/candidate.csv.gz --port-policy imaps --report` for the dedicated policy.
 
 The bundled DB-IP unit runs without Linux capabilities. It keeps `config.json` read-only and allows publication in `/etc/mojatinysec`. Keep the stock configuration and archive readable by the updater through their normal file ownership and mode. For an existing custom unit, check its effective paths and permissions before adopting the bundled sandbox. [DB-IP service](../examples/systemd/mojatinysec-dbip-update.service)
 
@@ -155,6 +196,13 @@ Both timers run daily. The updaters require HTTPS for downloads and redirects. R
 DROP matches the exact address coverage of the published IPv4 and IPv6 prefixes. Blocking uses explicit addresses and prefixes, independent of their cloud provider or autonomous system. Each address family's snapshot expires 48 hours after its upstream timestamp. Add specific trusted client IPs or CIDRs to `allow` when they need an exemption.
 
 Both feeds apply within the configured ingress scope. Review `would_block` events in `observe` before enforcement. A failed update leaves the previous validated file in place. The daemon checks for replacements about every 30 seconds. For a fleet, distribute the ReportedIP CSV with its attribution and original expiries. When turning off a feed, remove its field and disable its timer after adopting the new configuration.
+
+For a failed scheduled update, inspect the feed's service journal. Compare the upstream dates in its last `reputation_updated` event with the time of the failure. A repeated snapshot inside its validity window is accepted and retains its original expiry. The journal includes the error when a snapshot expires, an HTTPS download fails, a checksum differs during publication, or a change exceeds a local budget. Keep the daily schedule for DROP. [ReportedIP public snapshot](https://github.com/reportedip/reportedip-blacklist) · [Spamhaus DROP download guidance](https://check.spamhaus.org/faqs/do-not-route-or-peer-drop/)
+
+```sh
+sudo journalctl -u mojatinysec-reputation-update@reportedip.service \
+  -u mojatinysec-reputation-update@spamhaus-drop.service --since '3 days ago'
+```
 
 #### CrowdSec
 

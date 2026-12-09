@@ -10,10 +10,10 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec publications` | Compare running containers' host port mappings with the configured approval list. |
 | `mojatinysec check` | Validate configuration and load configured data files. |
 | `mojatinysec update-reputation PROVIDER` | Validate and publish `reportedip`, `spamhaus-drop`, or `crowdsec` to its configured path. |
-| `mojatinysec doctor` | Validate configured feed data, local interfaces, and log access. In `enforce`, also validate the nftables transaction without applying it. |
+| `mojatinysec doctor` | Validate configured feed data, local interfaces, and log access, freshness and rotation. In `enforce`, also validate the nftables transaction without applying it. |
 | `mojatinysec tls-check HOST` | Verify an endpoint certificate and report the leaf key and the TLS group negotiated by the check. |
 | `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
-| `mojatinysec status` | Check the loaded policy's rule IDs and show live packet counters. Use `--json` for scripts or `--full` for the nftables table and set contents. |
+| `mojatinysec status` | Check the loaded policy's rule IDs, live packet counters, and log source health. Use `--json` for scripts or `--full` for the nftables table and set contents. |
 | `mojatinysec explain IP` | Show configured scope, recorded active scope, kernel decision, and matching audit history when accessible. |
 | `mojatinysec replay SOURCE < log` | Simulate log-triggered rules for one named source on chronologically ordered input. |
 | `mojatinysec preview CANDIDATE` | Compare the configured policy and the candidate using recent log samples. |
@@ -143,6 +143,14 @@ The `status --json` field `state` is `active` when the rule expressions and ever
 `set_verifier` reports `running` when the enforcing service confirms that it supplied the current set verification record. A stopped service or one that fails to answer the local status request reports `unavailable`. With rules still loaded, the overall status is then `degraded`. Cached set results remain visible with their check times. During a restart, a record change or a mixed-version upgrade, the result can be `unverified` until the service and record agree.
 
 `policy_mode` is the mode from the last service record. `rules_loaded` reports rules present in MojaTinySec's managed chains. Retained rules keep filtering after a change to `observe`. In that case the status is `degraded`, and an observation-mode systemd service emits `firewall_table_present_in_observe` at startup. Use the explicit [procedure for returning to observation](#upgrade-or-disable-enforcement) when you intend to remove the retained policy.
+
+### Log source health
+
+`status --json` includes a `log_sources` map when the running service can provide it. With process isolation, both the firewall service and policy engine must support reporting and the engine heartbeat must be fresh. Each entry shows its state, the UTC Unix timestamp of the last complete line read, that line's age in seconds, and whether the reader is following a rotated file. The timestamp and age are `null` before the first complete line. Health describes reading activity. Check the `invalid_event` and `stale_event` counters in the journal to diagnose input that arrived but could not be used by policy.
+
+The service emits one `source_silent` warning when a source exceeds its configured silence interval and a `source_resumed` event when a complete line arrives. `source_rotation_stalled` reports a suspected failed reopen even if the reader can still process the old file. `source_rotation_recovered` indicates that writing to the active file has resumed. These events also go to Graylog when configured.
+
+`doctor` warns about empty or stale active files and potential writer access problems. It exits with an error when the uncompressed `.1` file is at least five seconds newer than the active file. During a failure, use the [rotation checks](logging.md#docker-log-paths-and-rotation) from the writer's host or container context.
 
 The service checks the contents and definition of one MojaTinySec set at a time in a read-only background worker. It waits five seconds between checks and allows up to 90 seconds for an nftables set dump. For dumps larger than 256 KiB, a separate local process decodes and compares the data with its own 60-second timeout. The `set_checks` field reports the last check time and result. A set without usable verification data is recorded as `unverified` with a null check time. The main loop discards a result superseded by a policy change or a relevant unban. A detected mismatch stays degraded until the repaired set passes a new check, and a policy reload requires fresh results across the inventory.
 

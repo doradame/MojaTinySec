@@ -74,6 +74,10 @@ MAX_CONTROL = 1048576
 MAX_TRACKED = 50000
 POLL = 0.25
 FOLLOW_CHUNK = 256 * 1024
+SOURCE_SILENT_SECONDS = 6 * 3600
+SOURCE_HEALTH_INTERVAL = 5
+SOURCE_ROTATION_GRACE = 5
+SOURCE_STATES = ("unavailable", "rotation_stalled", "silent", "waiting", "reading")
 REFRESH = 30
 GRAYLOG_DNS_REFRESH = 300
 GRAYLOG_RETRY = 30
@@ -97,6 +101,7 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
 BRIDGE_SELECTOR = re.compile(r"[A-Za-z0-9_.:-]{1,15}\*?")
 DEFAULT_BRIDGES = ("docker0", "br-*")
+MAX_PORT_POLICIES = 8
 
 
 def settings(obj, keys):
@@ -206,6 +211,14 @@ class Source:
     format: str
     ingress: str
     allow_private_clients: bool = False
+    silent_seconds: int = SOURCE_SILENT_SECONDS
+    writer_uid: int | None = None
+    writer_gid: int | None = None
+    rotation_fallback: bool = False
+
+    @property
+    def rotated_path(self):
+        return self.path.with_name(self.path.name + ".1")
 
 
 @dataclass(frozen=True)
@@ -223,12 +236,52 @@ class Rule:
     distinct_paths: bool = False
 
 
+@dataclass(frozen=True)
+class GeoPolicy:
+    mode: str
+    countries: frozenset
+    path: Path | None
+    format: str
+
+    @classmethod
+    def parse(cls, raw):
+        geo = settings(raw, "mode countries database format")
+        mode = choice(geo.get("mode", "off"), "off", "allow", "deny")
+        countries = frozenset(strings(geo.get("countries", []), COUNTRY))
+        format_name = choice(geo.get("format", "geolite2"), "geolite2", "dbip")
+        if mode != "off" and not countries:
+            raise ValueError("geo requires at least one country")
+        return cls(mode, countries, absolute(geo["database"]) if mode != "off" else None, format_name)
+
+    def ranges(self, path=None):
+        read = dbip_blocks if self.format == "dbip" else geo_blocks
+        path = self.path if path is None else path
+        return by_family(read(path, self.countries) if path else [])
+
+
+@dataclass(frozen=True)
+class PortPolicy:
+    name: str
+    slot: int
+    ports: dict
+    allow: tuple
+    geo: GeoPolicy
+
+    def set_prefix(self, kind):
+        return f"{kind}_p{self.slot}_"
+
+
+def parse_ports(raw):
+    return {protocol: tuple(integer(port, 1, 65535) for port in items(raw.get(protocol, [])))
+            for protocol in ("tcp", "udp")}
+
+
 class Config:
     def __init__(self, path=None, *, raw=None):
         if path is not None:
             with open(path, encoding="utf-8") as file:
                 raw = json.load(file)
-        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits")
+        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits port_policies")
         self.raw = config
         refresh = settings(config.get("refresh_limits", {}), "reputation_changes cidr_coverage_percent")
         self.refresh_limits = {name: integer(value, 1, 200000 if name == "reputation_changes" else 1000)
@@ -236,11 +289,33 @@ class Config:
         self.mode = choice(config.get("mode", "observe"), "observe", "enforce")
         scope = settings(config.get("scope", {}), "interfaces tcp udp destinations")
         self.interfaces = strings(scope.get("interfaces", []), INTERFACE)
-        self.ports = {
-            proto: tuple(integer(port, 1, 65535) for port in items(scope.get(proto, [])))
-            for proto in ("tcp", "udp")
-        }
+        self.ports = parse_ports(scope)
         self.destinations = tuple(address(ip) for ip in strings(scope.get("destinations", [])))
+        self.port_policies, assigned = {}, {"tcp": set(), "udp": set()}
+        additional = items(config.get("port_policies", []))
+        if len(additional) > MAX_PORT_POLICIES:
+            raise ValueError(f"configure at most {MAX_PORT_POLICIES} port policies")
+        if additional and not self.interfaces:
+            raise ValueError("port policies require ingress interfaces")
+        for slot, raw_policy in enumerate(additional, 1):
+            entry = settings(raw_policy, "name tcp udp allow geo")
+            name, = strings([entry["name"]], IDENTIFIER)
+            if name in self.port_policies:
+                raise ValueError("port policy names must be unique")
+            ports = parse_ports(entry)
+            if not any(ports.values()):
+                raise ValueError(f"port policy {name} requires TCP or UDP ports")
+            for protocol, values in ports.items():
+                if assigned[protocol].intersection(values) or len(set(values)) != len(values):
+                    raise ValueError(f"overlapping {protocol.upper()} ports in port policies")
+                assigned[protocol].update(values)
+            geo = GeoPolicy.parse(entry["geo"])
+            if geo.mode == "off":
+                raise ValueError(f"port policy {name} requires geo mode allow or deny")
+            allow = tuple(network(block) for block in strings(entry.get("allow", [])))
+            self.port_policies[name] = PortPolicy(name, slot, ports, allow, geo)
+        self.default_ports = {protocol: tuple(port for port in ports if port not in assigned[protocol])
+                              for protocol, ports in self.ports.items()}
         lock = settings(config.get("publish_lock", {}), "enabled bridges")
         self.publish_lock = lock.get("enabled", False)
         if type(self.publish_lock) is not bool:
@@ -248,23 +323,35 @@ class Config:
         self.publish_bridges = strings(lock.get("bridges", list(DEFAULT_BRIDGES)), BRIDGE_SELECTOR)
         if self.publish_lock and (not self.interfaces or not self.publish_bridges):
             raise ValueError("publish_lock requires ingress interfaces and at least one bridge selector")
-        if self.mode == "enforce" and not self.publish_lock and (not self.interfaces or not any(self.ports.values())):
+        if (self.mode == "enforce" and not self.publish_lock
+                and (not self.interfaces or not (any(self.ports.values()) or self.port_policies))):
             raise ValueError("enforce requires interfaces and TCP or UDP ports")
         self.allow = tuple(network(block) for block in strings(config.get("allow", [])))
         self.sources = []
         for item in items(config.get("sources", [])):
-            source = settings(item, "name path format ingress allow_private_clients")
+            source = settings(item, "name path format ingress allow_private_clients silent_seconds writer_uid writer_gid rotation_fallback")
             name = strings([source["name"]], IDENTIFIER)[0]
             private = source.get("allow_private_clients", False)
             if type(private) is not bool:
                 raise ValueError("allow_private_clients must be a boolean")
+            fallback = source.get("rotation_fallback", False)
+            if type(fallback) is not bool:
+                raise ValueError("rotation_fallback must be a boolean")
+            if "writer_gid" in source and "writer_uid" not in source:
+                raise ValueError("writer_gid requires writer_uid")
             self.sources.append(Source(name, absolute(source["path"]),
                                        choice(source["format"], "apache", "caddy", "json"),
                                        choice(source.get("ingress", "direct"), "direct", "proxied"),
-                                       private))
+                                       private, integer(source.get("silent_seconds", SOURCE_SILENT_SECONDS), 0, 30 * 86400),
+                                       **{field: integer(source[field], 0, 2**32 - 2)
+                                          for field in ("writer_uid", "writer_gid") if field in source},
+                                       rotation_fallback=fallback))
         names = {source.name for source in self.sources}
-        if len(names) != len(self.sources) or len({source.path for source in self.sources}) != len(names):
+        paths = {source.path for source in self.sources}
+        if len(names) != len(self.sources) or len(paths) != len(names):
             raise ValueError("source names and paths must be unique")
+        if any(source.rotation_fallback and source.rotated_path in paths for source in self.sources):
+            raise ValueError("a rotation fallback file cannot also be a configured log source")
         self.rules = []
         for item in items(config.get("rules", [])):
             rule = settings(item, "name sources paths prefixes methods statuses event hits window_seconds ban_seconds distinct_paths")
@@ -295,13 +382,9 @@ class Config:
                                    integer(rule.get("ban_seconds", 900), 1, 604800), distinct_paths))
         if len({rule.name for rule in self.rules}) != len(self.rules):
             raise ValueError("rule names must be unique")
-        geo = settings(config.get("geo", {}), "mode countries database format")
-        self.geo_mode = choice(geo.get("mode", "off"), "off", "allow", "deny")
-        self.countries = set(strings(geo.get("countries", []), COUNTRY))
-        self.geo_path = absolute(geo["database"]) if self.geo_mode != "off" else None
-        self.geo_format = choice(geo.get("format", "geolite2"), "geolite2", "dbip")
-        if self.geo_path and not self.countries:
-            raise ValueError("geo requires at least one country")
+        self.geo_policy = GeoPolicy.parse(config.get("geo", {}))
+        self.geo_mode, self.countries = self.geo_policy.mode, self.geo_policy.countries
+        self.geo_path, self.geo_format = self.geo_policy.path, self.geo_policy.format
         rep = settings(config.get("reputation", {}),
                        "file min_score reportedip_file spamhaus_drop_file crowdsec_file log_drops")
         self.reputation = absolute(rep["file"]) if "file" in rep else None
@@ -312,7 +395,7 @@ class Config:
         if not isinstance(self.log_reputation_drops, bool):
             raise ValueError("reputation.log_drops must be a boolean")
         feed_paths = [path for path in self.reputation_paths if path]
-        if len(set(feed_paths)) != len(feed_paths) or self.geo_path in feed_paths:
+        if len(set(feed_paths)) != len(feed_paths) or set(self.geo_paths).intersection(feed_paths):
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
@@ -330,8 +413,13 @@ class Config:
             raise ValueError("fleet.http_guards must list up to eight distinct snippet paths")
         if type(self.fleet_reportedip) is not bool or self.fleet_rules - {rule.name for rule in self.rules}:
             raise ValueError("fleet.reportedip must be boolean and fleet.rules must name existing rules")
-        if self.fleet_mode == "enforce" and (self.mode != "enforce" or not self.interfaces or not any(self.ports.values())):
+        if self.fleet_mode == "enforce" and (self.mode != "enforce" or not self.interfaces or not any(self.default_ports.values())):
             raise ValueError("Fleet Guard enforcement requires an enforced ingress scope")
+
+    @property
+    def geo_paths(self):
+        paths = (self.geo_path, *(policy.geo.path for policy in self.port_policies.values()))
+        return tuple(dict.fromkeys(path for path in paths if path))
 
     @property
     def fleet_kernel(self):
@@ -535,9 +623,18 @@ def element_batches(name, entries):
 
 class Data:
     def __init__(self, config):
-        read_geo = dbip_blocks if config.geo_format == "dbip" else geo_blocks
-        self.geo = by_family(read_geo(config.geo_path, config.countries) if config.geo_path else [])
+        self.geo = config.geo_policy.ranges()
         self.allow = by_family(config.allow)
+        loaded = {(config.geo_path, config.geo_format, config.countries): self.geo}
+        self.port_geo = {}
+        self.port_allow = {}
+        for policy in config.port_policies.values():
+            geo = policy.geo
+            key = geo.path, geo.format, geo.countries
+            if key not in loaded:
+                loaded[key] = geo.ranges()
+            self.port_geo[policy.name] = loaded[key]
+            self.port_allow[policy.name] = by_family(policy.allow)
         self.reputation = reputation_entries(config.reputation, config.min_score)
         self.reportedip = reputation_entries(config.reportedip, REPORTEDIP_MIN_SCORE)
         self.crowdsec = reputation_entries(config.crowdsec, 100)
@@ -545,10 +642,19 @@ class Data:
         self.geo_ranges = {family: range_index(map(network, entries)) for family, entries in self.geo.items()}
         self.drop_ranges = {family: range_index(blocks) for family, (blocks, _) in self.drop.items()}
 
+    @property
+    def geo_range_count(self):
+        return sum(len(entries) for ranges in (self.geo, *self.port_geo.values()) for entries in ranges.values())
+
     def feed_counts(self):
         return {"reputation_ips": len(self.reputation), "reportedip_ips": len(self.reportedip),
                 "spamhaus_drop_prefixes": sum(len(blocks) for blocks, _ in self.drop.values()),
                 "crowdsec_ips": len(self.crowdsec)}
+
+    def port_sets(self, config, family):
+        for name, policy in config.port_policies.items():
+            yield f"{policy.set_prefix('allow')}{family}", self.port_allow[name][family]
+            yield f"{policy.set_prefix('geo')}{family}", self.port_geo[name][family]
 
     def feed_entries(self, config, family):
         yield f"rep{family}", ((str(ip), expiry) for ip, expiry in self.reputation.items() if ip.version == family)
@@ -577,7 +683,7 @@ class Data:
         return None
 
     def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=(),
-                fleet_snapshot=None, replace_sets=()):
+                fleet_snapshot=None, replace_sets=(), previous_port_count=0):
         script = [f"add table {TABLE}"]
         for name, (hook, priority) in CHAINS.items():
             if name in replace_chains:
@@ -590,6 +696,12 @@ class Data:
         now = time.time()
         for family in (4, 6):
             kind = "ipv4_addr" if family == 4 else "ipv6_addr"
+            for slot in range(len(config.port_policies) + 1, previous_port_count + 1):
+                for prefix in ("allow", "geo"):
+                    name = f"{prefix}_p{slot}_{family}"
+                    # The prior policy may already be absent after a firewall reload.
+                    script.append(f"add set {TABLE} {name} {{ type {kind}; flags interval; }}")
+                    script.append(f"delete set {TABLE} {name}")
             for name, flags in (("allow", "flags interval;"), ("geo", "flags interval;"),
                                 ("ban", "flags timeout; size 100000;"),
                                 ("trialban", "flags timeout; size 100000;")):
@@ -609,6 +721,10 @@ class Data:
                     script.extend(element_batches(name, timed_elements(entries, now)))
             script.extend(element_batches(f"allow{family}", self.allow[family]))
             script.extend(element_batches(f"geo{family}", self.geo[family]))
+            for name, entries in self.port_sets(config, family):
+                script.append(f"add set {TABLE} {name} {{ type {kind}; flags interval; }}")
+                script.append(f"flush set {TABLE} {name}")
+                script.extend(element_batches(name, entries))
 
         if config.fleet_kernel:
             for family, kind in ((4, "ipv4_addr"), (6, "ipv6_addr")):
@@ -643,7 +759,16 @@ def ingress_rules(config, trial):
             if not destinations:
                 continue
             scope += f" {nft_family} daddr {{ {destinations} }}"
-        for proto, ports in config.ports.items():
+        for policy in config.port_policies.values():
+            for proto, ports in policy.ports.items():
+                if not ports:
+                    continue
+                ports_set = ", ".join(map(str, sorted(ports)))
+                match = f"add rule {TABLE} ingress {scope} {proto} dport {{ {ports_set} }} {nft_family} saddr"
+                operator = " !=" if policy.geo.mode == "allow" else ""
+                yield f"{match} @{policy.set_prefix('allow')}{family} counter return"
+                yield f"{match}{operator} @{policy.set_prefix('geo')}{family} counter drop"
+        for proto, ports in config.default_ports.items():
             if not ports:
                 continue
             ports_set = ", ".join(map(str, sorted(set(ports))))
@@ -940,6 +1065,11 @@ def validate_data_update(config, previous, candidate, now, *, previous_config=No
         for family in (4, 6):
             if same_geo:
                 check_feed_coverage("geo", family, previous.geo[family], candidate.geo[family], limit)
+            for name, policy in config.port_policies.items():
+                old_policy = previous_config.port_policies.get(name)
+                if old_policy and old_policy.geo == policy.geo:
+                    check_feed_coverage(f"geo ({name})", family, previous.port_geo[name][family],
+                                        candidate.port_geo[name][family], limit)
             if same_drop:
                 old_drop, old_expiry = previous.drop.get(family, ((), 0))
                 new_drop, new_expiry = candidate.drop.get(family, ((), 0))
@@ -1164,17 +1294,17 @@ def firewall_drift(snapshot, expected, fingerprint=None):
     return issues, replace
 
 
-def set_verifier_state(record):
+def runtime_status(record):
     revision = record.get("verification_revision")
     if not isinstance(revision, str):
-        return "unverified"
+        return "unverified", None
     try:
-        reply = exchange_control({"action": "verification-status"}, timeout=1)
+        reply = exchange_control({"action": "verification-status", "log_sources": True}, timeout=1)
     except (OSError, ValueError):
-        return "unavailable"
+        return "unavailable", None
     if isinstance(reply, dict) and reply.get("ok") is True and reply.get("verification_revision") == revision:
-        return "running"
-    return "unverified"
+        return "running", reply.get("log_sources")
+    return "unverified", None
 
 
 def firewall_status():
@@ -1185,10 +1315,17 @@ def firewall_status():
         active = {}
     mode = active.get("mode")
     context = {"policy_mode": mode if mode in ("observe", "enforce") else None, "set_verifier": "unverified"}
+    scope = active.get("scope")
+    port_policies = scope.get("port_policies", []) if isinstance(scope, dict) else []
+    if port_policies:
+        context["port_policies"] = port_policies
     if isinstance(active.get("policy_engine"), dict):
         last_contact = active["policy_engine"].get("last_contact")
         status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
         context["policy_engine"] = {"state": status, "last_contact": last_contact}
+    verifier, sources = runtime_status(active)
+    if isinstance(sources, dict):
+        context["log_sources"] = sources
     try:
         snapshot = firewall_snapshot()
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
@@ -1196,7 +1333,7 @@ def firewall_status():
                 "rule_verification": "unverified", "set_checks": {},
                 "issues": [f"nftables snapshot unavailable: {error_text(error)}"], "counters": [], **context}
     if mode == "enforce":
-        context["set_verifier"] = set_verifier_state(active)
+        context["set_verifier"] = verifier
     if snapshot is None:
         return {"state": "absent", "active": False, "table_present": False, "rules_loaded": False,
                 "issues": [], "counters": [], **context}
@@ -1228,6 +1365,7 @@ def firewall_status():
     if fingerprint and not expected_sets:
         issues.append("set verification inventory unavailable")
     counters = []
+    port_names = {policy["slot"]: policy["name"] for policy in port_policies}
     labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
               "fleet": "Fleet quarantine", "fleetrep": "Fleet ReportedIP",
               "ban": "Temporary ban",
@@ -1244,12 +1382,15 @@ def firewall_status():
         matches = [entry["match"] for entry in expressions if "match" in entry]
         reference = next((match["right"] for match in matches
                           if isinstance(match["right"], str) and match["right"].startswith("@")), "")
-        reference_match = re.fullmatch(r"@([a-z]+)([46])(?:net)?", reference)
+        reference_match = re.fullmatch(r"@([a-z]+)(?:_p([0-9]+)_)?([46])(?:net)?", reference)
         reason = "Publish Lock" if chain == "publish_lock" else "Other"
         family = None
+        policy_name = None
         if reference_match:
-            name, family = reference_match.groups()
+            name, slot, family = reference_match.groups()
             reason = labels.get(name, reason)
+            if slot is not None:
+                policy_name = port_names.get(int(slot))
         protocol = next((match["left"]["payload"]["protocol"] for match in matches
                          if match["left"].get("payload", {}).get("field") == "dport"), None)
         if protocol is None and chain == "publish_lock":
@@ -1257,7 +1398,8 @@ def firewall_status():
                              if match["left"].get("meta", {}).get("key") == "l4proto"), None)
         counters.append({"reason": reason, "family": family, "protocol": protocol,
                          "action": "drop" if any("drop" in entry for entry in expressions) else "return",
-                         "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
+                         "packets": counter["packets"], "bytes": counter["bytes"], "set": reference,
+                         **({"port_policy": policy_name} if policy_name else {})})
     return {"state": state, "active": state == "active", "table_present": True, "rules_loaded": rules_loaded,
             "rule_verification": "expressions" if fingerprint else "identifiers" if expected is not None else "unverified",
             "set_checks": set_checks, "pending_sets": pending_sets,
@@ -1270,6 +1412,11 @@ def print_firewall_status(report):
         print(f"Policy engine: {engine_status['state']}")
     if mode := report.get("policy_mode"):
         print(f"Recorded policy mode: {mode}")
+    for name, source in report.get("log_sources", {}).items():
+        age = source["last_line_age_seconds"]
+        last_line = "waiting for first line" if age is None else f"last line {age}s ago"
+        rotation = ", reading rotated file" if source["following_rotated"] else ""
+        print(f"Log {name}: {source['state']}, {last_line}{rotation}")
     if state == "absent":
         print("MojaTinySec firewall table is absent")
         return
@@ -1286,7 +1433,10 @@ def print_firewall_status(report):
     for entry in counters:
         family = f"IPv{entry['family']}" if entry["family"] else ""
         traffic = " ".join(str(value) for value in (family, entry["protocol"]) if value)
-        print(f"{entry['reason']:<19} {traffic:<10} {entry['action']:<7} "
+        reason = entry["reason"]
+        if name := entry.get("port_policy"):
+            reason += f" ({name})"
+        print(f"{reason:<19} {traffic:<10} {entry['action']:<7} "
               f"{entry['packets']:>12} {entry['bytes']:>14}  {entry['set']}")
 
 
@@ -1295,6 +1445,13 @@ class Audit:
         self.graylog = graylog
         self.hostname = graylog.get("source") or socket.gethostname()
         self.component = component
+        self.journal_stdout = False
+        if stream := os.environ.get("JOURNAL_STREAM"):
+            try:
+                info = os.fstat(1)
+                self.journal_stdout = stream == f"{info.st_dev}:{info.st_ino}"
+            except OSError:
+                pass
         self.outbox = Queue(maxsize=1024) if graylog else None
         self.output_lock = Lock()
         self.forward_lock = Lock()
@@ -1463,8 +1620,9 @@ class Audit:
 
     def local(self, event, level, fields):
         stamp = time.time()
+        prefix = f"<{level}>" if self.journal_stdout else ""
         with self.output_lock:
-            print(json.dumps(dict(timestamp=stamp, event=event, level=level, **fields)), flush=True)
+            print(prefix + json.dumps(dict(timestamp=stamp, event=event, level=level, **fields)), flush=True)
         return stamp
 
 
@@ -1591,71 +1749,49 @@ def limited_lines(file):
             yield b""
 
 
-class Follower:
-    def __init__(self, source):
-        self.source = source
-        self.file = None
-        self.identity = None
+def log_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def newer_rotated_log(source, active):
+    try:
+        rotated = source.rotated_path.lstat()
+    except OSError:
+        return None
+    if (stat.S_ISREG(rotated.st_mode) and log_identity(rotated) != log_identity(active)
+            and rotated.st_size and rotated.st_mtime_ns - active.st_mtime_ns >= SOURCE_ROTATION_GRACE * 10**9):
+        return rotated
+    return None
+
+
+class LogCursor:
+    def __init__(self, path, *, at_end=False, expected=None):
+        # Nonblocking open prevents a misconfigured pipe from stalling every source.
+        self.file = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb", buffering=0)
+        try:
+            self.info = os.fstat(self.file.fileno())
+            self.identity = log_identity(self.info)
+            if not stat.S_ISREG(self.info.st_mode):
+                raise ValueError("source is not a regular file")
+            if expected is not None and self.identity != log_identity(expected):
+                raise ValueError("the rotated log changed during open")
+            if at_end:
+                self.file.seek(0, os.SEEK_END)
+        except BaseException:
+            self.file.close()
+            raise
         self.pending = b""
         self.discard = False
-        self.starting = True
-        self.previous_error = None
-        self.more = False
 
     def close(self):
-        if self.file:
-            self.file.close()
-        self.file = None
-        self.identity = None
+        self.file.close()
+
+    def rewind(self):
         self.pending = b""
         self.discard = False
+        self.file.seek(0)
 
-    def open(self):
-        # Nonblocking open prevents a misconfigured pipe from stalling every source.
-        fd = os.open(self.source.path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb", buffering=0) as probe:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("source is not a regular file")
-            if self.starting:
-                probe.seek(0, os.SEEK_END)
-            self.file = os.fdopen(os.dup(fd), "rb", buffering=0)
-            self.identity = (info.st_dev, info.st_ino)
-        self.starting = False
-
-    def chunks(self):
-        self.more = False
-        if not self.file:
-            self.open()
-        data = self.file.read(FOLLOW_CHUNK)
-        self.more = len(data) == FOLLOW_CHUNK
-        if not data:
-            info = self.source.path.lstat()
-            if (info.st_dev, info.st_ino) != self.identity:
-                self.close()
-                self.open()
-                self.more = info.st_size > 0
-            elif info.st_size < self.file.tell():
-                self.pending = b""
-                self.discard = False
-                self.file.seek(0)
-                self.more = info.st_size > 0
-        return data
-
-    def read(self, audit):
-        try:
-            data = self.chunks()
-        except (OSError, ValueError) as error:
-            if self.previous_error != str(error):
-                audit.emit("source_unavailable", 4, source=self.source.name, detail=str(error))
-                self.previous_error = str(error)
-            self.starting = False
-            return
-        if self.previous_error:
-            audit.emit("source_available", source=self.source.name)
-            self.previous_error = None
-        if not data:
-            return
+    def lines(self, data):
         lines = data.split(b"\n")
         for line in lines[:-1]:
             if self.discard or len(self.pending) + len(line) > MAX_LINE:
@@ -1669,6 +1805,169 @@ class Follower:
             if len(self.pending) > MAX_LINE:
                 self.pending = b""
                 self.discard = True
+
+
+class Follower:
+    def __init__(self, source):
+        self.source = source
+        self.current = None
+        self.retired = None
+        self.starting = True
+        self.previous_error = None
+        self.more = False
+        self.current_has_lines = False
+        self.following_rotated = False
+        self.retired_at = 0
+        self.retired_last_read_at = 0
+        self.watch_at = 0
+        self.started_at = time.monotonic()
+        self.last_line_stamp = None
+        self.last_line_at = None
+        self.silent = False
+        self.rotation_stalled = False
+
+    @property
+    def file(self):
+        return self.current.file if self.current else None
+
+    def close_retired(self):
+        if self.retired is not None:
+            self.retired.close()
+        self.retired = None
+        self.following_rotated = False
+
+    def close(self):
+        self.close_retired()
+        if self.current is not None:
+            self.current.close()
+        self.current = None
+
+    def open(self):
+        self.current = LogCursor(self.source.path, at_end=self.starting)
+        self.starting = False
+
+    def read_current(self, monotonic):
+        if self.current is None:
+            self.open()
+        data = self.current.file.read(FOLLOW_CHUNK)
+        self.more = len(data) == FOLLOW_CHUNK
+        if data:
+            return data
+        info = self.source.path.lstat()
+        if log_identity(info) != self.current.identity:
+            replacement = LogCursor(self.source.path)
+            if replacement.identity == self.current.identity:
+                replacement.close()
+                return data
+            if self.retired and self.retired.identity == replacement.identity:
+                replacement.close()
+                replacement, self.retired = self.retired, None
+            if self.retired is not None and self.following_rotated and not self.current_has_lines:
+                # Another rotation can replace an empty active file while the old writer is still running.
+                self.current.close()
+            else:
+                self.close_retired()
+                self.retired = self.current
+                self.retired_at = self.retired_last_read_at = monotonic
+            self.current = replacement
+            self.current_has_lines = False
+            self.more = replacement.info.st_size > replacement.file.tell()
+        elif info.st_size < self.current.file.tell():
+            self.current.rewind()
+            self.more = info.st_size > 0
+        return data
+
+    def read(self, audit, now=None, monotonic=None):
+        now = time.time() if now is None else now
+        monotonic = time.monotonic() if monotonic is None else monotonic
+        self.more = False
+        try:
+            data = self.read_current(monotonic)
+        except (OSError, ValueError) as error:
+            if self.previous_error != str(error):
+                audit.emit("source_unavailable", 4, source=self.source.name, detail=error_text(error))
+                self.previous_error = str(error)
+            self.starting = False
+            data = b""
+        else:
+            if self.previous_error:
+                audit.emit("source_available", source=self.source.name)
+                self.previous_error = None
+        self.current_has_lines |= b"\n" in data
+        if self.retired is not None:
+            try:
+                previous = self.retired.file.read(FOLLOW_CHUNK)
+            except OSError as error:
+                audit.emit("source_rotated_unavailable", 4, source=self.source.name, detail=error_text(error))
+                self.close_retired()
+            else:
+                if b"\n" in previous:
+                    self.following_rotated = True
+                    self.record_line(audit, now, monotonic)
+                self.more |= len(previous) == FOLLOW_CHUNK
+                if previous:
+                    self.retired_last_read_at = monotonic
+                    yield from self.retired.lines(previous)
+                elif self.current_has_lines and monotonic - self.retired_last_read_at >= SOURCE_ROTATION_GRACE:
+                    self.close_retired()
+        if data:
+            if b"\n" in data:
+                self.record_line(audit, now, monotonic)
+            yield from self.current.lines(data)
+
+    def record_line(self, audit, now, monotonic):
+        self.last_line_stamp, self.last_line_at = int(now), monotonic
+        if self.silent:
+            self.silent = False
+            audit.emit("source_resumed", source=self.source.name)
+
+    def watch(self, audit, monotonic):
+        if monotonic < self.watch_at:
+            return
+        self.watch_at = monotonic + SOURCE_HEALTH_INTERVAL
+        source = self.source
+        try:
+            active = source.path.lstat()
+            rotated = newer_rotated_log(source, active) if stat.S_ISREG(active.st_mode) else None
+        except OSError:
+            rotated = None
+        if (rotated is not None and self.retired is None and source.rotation_fallback
+                and not self.current_has_lines and self.current is not None
+                and self.current.identity == log_identity(active)):
+            try:
+                self.retired = LogCursor(source.rotated_path, at_end=True, expected=rotated)
+            except (OSError, ValueError) as error:
+                if not self.rotation_stalled:
+                    audit.emit("source_rotated_unavailable", 4, source=source.name, detail=error_text(error))
+            else:
+                self.retired_at = self.retired_last_read_at = monotonic
+                self.following_rotated = True
+        stalled = rotated is not None or (self.following_rotated and not self.current_has_lines
+                                           and self.retired_last_read_at - self.retired_at >= SOURCE_ROTATION_GRACE)
+        if stalled and not self.rotation_stalled:
+            self.rotation_stalled = True
+            audit.emit("source_rotation_stalled", 4, source=source.name, path=str(source.path),
+                       following_rotated=self.following_rotated)
+        elif self.rotation_stalled and not stalled and self.current_has_lines:
+            self.rotation_stalled = False
+            audit.emit("source_rotation_recovered", source=source.name, path=str(source.path))
+        age = monotonic - (self.started_at if self.last_line_at is None else self.last_line_at)
+        if source.silent_seconds and age >= source.silent_seconds and not self.silent:
+            self.silent = True
+            audit.emit("source_silent", 4, source=source.name, seconds_without_lines=int(age))
+
+    def status(self, monotonic):
+        age = None if self.last_line_at is None else int(max(0, monotonic - self.last_line_at))
+        if self.previous_error:
+            state = "unavailable"
+        elif self.rotation_stalled:
+            state = "rotation_stalled"
+        elif self.silent:
+            state = "silent"
+        else:
+            state = "waiting" if age is None else "reading"
+        return {"state": state, "last_line_at": self.last_line_stamp,
+                "last_line_age_seconds": age, "following_rotated": self.following_rotated}
 
 
 def parse_event(source, line, counts):
@@ -1687,7 +1986,7 @@ def emit_decision(audit, action, source, event, rule, **fields):
 
 def signature(config):
     versions = []
-    for path in (config.geo_path, *config.reputation_paths):
+    for path in (*config.geo_paths, *config.reputation_paths):
         if path:
             info = path.stat()
             versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
@@ -1984,14 +2283,18 @@ def publish_reputation(config, output, provider, approve):
             check_feed_replacement(config, provider, Path(file.name), approve)
 
 
-def check_feed_replacement(config, provider, candidate, approve, *, report=False):
+def check_feed_replacement(config, provider, candidate, approve, *, report=False, port_policy=None):
+    policy = None
+    if port_policy is not None:
+        policy = config.port_policies.get(port_policy)
+        if provider != "geo" or policy is None:
+            raise ValueError("--port-policy requires geo and a configured port policy name")
     if provider in ("geo", "spamhaus-drop"):
         if provider == "geo":
-            output = config.geo_path
-            reader = dbip_blocks if config.geo_format == "dbip" else geo_blocks
-
-            def read(path):
-                return by_family(reader(path, config.countries))
+            geo = policy.geo if policy else config.geo_policy
+            output, read = geo.path, geo.ranges
+            if policy:
+                provider = f"geo ({policy.name})"
         else:
             output = config.spamhaus_drop
             now = time.time()
@@ -2009,7 +2312,7 @@ def check_feed_replacement(config, provider, candidate, approve, *, report=False
             except FileNotFoundError:
                 prior = {4: (), 6: ()}
             if report:
-                allow = by_family(config.allow)
+                allow = by_family(policy.allow if policy else config.allow)
                 return {f"ipv{family}": {
                     **feed_delta(*coverage_counts(prior[family], updated[family]), limit, percentage=True),
                     "allowlist_overlap": coverage_counts(allow[family], updated[family])[2],
@@ -2123,6 +2426,13 @@ def update_reputation(config, provider, audit, if_configured=False, credentials_
 def scope_report(config):
     report = {"interfaces": config.interfaces, "destinations": list(map(str, config.destinations)),
               "ports": config.ports}
+    if config.port_policies:
+        report["default_policy_ports"] = config.default_ports
+        report["port_policies"] = [
+            {"name": policy.name, "ports": policy.ports, "geo_mode": policy.geo.mode,
+             "countries": sorted(policy.geo.countries), "slot": policy.slot}
+            for policy in config.port_policies.values()
+        ]
     if config.publish_lock:
         report["publish_lock"] = {"enabled": True, "bridges": config.publish_bridges}
     return report
@@ -2136,6 +2446,15 @@ def active_report(config, expiry=None, fingerprint=None):
             "fleet": list(fleet_set_names(config)) if config.fleet_kernel else [],
             "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None,
             "rule_fingerprint": fingerprint}
+
+
+def recorded_port_count():
+    try:
+        record = json.loads((RUN_DIR / "active.json").read_text())
+        policies = record["scope"].get("port_policies", [])
+        return min(len(policies), MAX_PORT_POLICIES) if isinstance(policies, list) else 0
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return 0
 
 
 def recover_trial(audit):
@@ -2236,7 +2555,7 @@ def exchange_control(request, *, timeout=75):
         connection.connect(str(RUN_DIR / "control.sock"))
         connection.sendall(payload)
         with connection.makefile("rb") as response:
-            return json.loads(response.readline(MAX_LINE))
+            return json.loads(response.readline(MAX_CONTROL if request.get("log_sources") is True else MAX_LINE))
 
 
 def control_request(**request):
@@ -2318,6 +2637,8 @@ class Runtime:
 
     def load_policy(self, config, data, restored=(), **options):
         started = time.monotonic()
+        if len(self.config.port_policies) > len(config.port_policies):
+            options["previous_port_count"] = len(self.config.port_policies)
         apply_policy(config, data, restored=restored, **options)
         delay = time.monotonic() - started
         self.feed_write_delay = self.fleet_write_delay = delay
@@ -2376,6 +2697,8 @@ class Runtime:
             yield f"allow{family}", ((value, None) for value in self.data.allow[family])
             if self.config.geo_mode != "off":
                 yield f"geo{family}", ((value, None) for value in self.data.geo[family])
+            for name, entries in self.data.port_sets(self.config, family):
+                yield name, ((value, None) for value in entries)
             yield from self.data.feed_entries(self.config, family)
             if self.config.fleet_kernel:
                 snapshots = self.fleet_applied if self.fleet_applied == self.fleet_snapshot else (None, None)
@@ -2606,10 +2929,16 @@ class Runtime:
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
             self.fleet_probe.set_vote_policy(bool(self.trial), config.fleet_rules)
 
+    def log_source_status(self, monotonic):
+        return {follower.source.name: follower.status(monotonic) for follower in self.followers}
+
     def command(self, request):
         action = request["action"]
         if action == "verification-status":
-            return {"verification_revision": self.verification_revision if self.running else None}
+            result = {"verification_revision": self.verification_revision if self.running else None}
+            if self.running and request.get("log_sources") is True:
+                result["log_sources"] = self.log_source_status(time.monotonic())
+            return result
         if action in ("trial", "ssh-trial"):
             return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600),
                                     guarded=action == "ssh-trial")
@@ -2657,7 +2986,8 @@ class Runtime:
         self.clear_trial_snapshot()
         state = {"active": active_report(baseline, fingerprint=self.rule_fingerprint),
                  "candidate": candidate.raw, "confirmed": active_report(candidate),
-                 "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False)
+                 "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False,
+                                              previous_port_count=len(candidate.port_policies))
                  if self.enforce else None,
                  "feed_elements": {name: list(entries) for family in (4, 6)
                                    for name, entries in self.data.feed_entries(baseline, family)}}
@@ -2760,7 +3090,7 @@ class Runtime:
                 if self.control:
                     self.publish_active_state()
                 self.audit.emit("data_reloaded",
-                                geo_ranges=sum(map(len, candidate.geo.values())),
+                                geo_ranges=candidate.geo_range_count,
                                 **candidate.feed_counts())
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
             self.audit.emit("data_reload_failed", 3, detail=error_text(error))
@@ -2831,7 +3161,7 @@ class Runtime:
         monotonic = time.monotonic()
         for follower in self.followers:
             source = follower.source
-            for line in follower.read(self.audit):
+            for line in follower.read(self.audit, now, monotonic):
                 event = parse_event(source, line, self.counts)
                 if event is None:
                     continue
@@ -2874,6 +3204,7 @@ class Runtime:
                         emit_decision(self.audit, "would_ban", source, event, rule,
                                       ingress=source.ingress, expires_at=now + rule.duration, trial=trial)
                         self.remember(key, monotonic + rule.duration)
+            follower.watch(self.audit, monotonic)
         self.apply_pending()
         return any(follower.more for follower in self.followers)
 
@@ -2955,7 +3286,9 @@ class Runtime:
                     self.audit.emit("ban_snapshot_unavailable", 3, detail=str(error))
                 self.clear_trial_snapshot()
             if self.enforce:
-                self.load_policy(self.config, self.data, restored=self.saved_bans(False))
+                previous = recorded_port_count()
+                options = {"previous_port_count": previous} if previous > len(self.config.port_policies) else {}
+                self.load_policy(self.config, self.data, restored=self.saved_bans(False), **options)
                 self.capture_firewall_rules(self.config)
             if self.enforce or os.environ.get("NOTIFY_SOCKET"):
                 self.control = Control()
@@ -2966,7 +3299,7 @@ class Runtime:
             self.audit.emit("started", mode=self.config.mode, sources=len(self.followers),
                             geo_mode=self.config.geo_mode,
                             publish_lock=self.config.publish_lock,
-                            geo_ranges=sum(map(len, self.data.geo.values())),
+                            geo_ranges=self.data.geo_range_count,
                             **self.data.feed_counts())
             if self.control and not self.enforce:
                 self.report_observation_firewall()
@@ -3026,6 +3359,7 @@ class FirewallRuntime(Runtime):
         self.engine_seen = 0
         self.engine_seen_at = None
         self.engine_report_at = 0
+        self.engine_log_sources = None
         self.engine_generation = fleet.secrets.token_hex(16)
         self.last_engine_unban = None
         self.engine_fleet_budget = self.load_engine_fleet_budget(config)
@@ -3086,6 +3420,33 @@ class FirewallRuntime(Runtime):
     def active_state(self):
         return {**super().active_state(), "policy_engine": {"last_contact": self.engine_seen_at}}
 
+    def log_source_status(self, monotonic):
+        if self.engine_log_sources is None:
+            return None
+        generation, received, sources = self.engine_log_sources
+        if generation != self.engine_generation or monotonic - received > 3 * SOURCE_HEALTH_INTERVAL:
+            return None
+        elapsed = int(monotonic - received)
+        result = {}
+        for name, source in sources.items():
+            age = source["last_line_age_seconds"]
+            result[name] = {**source, "last_line_age_seconds": age + elapsed if age is not None else None}
+        return result
+
+    def record_engine_sources(self, sources):
+        if not isinstance(sources, dict) or sources.keys() != {source.name for source in self.config.sources}:
+            raise ValueError("unexpected log source inventory")
+        for source in sources.values():
+            fields = "state last_line_at last_line_age_seconds following_rotated"
+            settings(source, fields)
+            if (source.get("state") not in SOURCE_STATES or type(source.get("following_rotated")) is not bool
+                    or not all(field in source for field in fields.split())):
+                raise ValueError("invalid log source status")
+            for name in ("last_line_at", "last_line_age_seconds"):
+                if source[name] is not None:
+                    integer(source[name], 0, 2**53 - 1)
+        self.engine_log_sources = self.engine_generation, self.engine_seen, sources
+
     def sync_fleet(self, monotonic):
         if self.fleet_applied is not None or any(self.fleet_snapshot):
             self.update_fleet(self.fleet_snapshot, monotonic)
@@ -3094,16 +3455,20 @@ class FirewallRuntime(Runtime):
         action = request.get("action")
         generation = request.get("generation")
         if action == "policy":
-            settings(request, "action generation")
+            settings(request, "action generation log_sources")
             if time.monotonic() - self.engine_seen > 10:
                 self.audit.emit("policy_engine_connected")
             self.engine_seen = time.monotonic()
             self.engine_seen_at = int(time.time())
+            if generation == self.engine_generation and "log_sources" in request:
+                self.record_engine_sources(request["log_sources"])
+            reply = {"generation": self.engine_generation, "trial": bool(self.trial), "log_sources_supported": True}
             if self.last_engine_unban and generation == self.last_engine_unban[0]:
                 _, target, trial = self.last_engine_unban
-                return {"generation": self.engine_generation, "trial": bool(self.trial), "unban": [target, trial]}
-            return {"generation": self.engine_generation, "trial": bool(self.trial),
-                    **({"config": self.config.raw} if generation != self.engine_generation else {})}
+                return {**reply, "unban": [target, trial]}
+            if generation != self.engine_generation:
+                reply["config"] = self.config.raw
+            return reply
         if generation != self.engine_generation:
             raise ValueError("the policy changed; read the current policy before submitting decisions")
         if action == "trial-unavailable":
@@ -3208,6 +3573,8 @@ class RemoteRuntime(Runtime):
         self.trial = message["trial"]
         self.votes = []
         self.warn_at = 0
+        self.log_sources_supported = message.get("log_sources_supported") is True
+        self.report_sources_at = 0
 
     def report_vote(self, source, event, rule):
         if len(self.votes) == fleet.MAX_SIGNALS:
@@ -3250,9 +3617,16 @@ class RemoteRuntime(Runtime):
                 and message.get("trial") is False)
 
     def policy_update(self):
-        message = self.firewall.request("policy", generation=self.generation)
+        monotonic = time.monotonic()
+        fields = {}
+        if self.log_sources_supported and monotonic >= self.report_sources_at:
+            fields["log_sources"] = self.log_source_status(monotonic)
+            self.report_sources_at = monotonic + SOURCE_HEALTH_INTERVAL
+        message = self.firewall.request("policy", generation=self.generation, **fields)
+        self.log_sources_supported = message.get("log_sources_supported") is True
         if message["generation"] == self.generation:
             return
+        self.report_sources_at = 0
         if "unban" in message:
             target, trial = message["unban"]
             ip = address(target)
@@ -3531,7 +3905,7 @@ def remove_ban(ip, trial, store):
     return target
 
 
-def explain(config, ip):
+def explain(config, ip, port=None, protocol="tcp"):
     report = {"ip": str(ip), "decision": None, "configured": active_report(config)}
     try:
         report["audit"] = recent_audit(ip)
@@ -3549,12 +3923,36 @@ def explain(config, ip):
         if not active or active["mode"] != "enforce":
             report["decision"] = "kernel_scope_unknown"
             return report
-        if active["scope"].get("publish_lock"):
+        scope = active["scope"]
+        if scope.get("publish_lock"):
             report["decision_scope"] = "source_ip_only"
-        destinations = active["scope"]["destinations"]
+        destinations = scope["destinations"]
         if destinations and not any(address(value).version == ip.version for value in destinations):
             report["decision"] = "address_family_out_of_scope"
             return report
+        if port is None and scope.get("port_policies"):
+            report["decision"] = "port_required"
+            return report
+        if port is not None:
+            report.update(port=port, protocol=protocol)
+            for policy in scope.get("port_policies", []):
+                if port not in policy["ports"][protocol]:
+                    continue
+                slot = integer(policy["slot"], 1, MAX_PORT_POLICIES)
+                report["port_policy"] = policy["name"]
+                entry = kernel_member(f"allow_p{slot}_", ip)
+                if entry:
+                    report.update(decision="exempt", kernel_entry=entry)
+                    return report
+                mode = policy["geo_mode"]
+                entry = kernel_member(f"geo_p{slot}_", ip)
+                report["decision"] = "geo_" + mode if bool(entry) == (mode == "deny") else "no_mojatinysec_block"
+                if entry:
+                    report["kernel_entry"] = entry
+                return report
+            if port not in scope.get("default_policy_ports", scope["ports"])[protocol]:
+                report["decision"] = "port_out_of_scope"
+                return report
         for name in ("allow", "geo", "rep", "reported", "drop", "crowdsec", "fleet", "fleetrep", "ban", "trialban"):
             if name == "trialban" and active["trial_expires_at"] is None:
                 continue
@@ -3618,9 +4016,11 @@ def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
         audit.emit("interface_missing", 3, interface=name)
         errors += 1
     for source in config.sources if inspect_sources else ():
+        check_writer_traverse(source, audit)
         follower = Follower(source)
         try:
             follower.open()
+            errors += check_log_freshness(source, follower.current.info, audit, time.time())
             if source.ingress == "direct":
                 file = follower.file
                 file.seek(max(0, file.tell() - 131072))
@@ -3645,6 +4045,43 @@ def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
             errors += 1
     audit.emit("doctor", level=3 if errors else 6, errors=errors, mode=config.mode)
     return int(bool(errors))
+
+
+def check_log_freshness(source, active, audit, now):
+    rotated = newer_rotated_log(source, active)
+    if rotated is not None:
+        audit.emit("source_rotation_stalled", 3, source=source.name, path=str(source.path),
+                   rotated_path=str(source.rotated_path),
+                   detail="The rotated log is newer than the active log. Check writer access and log reopen.")
+        return 1
+    fields = {"source": source.name, "path": str(source.path)}
+    if active.st_size == 0:
+        audit.emit("source_empty", 4, **fields)
+    elif source.silent_seconds and now - active.st_mtime >= source.silent_seconds:
+        audit.emit("source_stale", 4, age_seconds=int(now - active.st_mtime), **fields)
+    return 0
+
+
+def check_writer_traverse(source, audit):
+    directory = source.path.parent
+    try:
+        info = directory.stat()
+    except OSError:
+        return
+    execute = stat.S_IXOTH
+    if source.writer_uid == info.st_uid:
+        execute = stat.S_IXUSR
+    elif source.writer_gid == info.st_gid:
+        execute = stat.S_IXGRP
+    if not info.st_mode & execute:
+        fields = {}
+        if source.writer_uid is not None:
+            fields["writer_uid"] = source.writer_uid
+        if source.writer_gid is not None:
+            fields["writer_gid"] = source.writer_gid
+        audit.emit("source_writer_traverse", 4, source=source.name, directory=str(directory),
+                   detail="Check log directory search permission for the writer after rotation, "
+                          "including its namespace, groups and ACLs.", **fields)
 
 
 WEB_PORTS = {80, 443, 3000, 5000, 8000, 8080, 8443, 8888}
@@ -3975,7 +4412,9 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False, pu
     previous = Config(raw=original_output) if original_output is not None else installed
     raw = previous.raw.copy()
     configured = {(proto, port) for proto, ports in previous.ports.items() for port in ports}
-    choices = sorted(groups.keys() | configured)
+    dedicated = {(proto, port): name for name, policy in previous.port_policies.items()
+                 for proto, ports in policy.ports.items() for port in ports}
+    choices = sorted(groups.keys() | configured | dedicated.keys())
     print("MojaTinySec setup")
     for name, detail in errors.items():
         print(f"  {name}: {detail}")
@@ -3992,6 +4431,8 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False, pu
             labels.append("web candidate")
         if key in configured:
             labels.append("configured")
+        if key in dedicated:
+            labels.append(f"port policy {dedicated[key]}")
         if any(row.management for row in rows):
             labels.append("SSH or management")
         if rows and all(row.loopback for row in rows):
@@ -4582,6 +5023,8 @@ def main():
     feed_check.add_argument("candidate", type=Path)
     feed_check.add_argument("--approve-large-change", action="store_true", help="approve a change beyond local update limits")
     feed_check.add_argument("--report", action="store_true", help="show the change and local allowlist overlap as JSON")
+    feed_check.add_argument("--port-policy", help="check the GeoIP database for a named port policy")
+    feed_check.add_argument("--dbip-target", type=Path, help=argparse.SUPPRESS)
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     tls_check = commands.add_parser("tls-check", help="verify a TLS certificate and report the negotiated key exchange")
     tls_check.add_argument("host", help="hostname or literal IP of the endpoint")
@@ -4598,10 +5041,10 @@ def main():
     run_cmd.add_argument("--engine-user", help="delegate log processing and Fleet to this unprivileged system user")
     engine_cmd = commands.add_parser("engine", help="run the unprivileged policy engine")
     engine_cmd.add_argument("--check", action="store_true", help="verify access to the active policy inputs")
-    status_cmd = commands.add_parser("status", help="show live firewall counters")
+    status_cmd = commands.add_parser("status", help="show live firewall counters and log source health")
     status_formats = status_cmd.add_mutually_exclusive_group()
     status_formats.add_argument("--full", action="store_true", help="dump the full nftables table")
-    status_formats.add_argument("--json", action="store_true", help="emit counters as JSON")
+    status_formats.add_argument("--json", action="store_true", help="emit status as JSON")
     commands.add_parser("clear", help="remove only MojaTinySec's table after stopping the service")
     unban = commands.add_parser("unban", help="remove a temporary ban")
     unban.add_argument("ip")
@@ -4610,6 +5053,8 @@ def main():
     replay_cmd.add_argument("source")
     explain_cmd = commands.add_parser("explain", help="show kernel decisions, scope and audit for one IP")
     explain_cmd.add_argument("ip")
+    explain_cmd.add_argument("--port", type=int, help="evaluate the selected destination port")
+    explain_cmd.add_argument("--protocol", choices=("tcp", "udp"), default="tcp")
     preview_cmd = commands.add_parser("preview", help="compare a proposed policy against recent access logs")
     preview_cmd.add_argument("candidate")
     preview_cmd.add_argument("--minutes", type=int, default=60)
@@ -4705,8 +5150,20 @@ def main():
             return run_policy_engine(args.check)
         config = Config(args.config)
         if args.command == "check-feed":
+            if args.dbip_target:
+                if args.provider != "geo" or args.report or args.port_policy is not None:
+                    raise ValueError("the DB-IP updater requires a GeoIP check without report or port selection")
+                policies = [(None, config.geo_policy)]
+                policies.extend((name, policy.geo) for name, policy in config.port_policies.items())
+                names = [name for name, geo in policies if geo.path == args.dbip_target and geo.format == "dbip"]
+                if not names:
+                    raise ValueError("no enabled DB-IP policy uses the managed database")
+                for name in names:
+                    check_feed_replacement(config, "geo", args.candidate, args.approve_large_change, port_policy=name)
+                audit.emit("feed_candidate_ok", provider="geo", large_change_approved=args.approve_large_change)
+                return 0
             changes = check_feed_replacement(config, args.provider, args.candidate, args.approve_large_change,
-                                             report=args.report)
+                                             report=args.report, port_policy=args.port_policy)
             if args.report:
                 allowed = args.approve_large_change or not any(change["exceeds_limit"] for change in changes.values())
                 print(json.dumps({"provider": args.provider, "allowed": allowed,
@@ -4739,18 +5196,19 @@ def main():
                 raise ValueError(f"unknown source: {args.source}")
             replay(config, source, audit)
         elif args.command == "explain":
-            print(json.dumps(explain(config, address(args.ip)), indent=2))
+            port = integer(args.port, 1, 65535) if args.port is not None else None
+            print(json.dumps(explain(config, address(args.ip), port, args.protocol), indent=2))
         elif args.command == "preview":
             report = preview(config, Config(args.candidate), integer(args.minutes, 1, 1440),
                              integer(args.limit, 0, 1000))
             print(json.dumps(report, indent=2))
         elif args.command == "doctor":
-            if config.geo_path or any(config.reputation_paths):
+            if config.geo_paths or any(config.reputation_paths):
                 print("Doctor: loading policy data. Large GeoIP databases may take a while.",
                       file=sys.stderr, flush=True)
             data = Data(config)
             if config.mode == "enforce":
-                print("Doctor: checking log access, interfaces, and nftables.",
+                print("Doctor: checking log access and freshness, interfaces, and nftables.",
                       file=sys.stderr, flush=True)
             return doctor(config, data, audit)
         elif args.command == "run":
@@ -4779,7 +5237,7 @@ def main():
                 print(data.ruleset(config), end="")
             else:
                 audit.emit("config_ok", mode=config.mode, sources=len(config.sources),
-                           rules=len(config.rules), geo_ranges=sum(map(len, data.geo.values())),
+                           rules=len(config.rules), geo_ranges=data.geo_range_count,
                            **data.feed_counts())
     except (EOFError, KeyboardInterrupt):
         return 130
