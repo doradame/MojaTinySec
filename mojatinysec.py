@@ -74,6 +74,10 @@ MAX_CONTROL = 1048576
 MAX_TRACKED = 50000
 POLL = 0.25
 FOLLOW_CHUNK = 256 * 1024
+SOURCE_SILENT_SECONDS = 6 * 3600
+SOURCE_HEALTH_INTERVAL = 5
+SOURCE_ROTATION_GRACE = 5
+SOURCE_STATES = ("unavailable", "rotation_stalled", "silent", "waiting", "reading")
 REFRESH = 30
 GRAYLOG_DNS_REFRESH = 300
 GRAYLOG_RETRY = 30
@@ -206,6 +210,14 @@ class Source:
     format: str
     ingress: str
     allow_private_clients: bool = False
+    silent_seconds: int = SOURCE_SILENT_SECONDS
+    writer_uid: int | None = None
+    writer_gid: int | None = None
+    rotation_fallback: bool = False
+
+    @property
+    def rotated_path(self):
+        return self.path.with_name(self.path.name + ".1")
 
 
 @dataclass(frozen=True)
@@ -253,18 +265,29 @@ class Config:
         self.allow = tuple(network(block) for block in strings(config.get("allow", [])))
         self.sources = []
         for item in items(config.get("sources", [])):
-            source = settings(item, "name path format ingress allow_private_clients")
+            source = settings(item, "name path format ingress allow_private_clients silent_seconds writer_uid writer_gid rotation_fallback")
             name = strings([source["name"]], IDENTIFIER)[0]
             private = source.get("allow_private_clients", False)
             if type(private) is not bool:
                 raise ValueError("allow_private_clients must be a boolean")
+            fallback = source.get("rotation_fallback", False)
+            if type(fallback) is not bool:
+                raise ValueError("rotation_fallback must be a boolean")
+            if "writer_gid" in source and "writer_uid" not in source:
+                raise ValueError("writer_gid requires writer_uid")
             self.sources.append(Source(name, absolute(source["path"]),
                                        choice(source["format"], "apache", "caddy", "json"),
                                        choice(source.get("ingress", "direct"), "direct", "proxied"),
-                                       private))
+                                       private, integer(source.get("silent_seconds", SOURCE_SILENT_SECONDS), 0, 30 * 86400),
+                                       **{field: integer(source[field], 0, 2**32 - 2)
+                                          for field in ("writer_uid", "writer_gid") if field in source},
+                                       rotation_fallback=fallback))
         names = {source.name for source in self.sources}
-        if len(names) != len(self.sources) or len({source.path for source in self.sources}) != len(names):
+        paths = {source.path for source in self.sources}
+        if len(names) != len(self.sources) or len(paths) != len(names):
             raise ValueError("source names and paths must be unique")
+        if any(source.rotation_fallback and source.rotated_path in paths for source in self.sources):
+            raise ValueError("a rotation fallback file cannot also be a configured log source")
         self.rules = []
         for item in items(config.get("rules", [])):
             rule = settings(item, "name sources paths prefixes methods statuses event hits window_seconds ban_seconds distinct_paths")
@@ -1164,17 +1187,17 @@ def firewall_drift(snapshot, expected, fingerprint=None):
     return issues, replace
 
 
-def set_verifier_state(record):
+def runtime_status(record):
     revision = record.get("verification_revision")
     if not isinstance(revision, str):
-        return "unverified"
+        return "unverified", None
     try:
-        reply = exchange_control({"action": "verification-status"}, timeout=1)
+        reply = exchange_control({"action": "verification-status", "log_sources": True}, timeout=1)
     except (OSError, ValueError):
-        return "unavailable"
+        return "unavailable", None
     if isinstance(reply, dict) and reply.get("ok") is True and reply.get("verification_revision") == revision:
-        return "running"
-    return "unverified"
+        return "running", reply.get("log_sources")
+    return "unverified", None
 
 
 def firewall_status():
@@ -1189,6 +1212,9 @@ def firewall_status():
         last_contact = active["policy_engine"].get("last_contact")
         status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
         context["policy_engine"] = {"state": status, "last_contact": last_contact}
+    verifier, sources = runtime_status(active)
+    if isinstance(sources, dict):
+        context["log_sources"] = sources
     try:
         snapshot = firewall_snapshot()
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
@@ -1196,7 +1222,7 @@ def firewall_status():
                 "rule_verification": "unverified", "set_checks": {},
                 "issues": [f"nftables snapshot unavailable: {error_text(error)}"], "counters": [], **context}
     if mode == "enforce":
-        context["set_verifier"] = set_verifier_state(active)
+        context["set_verifier"] = verifier
     if snapshot is None:
         return {"state": "absent", "active": False, "table_present": False, "rules_loaded": False,
                 "issues": [], "counters": [], **context}
@@ -1270,6 +1296,11 @@ def print_firewall_status(report):
         print(f"Policy engine: {engine_status['state']}")
     if mode := report.get("policy_mode"):
         print(f"Recorded policy mode: {mode}")
+    for name, source in report.get("log_sources", {}).items():
+        age = source["last_line_age_seconds"]
+        last_line = "waiting for first line" if age is None else f"last line {age}s ago"
+        rotation = ", reading rotated file" if source["following_rotated"] else ""
+        print(f"Log {name}: {source['state']}, {last_line}{rotation}")
     if state == "absent":
         print("MojaTinySec firewall table is absent")
         return
@@ -1295,6 +1326,13 @@ class Audit:
         self.graylog = graylog
         self.hostname = graylog.get("source") or socket.gethostname()
         self.component = component
+        self.journal_stdout = False
+        if stream := os.environ.get("JOURNAL_STREAM"):
+            try:
+                info = os.fstat(1)
+                self.journal_stdout = stream == f"{info.st_dev}:{info.st_ino}"
+            except OSError:
+                pass
         self.outbox = Queue(maxsize=1024) if graylog else None
         self.output_lock = Lock()
         self.forward_lock = Lock()
@@ -1463,8 +1501,9 @@ class Audit:
 
     def local(self, event, level, fields):
         stamp = time.time()
+        prefix = f"<{level}>" if self.journal_stdout else ""
         with self.output_lock:
-            print(json.dumps(dict(timestamp=stamp, event=event, level=level, **fields)), flush=True)
+            print(prefix + json.dumps(dict(timestamp=stamp, event=event, level=level, **fields)), flush=True)
         return stamp
 
 
@@ -1591,71 +1630,49 @@ def limited_lines(file):
             yield b""
 
 
-class Follower:
-    def __init__(self, source):
-        self.source = source
-        self.file = None
-        self.identity = None
+def log_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def newer_rotated_log(source, active):
+    try:
+        rotated = source.rotated_path.lstat()
+    except OSError:
+        return None
+    if (stat.S_ISREG(rotated.st_mode) and log_identity(rotated) != log_identity(active)
+            and rotated.st_size and rotated.st_mtime_ns - active.st_mtime_ns >= SOURCE_ROTATION_GRACE * 10**9):
+        return rotated
+    return None
+
+
+class LogCursor:
+    def __init__(self, path, *, at_end=False, expected=None):
+        # Nonblocking open prevents a misconfigured pipe from stalling every source.
+        self.file = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb", buffering=0)
+        try:
+            self.info = os.fstat(self.file.fileno())
+            self.identity = log_identity(self.info)
+            if not stat.S_ISREG(self.info.st_mode):
+                raise ValueError("source is not a regular file")
+            if expected is not None and self.identity != log_identity(expected):
+                raise ValueError("the rotated log changed during open")
+            if at_end:
+                self.file.seek(0, os.SEEK_END)
+        except BaseException:
+            self.file.close()
+            raise
         self.pending = b""
         self.discard = False
-        self.starting = True
-        self.previous_error = None
-        self.more = False
 
     def close(self):
-        if self.file:
-            self.file.close()
-        self.file = None
-        self.identity = None
+        self.file.close()
+
+    def rewind(self):
         self.pending = b""
         self.discard = False
+        self.file.seek(0)
 
-    def open(self):
-        # Nonblocking open prevents a misconfigured pipe from stalling every source.
-        fd = os.open(self.source.path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb", buffering=0) as probe:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("source is not a regular file")
-            if self.starting:
-                probe.seek(0, os.SEEK_END)
-            self.file = os.fdopen(os.dup(fd), "rb", buffering=0)
-            self.identity = (info.st_dev, info.st_ino)
-        self.starting = False
-
-    def chunks(self):
-        self.more = False
-        if not self.file:
-            self.open()
-        data = self.file.read(FOLLOW_CHUNK)
-        self.more = len(data) == FOLLOW_CHUNK
-        if not data:
-            info = self.source.path.lstat()
-            if (info.st_dev, info.st_ino) != self.identity:
-                self.close()
-                self.open()
-                self.more = info.st_size > 0
-            elif info.st_size < self.file.tell():
-                self.pending = b""
-                self.discard = False
-                self.file.seek(0)
-                self.more = info.st_size > 0
-        return data
-
-    def read(self, audit):
-        try:
-            data = self.chunks()
-        except (OSError, ValueError) as error:
-            if self.previous_error != str(error):
-                audit.emit("source_unavailable", 4, source=self.source.name, detail=str(error))
-                self.previous_error = str(error)
-            self.starting = False
-            return
-        if self.previous_error:
-            audit.emit("source_available", source=self.source.name)
-            self.previous_error = None
-        if not data:
-            return
+    def lines(self, data):
         lines = data.split(b"\n")
         for line in lines[:-1]:
             if self.discard or len(self.pending) + len(line) > MAX_LINE:
@@ -1669,6 +1686,169 @@ class Follower:
             if len(self.pending) > MAX_LINE:
                 self.pending = b""
                 self.discard = True
+
+
+class Follower:
+    def __init__(self, source):
+        self.source = source
+        self.current = None
+        self.retired = None
+        self.starting = True
+        self.previous_error = None
+        self.more = False
+        self.current_has_lines = False
+        self.following_rotated = False
+        self.retired_at = 0
+        self.retired_last_read_at = 0
+        self.watch_at = 0
+        self.started_at = time.monotonic()
+        self.last_line_stamp = None
+        self.last_line_at = None
+        self.silent = False
+        self.rotation_stalled = False
+
+    @property
+    def file(self):
+        return self.current.file if self.current else None
+
+    def close_retired(self):
+        if self.retired is not None:
+            self.retired.close()
+        self.retired = None
+        self.following_rotated = False
+
+    def close(self):
+        self.close_retired()
+        if self.current is not None:
+            self.current.close()
+        self.current = None
+
+    def open(self):
+        self.current = LogCursor(self.source.path, at_end=self.starting)
+        self.starting = False
+
+    def read_current(self, monotonic):
+        if self.current is None:
+            self.open()
+        data = self.current.file.read(FOLLOW_CHUNK)
+        self.more = len(data) == FOLLOW_CHUNK
+        if data:
+            return data
+        info = self.source.path.lstat()
+        if log_identity(info) != self.current.identity:
+            replacement = LogCursor(self.source.path)
+            if replacement.identity == self.current.identity:
+                replacement.close()
+                return data
+            if self.retired and self.retired.identity == replacement.identity:
+                replacement.close()
+                replacement, self.retired = self.retired, None
+            if self.retired is not None and self.following_rotated and not self.current_has_lines:
+                # Another rotation can replace an empty active file while the old writer is still running.
+                self.current.close()
+            else:
+                self.close_retired()
+                self.retired = self.current
+                self.retired_at = self.retired_last_read_at = monotonic
+            self.current = replacement
+            self.current_has_lines = False
+            self.more = replacement.info.st_size > replacement.file.tell()
+        elif info.st_size < self.current.file.tell():
+            self.current.rewind()
+            self.more = info.st_size > 0
+        return data
+
+    def read(self, audit, now=None, monotonic=None):
+        now = time.time() if now is None else now
+        monotonic = time.monotonic() if monotonic is None else monotonic
+        self.more = False
+        try:
+            data = self.read_current(monotonic)
+        except (OSError, ValueError) as error:
+            if self.previous_error != str(error):
+                audit.emit("source_unavailable", 4, source=self.source.name, detail=error_text(error))
+                self.previous_error = str(error)
+            self.starting = False
+            data = b""
+        else:
+            if self.previous_error:
+                audit.emit("source_available", source=self.source.name)
+                self.previous_error = None
+        self.current_has_lines |= b"\n" in data
+        if self.retired is not None:
+            try:
+                previous = self.retired.file.read(FOLLOW_CHUNK)
+            except OSError as error:
+                audit.emit("source_rotated_unavailable", 4, source=self.source.name, detail=error_text(error))
+                self.close_retired()
+            else:
+                if b"\n" in previous:
+                    self.following_rotated = True
+                    self.record_line(audit, now, monotonic)
+                self.more |= len(previous) == FOLLOW_CHUNK
+                if previous:
+                    self.retired_last_read_at = monotonic
+                    yield from self.retired.lines(previous)
+                elif self.current_has_lines and monotonic - self.retired_last_read_at >= SOURCE_ROTATION_GRACE:
+                    self.close_retired()
+        if data:
+            if b"\n" in data:
+                self.record_line(audit, now, monotonic)
+            yield from self.current.lines(data)
+
+    def record_line(self, audit, now, monotonic):
+        self.last_line_stamp, self.last_line_at = int(now), monotonic
+        if self.silent:
+            self.silent = False
+            audit.emit("source_resumed", source=self.source.name)
+
+    def watch(self, audit, monotonic):
+        if monotonic < self.watch_at:
+            return
+        self.watch_at = monotonic + SOURCE_HEALTH_INTERVAL
+        source = self.source
+        try:
+            active = source.path.lstat()
+            rotated = newer_rotated_log(source, active) if stat.S_ISREG(active.st_mode) else None
+        except OSError:
+            rotated = None
+        if (rotated is not None and self.retired is None and source.rotation_fallback
+                and not self.current_has_lines and self.current is not None
+                and self.current.identity == log_identity(active)):
+            try:
+                self.retired = LogCursor(source.rotated_path, at_end=True, expected=rotated)
+            except (OSError, ValueError) as error:
+                if not self.rotation_stalled:
+                    audit.emit("source_rotated_unavailable", 4, source=source.name, detail=error_text(error))
+            else:
+                self.retired_at = self.retired_last_read_at = monotonic
+                self.following_rotated = True
+        stalled = rotated is not None or (self.following_rotated and not self.current_has_lines
+                                           and self.retired_last_read_at - self.retired_at >= SOURCE_ROTATION_GRACE)
+        if stalled and not self.rotation_stalled:
+            self.rotation_stalled = True
+            audit.emit("source_rotation_stalled", 4, source=source.name, path=str(source.path),
+                       following_rotated=self.following_rotated)
+        elif self.rotation_stalled and not stalled and self.current_has_lines:
+            self.rotation_stalled = False
+            audit.emit("source_rotation_recovered", source=source.name, path=str(source.path))
+        age = monotonic - (self.started_at if self.last_line_at is None else self.last_line_at)
+        if source.silent_seconds and age >= source.silent_seconds and not self.silent:
+            self.silent = True
+            audit.emit("source_silent", 4, source=source.name, seconds_without_lines=int(age))
+
+    def status(self, monotonic):
+        age = None if self.last_line_at is None else int(max(0, monotonic - self.last_line_at))
+        if self.previous_error:
+            state = "unavailable"
+        elif self.rotation_stalled:
+            state = "rotation_stalled"
+        elif self.silent:
+            state = "silent"
+        else:
+            state = "waiting" if age is None else "reading"
+        return {"state": state, "last_line_at": self.last_line_stamp,
+                "last_line_age_seconds": age, "following_rotated": self.following_rotated}
 
 
 def parse_event(source, line, counts):
@@ -2236,7 +2416,7 @@ def exchange_control(request, *, timeout=75):
         connection.connect(str(RUN_DIR / "control.sock"))
         connection.sendall(payload)
         with connection.makefile("rb") as response:
-            return json.loads(response.readline(MAX_LINE))
+            return json.loads(response.readline(MAX_CONTROL if request.get("log_sources") is True else MAX_LINE))
 
 
 def control_request(**request):
@@ -2606,10 +2786,16 @@ class Runtime:
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
             self.fleet_probe.set_vote_policy(bool(self.trial), config.fleet_rules)
 
+    def log_source_status(self, monotonic):
+        return {follower.source.name: follower.status(monotonic) for follower in self.followers}
+
     def command(self, request):
         action = request["action"]
         if action == "verification-status":
-            return {"verification_revision": self.verification_revision if self.running else None}
+            result = {"verification_revision": self.verification_revision if self.running else None}
+            if self.running and request.get("log_sources") is True:
+                result["log_sources"] = self.log_source_status(time.monotonic())
+            return result
         if action in ("trial", "ssh-trial"):
             return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600),
                                     guarded=action == "ssh-trial")
@@ -2831,7 +3017,7 @@ class Runtime:
         monotonic = time.monotonic()
         for follower in self.followers:
             source = follower.source
-            for line in follower.read(self.audit):
+            for line in follower.read(self.audit, now, monotonic):
                 event = parse_event(source, line, self.counts)
                 if event is None:
                     continue
@@ -2874,6 +3060,7 @@ class Runtime:
                         emit_decision(self.audit, "would_ban", source, event, rule,
                                       ingress=source.ingress, expires_at=now + rule.duration, trial=trial)
                         self.remember(key, monotonic + rule.duration)
+            follower.watch(self.audit, monotonic)
         self.apply_pending()
         return any(follower.more for follower in self.followers)
 
@@ -3026,6 +3213,7 @@ class FirewallRuntime(Runtime):
         self.engine_seen = 0
         self.engine_seen_at = None
         self.engine_report_at = 0
+        self.engine_log_sources = None
         self.engine_generation = fleet.secrets.token_hex(16)
         self.last_engine_unban = None
         self.engine_fleet_budget = self.load_engine_fleet_budget(config)
@@ -3086,6 +3274,33 @@ class FirewallRuntime(Runtime):
     def active_state(self):
         return {**super().active_state(), "policy_engine": {"last_contact": self.engine_seen_at}}
 
+    def log_source_status(self, monotonic):
+        if self.engine_log_sources is None:
+            return None
+        generation, received, sources = self.engine_log_sources
+        if generation != self.engine_generation or monotonic - received > 3 * SOURCE_HEALTH_INTERVAL:
+            return None
+        elapsed = int(monotonic - received)
+        result = {}
+        for name, source in sources.items():
+            age = source["last_line_age_seconds"]
+            result[name] = {**source, "last_line_age_seconds": age + elapsed if age is not None else None}
+        return result
+
+    def record_engine_sources(self, sources):
+        if not isinstance(sources, dict) or sources.keys() != {source.name for source in self.config.sources}:
+            raise ValueError("unexpected log source inventory")
+        for source in sources.values():
+            fields = "state last_line_at last_line_age_seconds following_rotated"
+            settings(source, fields)
+            if (source.get("state") not in SOURCE_STATES or type(source.get("following_rotated")) is not bool
+                    or not all(field in source for field in fields.split())):
+                raise ValueError("invalid log source status")
+            for name in ("last_line_at", "last_line_age_seconds"):
+                if source[name] is not None:
+                    integer(source[name], 0, 2**53 - 1)
+        self.engine_log_sources = self.engine_generation, self.engine_seen, sources
+
     def sync_fleet(self, monotonic):
         if self.fleet_applied is not None or any(self.fleet_snapshot):
             self.update_fleet(self.fleet_snapshot, monotonic)
@@ -3094,16 +3309,20 @@ class FirewallRuntime(Runtime):
         action = request.get("action")
         generation = request.get("generation")
         if action == "policy":
-            settings(request, "action generation")
+            settings(request, "action generation log_sources")
             if time.monotonic() - self.engine_seen > 10:
                 self.audit.emit("policy_engine_connected")
             self.engine_seen = time.monotonic()
             self.engine_seen_at = int(time.time())
+            if generation == self.engine_generation and "log_sources" in request:
+                self.record_engine_sources(request["log_sources"])
+            reply = {"generation": self.engine_generation, "trial": bool(self.trial), "log_sources_supported": True}
             if self.last_engine_unban and generation == self.last_engine_unban[0]:
                 _, target, trial = self.last_engine_unban
-                return {"generation": self.engine_generation, "trial": bool(self.trial), "unban": [target, trial]}
-            return {"generation": self.engine_generation, "trial": bool(self.trial),
-                    **({"config": self.config.raw} if generation != self.engine_generation else {})}
+                return {**reply, "unban": [target, trial]}
+            if generation != self.engine_generation:
+                reply["config"] = self.config.raw
+            return reply
         if generation != self.engine_generation:
             raise ValueError("the policy changed; read the current policy before submitting decisions")
         if action == "trial-unavailable":
@@ -3208,6 +3427,8 @@ class RemoteRuntime(Runtime):
         self.trial = message["trial"]
         self.votes = []
         self.warn_at = 0
+        self.log_sources_supported = message.get("log_sources_supported") is True
+        self.report_sources_at = 0
 
     def report_vote(self, source, event, rule):
         if len(self.votes) == fleet.MAX_SIGNALS:
@@ -3250,9 +3471,16 @@ class RemoteRuntime(Runtime):
                 and message.get("trial") is False)
 
     def policy_update(self):
-        message = self.firewall.request("policy", generation=self.generation)
+        monotonic = time.monotonic()
+        fields = {}
+        if self.log_sources_supported and monotonic >= self.report_sources_at:
+            fields["log_sources"] = self.log_source_status(monotonic)
+            self.report_sources_at = monotonic + SOURCE_HEALTH_INTERVAL
+        message = self.firewall.request("policy", generation=self.generation, **fields)
+        self.log_sources_supported = message.get("log_sources_supported") is True
         if message["generation"] == self.generation:
             return
+        self.report_sources_at = 0
         if "unban" in message:
             target, trial = message["unban"]
             ip = address(target)
@@ -3618,9 +3846,11 @@ def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
         audit.emit("interface_missing", 3, interface=name)
         errors += 1
     for source in config.sources if inspect_sources else ():
+        check_writer_traverse(source, audit)
         follower = Follower(source)
         try:
             follower.open()
+            errors += check_log_freshness(source, follower.current.info, audit, time.time())
             if source.ingress == "direct":
                 file = follower.file
                 file.seek(max(0, file.tell() - 131072))
@@ -3645,6 +3875,43 @@ def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
             errors += 1
     audit.emit("doctor", level=3 if errors else 6, errors=errors, mode=config.mode)
     return int(bool(errors))
+
+
+def check_log_freshness(source, active, audit, now):
+    rotated = newer_rotated_log(source, active)
+    if rotated is not None:
+        audit.emit("source_rotation_stalled", 3, source=source.name, path=str(source.path),
+                   rotated_path=str(source.rotated_path),
+                   detail="The rotated log is newer than the active log. Check writer access and log reopen.")
+        return 1
+    fields = {"source": source.name, "path": str(source.path)}
+    if active.st_size == 0:
+        audit.emit("source_empty", 4, **fields)
+    elif source.silent_seconds and now - active.st_mtime >= source.silent_seconds:
+        audit.emit("source_stale", 4, age_seconds=int(now - active.st_mtime), **fields)
+    return 0
+
+
+def check_writer_traverse(source, audit):
+    directory = source.path.parent
+    try:
+        info = directory.stat()
+    except OSError:
+        return
+    execute = stat.S_IXOTH
+    if source.writer_uid == info.st_uid:
+        execute = stat.S_IXUSR
+    elif source.writer_gid == info.st_gid:
+        execute = stat.S_IXGRP
+    if not info.st_mode & execute:
+        fields = {}
+        if source.writer_uid is not None:
+            fields["writer_uid"] = source.writer_uid
+        if source.writer_gid is not None:
+            fields["writer_gid"] = source.writer_gid
+        audit.emit("source_writer_traverse", 4, source=source.name, directory=str(directory),
+                   detail="Check log directory search permission for the writer after rotation, "
+                          "including its namespace, groups and ACLs.", **fields)
 
 
 WEB_PORTS = {80, 443, 3000, 5000, 8000, 8080, 8443, 8888}
@@ -4598,10 +4865,10 @@ def main():
     run_cmd.add_argument("--engine-user", help="delegate log processing and Fleet to this unprivileged system user")
     engine_cmd = commands.add_parser("engine", help="run the unprivileged policy engine")
     engine_cmd.add_argument("--check", action="store_true", help="verify access to the active policy inputs")
-    status_cmd = commands.add_parser("status", help="show live firewall counters")
+    status_cmd = commands.add_parser("status", help="show live firewall counters and log source health")
     status_formats = status_cmd.add_mutually_exclusive_group()
     status_formats.add_argument("--full", action="store_true", help="dump the full nftables table")
-    status_formats.add_argument("--json", action="store_true", help="emit counters as JSON")
+    status_formats.add_argument("--json", action="store_true", help="emit status as JSON")
     commands.add_parser("clear", help="remove only MojaTinySec's table after stopping the service")
     unban = commands.add_parser("unban", help="remove a temporary ban")
     unban.add_argument("ip")
@@ -4750,7 +5017,7 @@ def main():
                       file=sys.stderr, flush=True)
             data = Data(config)
             if config.mode == "enforce":
-                print("Doctor: checking log access, interfaces, and nftables.",
+                print("Doctor: checking log access and freshness, interfaces, and nftables.",
                       file=sys.stderr, flush=True)
             return doctor(config, data, audit)
         elif args.command == "run":

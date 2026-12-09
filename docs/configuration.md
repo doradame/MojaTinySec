@@ -43,6 +43,15 @@ Approval follows the host protocol and port. Replacing a container on an approve
 
 Each source supplies a unique `name`, an absolute file `path`, and a `format` of `apache`, `caddy`, or `json`. File paths must also be unique. Set `ingress` to `direct` (the default) when the client's IP is visible on the incoming connection. Use `proxied` for reporting on visitors behind a trusted upstream proxy. Set `allow_private_clients` to `true` on a direct source only when its private or shared-address clients are known to be real connection sources. Its default is `false`. Follow the [logging guide](logging.md) before enabling enforcement.
 
+| Optional source field | Default | Purpose |
+| --- | --- | --- |
+| `silent_seconds` | `21600` (6 hours) | Warn after this many seconds without a complete line at runtime, and when the active file is older in `doctor`. Range `0` to `2592000`. Use `0` to disable these timed warnings. Checks for empty files and stalled rotation still run. |
+| `writer_uid` | Omitted | Numeric writer UID as seen on the host. Used for the parent-directory mode-bit advisory in `doctor`. Without it, the advisory checks the execute bit for others. |
+| `writer_gid` | Omitted | Numeric writer GID as seen on the host. Requires `writer_uid`. The advisory uses owner bits, then the supplied group, then others, according to the directory ownership. Check supplementary groups, ACLs and container mounts separately. |
+| `rotation_fallback` | `false` | Permit opening the trusted sibling with the `.1` suffix after losing the previous file descriptor. The reader starts at EOF and reads new appends. A fallback file must have the same trust as the active log and its path cannot also be a configured source. |
+
+Use the new fields after upgrading the host components that read the configuration. Existing source definitions work with the defaults.
+
 | Rule field | Behavior |
 | --- | --- |
 | `name` | Unique rule name used in decisions and audit events. |
@@ -155,6 +164,13 @@ Both timers run daily. The updaters require HTTPS for downloads and redirects. R
 DROP matches the exact address coverage of the published IPv4 and IPv6 prefixes. Blocking uses explicit addresses and prefixes, independent of their cloud provider or autonomous system. Each address family's snapshot expires 48 hours after its upstream timestamp. Add specific trusted client IPs or CIDRs to `allow` when they need an exemption.
 
 Both feeds apply within the configured ingress scope. Review `would_block` events in `observe` before enforcement. A failed update leaves the previous validated file in place. The daemon checks for replacements about every 30 seconds. For a fleet, distribute the ReportedIP CSV with its attribution and original expiries. When turning off a feed, remove its field and disable its timer after adopting the new configuration.
+
+For a failed scheduled update, inspect the feed's service journal. Compare the upstream dates in its last `reputation_updated` event with the time of the failure. A repeated snapshot inside its validity window is accepted and retains its original expiry. The journal includes the error when a snapshot expires, an HTTPS download fails, a checksum differs during publication, or a change exceeds a local budget. Keep the daily schedule for DROP. [ReportedIP public snapshot](https://github.com/reportedip/reportedip-blacklist) · [Spamhaus DROP download guidance](https://check.spamhaus.org/faqs/do-not-route-or-peer-drop/)
+
+```sh
+sudo journalctl -u mojatinysec-reputation-update@reportedip.service \
+  -u mojatinysec-reputation-update@spamhaus-drop.service --since '3 days ago'
+```
 
 #### CrowdSec
 

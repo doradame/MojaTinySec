@@ -112,6 +112,32 @@ class ReputationFeedTests(unittest.TestCase):
         stale = self.drop_snapshot("11.123.0.0/16", stamp=self.now - sec.SPAMHAUS_DROP_LIFETIME)
         self.assertEqual(sec.drop_networks(stale, 4, self.now), ((), self.now))
 
+    def test_public_updaters_accept_same_snapshot_after_more_than_a_day(self):
+        manifest, content = self.reported_snapshot()
+        content = b"".join(content.splitlines(keepends=True)[:2])
+        manifest.update(totalIPs=1, checksums={"blacklist-all.csv": sha256(content).hexdigest()})
+        feeds = {
+            "reportedip": (self.reported, [json.dumps(manifest).encode(), content], "snapshot date"),
+            "spamhaus-drop": (self.drop, [
+                "\n".join(map(json.dumps, self.drop_snapshot(prefix))).encode()
+                for prefix in ("11.123.0.0/16", "2600:1234:5::/48")
+            ], "expired Spamhaus DROP"),
+        }
+        for provider, (path, payloads, expired_message) in feeds.items():
+            with self.subTest(provider=provider), patch.object(sec.time, "time") as clock:
+                clock.return_value = self.now
+                with patch.object(sec, "fetch_feed", side_effect=payloads):
+                    sec.update_reputation(self.config, provider, Mock())
+                original = path.read_bytes()
+                clock.return_value += 25 * 3600
+                with patch.object(sec, "fetch_feed", side_effect=payloads):
+                    sec.update_reputation(self.config, provider, Mock())
+                self.assertEqual(path.read_bytes(), original)
+                clock.return_value += 3 * 86400
+                with patch.object(sec, "fetch_feed", side_effect=payloads), self.assertRaisesRegex(ValueError, expired_message):
+                    sec.update_reputation(self.config, provider, Mock())
+                self.assertEqual(path.read_bytes(), original)
+
     def test_timer_skips_feeds_absent_from_config(self):
         config = sec.Config(raw={})
         with patch.object(sec, "fetch_feed") as fetch, patch.object(sec, "crowdsec_credentials") as credentials:
