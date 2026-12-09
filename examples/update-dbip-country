@@ -19,14 +19,16 @@ if [ "$(readlink "$current" || true)" = "$archive" ] && [ -s "$current" ]; then
     exit 0
 fi
 
-python3 - "$config" <<'PY'
+python3 - "$config" "$current" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-geo = json.loads(Path(sys.argv[1]).read_text()).get("geo", {})
-if geo.get("format") != "dbip" or geo.get("mode") not in ("allow", "deny"):
-    raise SystemExit("DB-IP updates require an enabled DB-IP country policy")
+config = json.loads(Path(sys.argv[1]).read_text())
+policies = [config.get("geo", {}), *(policy["geo"] for policy in config.get("port_policies", []))]
+if not any(geo.get("format") == "dbip" and geo.get("mode") in ("allow", "deny")
+           and Path(geo.get("database", "")) == Path(sys.argv[2]) for geo in policies):
+    raise SystemExit("DB-IP updates require an enabled DB-IP policy using the managed database")
 PY
 
 work=$(mktemp -d "$directory/.dbip-update.XXXXXX")
@@ -43,7 +45,7 @@ download_limit=134217728
         --retry 2 --max-time 120 --max-filesize "$download_limit" \
         "https://download.db-ip.com/free/$archive" -o "$work/$archive"
 )
-/usr/local/sbin/mojatinysec -c "$config" check-feed geo "$work/$archive" "$@"
+/usr/local/sbin/mojatinysec -c "$config" check-feed geo "$work/$archive" --dbip-target "$current" "$@"
 checksum=$(sha256sum < "$work/$archive")
 
 chmod 0640 "$work/$archive"

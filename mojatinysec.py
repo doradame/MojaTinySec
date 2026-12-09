@@ -101,6 +101,7 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
 BRIDGE_SELECTOR = re.compile(r"[A-Za-z0-9_.:-]{1,15}\*?")
 DEFAULT_BRIDGES = ("docker0", "br-*")
+MAX_PORT_POLICIES = 8
 
 
 def settings(obj, keys):
@@ -235,12 +236,52 @@ class Rule:
     distinct_paths: bool = False
 
 
+@dataclass(frozen=True)
+class GeoPolicy:
+    mode: str
+    countries: frozenset
+    path: Path | None
+    format: str
+
+    @classmethod
+    def parse(cls, raw):
+        geo = settings(raw, "mode countries database format")
+        mode = choice(geo.get("mode", "off"), "off", "allow", "deny")
+        countries = frozenset(strings(geo.get("countries", []), COUNTRY))
+        format_name = choice(geo.get("format", "geolite2"), "geolite2", "dbip")
+        if mode != "off" and not countries:
+            raise ValueError("geo requires at least one country")
+        return cls(mode, countries, absolute(geo["database"]) if mode != "off" else None, format_name)
+
+    def ranges(self, path=None):
+        read = dbip_blocks if self.format == "dbip" else geo_blocks
+        path = self.path if path is None else path
+        return by_family(read(path, self.countries) if path else [])
+
+
+@dataclass(frozen=True)
+class PortPolicy:
+    name: str
+    slot: int
+    ports: dict
+    allow: tuple
+    geo: GeoPolicy
+
+    def set_prefix(self, kind):
+        return f"{kind}_p{self.slot}_"
+
+
+def parse_ports(raw):
+    return {protocol: tuple(integer(port, 1, 65535) for port in items(raw.get(protocol, [])))
+            for protocol in ("tcp", "udp")}
+
+
 class Config:
     def __init__(self, path=None, *, raw=None):
         if path is not None:
             with open(path, encoding="utf-8") as file:
                 raw = json.load(file)
-        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits")
+        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits port_policies")
         self.raw = config
         refresh = settings(config.get("refresh_limits", {}), "reputation_changes cidr_coverage_percent")
         self.refresh_limits = {name: integer(value, 1, 200000 if name == "reputation_changes" else 1000)
@@ -248,11 +289,33 @@ class Config:
         self.mode = choice(config.get("mode", "observe"), "observe", "enforce")
         scope = settings(config.get("scope", {}), "interfaces tcp udp destinations")
         self.interfaces = strings(scope.get("interfaces", []), INTERFACE)
-        self.ports = {
-            proto: tuple(integer(port, 1, 65535) for port in items(scope.get(proto, [])))
-            for proto in ("tcp", "udp")
-        }
+        self.ports = parse_ports(scope)
         self.destinations = tuple(address(ip) for ip in strings(scope.get("destinations", [])))
+        self.port_policies, assigned = {}, {"tcp": set(), "udp": set()}
+        additional = items(config.get("port_policies", []))
+        if len(additional) > MAX_PORT_POLICIES:
+            raise ValueError(f"configure at most {MAX_PORT_POLICIES} port policies")
+        if additional and not self.interfaces:
+            raise ValueError("port policies require ingress interfaces")
+        for slot, raw_policy in enumerate(additional, 1):
+            entry = settings(raw_policy, "name tcp udp allow geo")
+            name, = strings([entry["name"]], IDENTIFIER)
+            if name in self.port_policies:
+                raise ValueError("port policy names must be unique")
+            ports = parse_ports(entry)
+            if not any(ports.values()):
+                raise ValueError(f"port policy {name} requires TCP or UDP ports")
+            for protocol, values in ports.items():
+                if assigned[protocol].intersection(values) or len(set(values)) != len(values):
+                    raise ValueError(f"overlapping {protocol.upper()} ports in port policies")
+                assigned[protocol].update(values)
+            geo = GeoPolicy.parse(entry["geo"])
+            if geo.mode == "off":
+                raise ValueError(f"port policy {name} requires geo mode allow or deny")
+            allow = tuple(network(block) for block in strings(entry.get("allow", [])))
+            self.port_policies[name] = PortPolicy(name, slot, ports, allow, geo)
+        self.default_ports = {protocol: tuple(port for port in ports if port not in assigned[protocol])
+                              for protocol, ports in self.ports.items()}
         lock = settings(config.get("publish_lock", {}), "enabled bridges")
         self.publish_lock = lock.get("enabled", False)
         if type(self.publish_lock) is not bool:
@@ -260,7 +323,8 @@ class Config:
         self.publish_bridges = strings(lock.get("bridges", list(DEFAULT_BRIDGES)), BRIDGE_SELECTOR)
         if self.publish_lock and (not self.interfaces or not self.publish_bridges):
             raise ValueError("publish_lock requires ingress interfaces and at least one bridge selector")
-        if self.mode == "enforce" and not self.publish_lock and (not self.interfaces or not any(self.ports.values())):
+        if (self.mode == "enforce" and not self.publish_lock
+                and (not self.interfaces or not (any(self.ports.values()) or self.port_policies))):
             raise ValueError("enforce requires interfaces and TCP or UDP ports")
         self.allow = tuple(network(block) for block in strings(config.get("allow", [])))
         self.sources = []
@@ -318,13 +382,9 @@ class Config:
                                    integer(rule.get("ban_seconds", 900), 1, 604800), distinct_paths))
         if len({rule.name for rule in self.rules}) != len(self.rules):
             raise ValueError("rule names must be unique")
-        geo = settings(config.get("geo", {}), "mode countries database format")
-        self.geo_mode = choice(geo.get("mode", "off"), "off", "allow", "deny")
-        self.countries = set(strings(geo.get("countries", []), COUNTRY))
-        self.geo_path = absolute(geo["database"]) if self.geo_mode != "off" else None
-        self.geo_format = choice(geo.get("format", "geolite2"), "geolite2", "dbip")
-        if self.geo_path and not self.countries:
-            raise ValueError("geo requires at least one country")
+        self.geo_policy = GeoPolicy.parse(config.get("geo", {}))
+        self.geo_mode, self.countries = self.geo_policy.mode, self.geo_policy.countries
+        self.geo_path, self.geo_format = self.geo_policy.path, self.geo_policy.format
         rep = settings(config.get("reputation", {}),
                        "file min_score reportedip_file spamhaus_drop_file crowdsec_file log_drops")
         self.reputation = absolute(rep["file"]) if "file" in rep else None
@@ -335,7 +395,7 @@ class Config:
         if not isinstance(self.log_reputation_drops, bool):
             raise ValueError("reputation.log_drops must be a boolean")
         feed_paths = [path for path in self.reputation_paths if path]
-        if len(set(feed_paths)) != len(feed_paths) or self.geo_path in feed_paths:
+        if len(set(feed_paths)) != len(feed_paths) or set(self.geo_paths).intersection(feed_paths):
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
@@ -353,8 +413,13 @@ class Config:
             raise ValueError("fleet.http_guards must list up to eight distinct snippet paths")
         if type(self.fleet_reportedip) is not bool or self.fleet_rules - {rule.name for rule in self.rules}:
             raise ValueError("fleet.reportedip must be boolean and fleet.rules must name existing rules")
-        if self.fleet_mode == "enforce" and (self.mode != "enforce" or not self.interfaces or not any(self.ports.values())):
+        if self.fleet_mode == "enforce" and (self.mode != "enforce" or not self.interfaces or not any(self.default_ports.values())):
             raise ValueError("Fleet Guard enforcement requires an enforced ingress scope")
+
+    @property
+    def geo_paths(self):
+        paths = (self.geo_path, *(policy.geo.path for policy in self.port_policies.values()))
+        return tuple(dict.fromkeys(path for path in paths if path))
 
     @property
     def fleet_kernel(self):
@@ -558,9 +623,18 @@ def element_batches(name, entries):
 
 class Data:
     def __init__(self, config):
-        read_geo = dbip_blocks if config.geo_format == "dbip" else geo_blocks
-        self.geo = by_family(read_geo(config.geo_path, config.countries) if config.geo_path else [])
+        self.geo = config.geo_policy.ranges()
         self.allow = by_family(config.allow)
+        loaded = {(config.geo_path, config.geo_format, config.countries): self.geo}
+        self.port_geo = {}
+        self.port_allow = {}
+        for policy in config.port_policies.values():
+            geo = policy.geo
+            key = geo.path, geo.format, geo.countries
+            if key not in loaded:
+                loaded[key] = geo.ranges()
+            self.port_geo[policy.name] = loaded[key]
+            self.port_allow[policy.name] = by_family(policy.allow)
         self.reputation = reputation_entries(config.reputation, config.min_score)
         self.reportedip = reputation_entries(config.reportedip, REPORTEDIP_MIN_SCORE)
         self.crowdsec = reputation_entries(config.crowdsec, 100)
@@ -568,10 +642,19 @@ class Data:
         self.geo_ranges = {family: range_index(map(network, entries)) for family, entries in self.geo.items()}
         self.drop_ranges = {family: range_index(blocks) for family, (blocks, _) in self.drop.items()}
 
+    @property
+    def geo_range_count(self):
+        return sum(len(entries) for ranges in (self.geo, *self.port_geo.values()) for entries in ranges.values())
+
     def feed_counts(self):
         return {"reputation_ips": len(self.reputation), "reportedip_ips": len(self.reportedip),
                 "spamhaus_drop_prefixes": sum(len(blocks) for blocks, _ in self.drop.values()),
                 "crowdsec_ips": len(self.crowdsec)}
+
+    def port_sets(self, config, family):
+        for name, policy in config.port_policies.items():
+            yield f"{policy.set_prefix('allow')}{family}", self.port_allow[name][family]
+            yield f"{policy.set_prefix('geo')}{family}", self.port_geo[name][family]
 
     def feed_entries(self, config, family):
         yield f"rep{family}", ((str(ip), expiry) for ip, expiry in self.reputation.items() if ip.version == family)
@@ -600,7 +683,7 @@ class Data:
         return None
 
     def ruleset(self, config, trial=False, reset_trial=False, include_reputation=True, replace_chains=(),
-                fleet_snapshot=None, replace_sets=()):
+                fleet_snapshot=None, replace_sets=(), previous_port_count=0):
         script = [f"add table {TABLE}"]
         for name, (hook, priority) in CHAINS.items():
             if name in replace_chains:
@@ -613,6 +696,12 @@ class Data:
         now = time.time()
         for family in (4, 6):
             kind = "ipv4_addr" if family == 4 else "ipv6_addr"
+            for slot in range(len(config.port_policies) + 1, previous_port_count + 1):
+                for prefix in ("allow", "geo"):
+                    name = f"{prefix}_p{slot}_{family}"
+                    # The prior policy may already be absent after a firewall reload.
+                    script.append(f"add set {TABLE} {name} {{ type {kind}; flags interval; }}")
+                    script.append(f"delete set {TABLE} {name}")
             for name, flags in (("allow", "flags interval;"), ("geo", "flags interval;"),
                                 ("ban", "flags timeout; size 100000;"),
                                 ("trialban", "flags timeout; size 100000;")):
@@ -632,6 +721,10 @@ class Data:
                     script.extend(element_batches(name, timed_elements(entries, now)))
             script.extend(element_batches(f"allow{family}", self.allow[family]))
             script.extend(element_batches(f"geo{family}", self.geo[family]))
+            for name, entries in self.port_sets(config, family):
+                script.append(f"add set {TABLE} {name} {{ type {kind}; flags interval; }}")
+                script.append(f"flush set {TABLE} {name}")
+                script.extend(element_batches(name, entries))
 
         if config.fleet_kernel:
             for family, kind in ((4, "ipv4_addr"), (6, "ipv6_addr")):
@@ -666,7 +759,16 @@ def ingress_rules(config, trial):
             if not destinations:
                 continue
             scope += f" {nft_family} daddr {{ {destinations} }}"
-        for proto, ports in config.ports.items():
+        for policy in config.port_policies.values():
+            for proto, ports in policy.ports.items():
+                if not ports:
+                    continue
+                ports_set = ", ".join(map(str, sorted(ports)))
+                match = f"add rule {TABLE} ingress {scope} {proto} dport {{ {ports_set} }} {nft_family} saddr"
+                operator = " !=" if policy.geo.mode == "allow" else ""
+                yield f"{match} @{policy.set_prefix('allow')}{family} counter return"
+                yield f"{match}{operator} @{policy.set_prefix('geo')}{family} counter drop"
+        for proto, ports in config.default_ports.items():
             if not ports:
                 continue
             ports_set = ", ".join(map(str, sorted(set(ports))))
@@ -963,6 +1065,11 @@ def validate_data_update(config, previous, candidate, now, *, previous_config=No
         for family in (4, 6):
             if same_geo:
                 check_feed_coverage("geo", family, previous.geo[family], candidate.geo[family], limit)
+            for name, policy in config.port_policies.items():
+                old_policy = previous_config.port_policies.get(name)
+                if old_policy and old_policy.geo == policy.geo:
+                    check_feed_coverage(f"geo ({name})", family, previous.port_geo[name][family],
+                                        candidate.port_geo[name][family], limit)
             if same_drop:
                 old_drop, old_expiry = previous.drop.get(family, ((), 0))
                 new_drop, new_expiry = candidate.drop.get(family, ((), 0))
@@ -1208,6 +1315,10 @@ def firewall_status():
         active = {}
     mode = active.get("mode")
     context = {"policy_mode": mode if mode in ("observe", "enforce") else None, "set_verifier": "unverified"}
+    scope = active.get("scope")
+    port_policies = scope.get("port_policies", []) if isinstance(scope, dict) else []
+    if port_policies:
+        context["port_policies"] = port_policies
     if isinstance(active.get("policy_engine"), dict):
         last_contact = active["policy_engine"].get("last_contact")
         status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
@@ -1254,6 +1365,7 @@ def firewall_status():
     if fingerprint and not expected_sets:
         issues.append("set verification inventory unavailable")
     counters = []
+    port_names = {policy["slot"]: policy["name"] for policy in port_policies}
     labels = {"geo": "GeoIP", "rep": "Reputation", "reported": "ReportedIP", "drop": "Spamhaus DROP", "crowdsec": "CrowdSec",
               "fleet": "Fleet quarantine", "fleetrep": "Fleet ReportedIP",
               "ban": "Temporary ban",
@@ -1270,12 +1382,15 @@ def firewall_status():
         matches = [entry["match"] for entry in expressions if "match" in entry]
         reference = next((match["right"] for match in matches
                           if isinstance(match["right"], str) and match["right"].startswith("@")), "")
-        reference_match = re.fullmatch(r"@([a-z]+)([46])(?:net)?", reference)
+        reference_match = re.fullmatch(r"@([a-z]+)(?:_p([0-9]+)_)?([46])(?:net)?", reference)
         reason = "Publish Lock" if chain == "publish_lock" else "Other"
         family = None
+        policy_name = None
         if reference_match:
-            name, family = reference_match.groups()
+            name, slot, family = reference_match.groups()
             reason = labels.get(name, reason)
+            if slot is not None:
+                policy_name = port_names.get(int(slot))
         protocol = next((match["left"]["payload"]["protocol"] for match in matches
                          if match["left"].get("payload", {}).get("field") == "dport"), None)
         if protocol is None and chain == "publish_lock":
@@ -1283,7 +1398,8 @@ def firewall_status():
                              if match["left"].get("meta", {}).get("key") == "l4proto"), None)
         counters.append({"reason": reason, "family": family, "protocol": protocol,
                          "action": "drop" if any("drop" in entry for entry in expressions) else "return",
-                         "packets": counter["packets"], "bytes": counter["bytes"], "set": reference})
+                         "packets": counter["packets"], "bytes": counter["bytes"], "set": reference,
+                         **({"port_policy": policy_name} if policy_name else {})})
     return {"state": state, "active": state == "active", "table_present": True, "rules_loaded": rules_loaded,
             "rule_verification": "expressions" if fingerprint else "identifiers" if expected is not None else "unverified",
             "set_checks": set_checks, "pending_sets": pending_sets,
@@ -1317,7 +1433,10 @@ def print_firewall_status(report):
     for entry in counters:
         family = f"IPv{entry['family']}" if entry["family"] else ""
         traffic = " ".join(str(value) for value in (family, entry["protocol"]) if value)
-        print(f"{entry['reason']:<19} {traffic:<10} {entry['action']:<7} "
+        reason = entry["reason"]
+        if name := entry.get("port_policy"):
+            reason += f" ({name})"
+        print(f"{reason:<19} {traffic:<10} {entry['action']:<7} "
               f"{entry['packets']:>12} {entry['bytes']:>14}  {entry['set']}")
 
 
@@ -1867,7 +1986,7 @@ def emit_decision(audit, action, source, event, rule, **fields):
 
 def signature(config):
     versions = []
-    for path in (config.geo_path, *config.reputation_paths):
+    for path in (*config.geo_paths, *config.reputation_paths):
         if path:
             info = path.stat()
             versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
@@ -2164,14 +2283,18 @@ def publish_reputation(config, output, provider, approve):
             check_feed_replacement(config, provider, Path(file.name), approve)
 
 
-def check_feed_replacement(config, provider, candidate, approve, *, report=False):
+def check_feed_replacement(config, provider, candidate, approve, *, report=False, port_policy=None):
+    policy = None
+    if port_policy is not None:
+        policy = config.port_policies.get(port_policy)
+        if provider != "geo" or policy is None:
+            raise ValueError("--port-policy requires geo and a configured port policy name")
     if provider in ("geo", "spamhaus-drop"):
         if provider == "geo":
-            output = config.geo_path
-            reader = dbip_blocks if config.geo_format == "dbip" else geo_blocks
-
-            def read(path):
-                return by_family(reader(path, config.countries))
+            geo = policy.geo if policy else config.geo_policy
+            output, read = geo.path, geo.ranges
+            if policy:
+                provider = f"geo ({policy.name})"
         else:
             output = config.spamhaus_drop
             now = time.time()
@@ -2189,7 +2312,7 @@ def check_feed_replacement(config, provider, candidate, approve, *, report=False
             except FileNotFoundError:
                 prior = {4: (), 6: ()}
             if report:
-                allow = by_family(config.allow)
+                allow = by_family(policy.allow if policy else config.allow)
                 return {f"ipv{family}": {
                     **feed_delta(*coverage_counts(prior[family], updated[family]), limit, percentage=True),
                     "allowlist_overlap": coverage_counts(allow[family], updated[family])[2],
@@ -2303,6 +2426,13 @@ def update_reputation(config, provider, audit, if_configured=False, credentials_
 def scope_report(config):
     report = {"interfaces": config.interfaces, "destinations": list(map(str, config.destinations)),
               "ports": config.ports}
+    if config.port_policies:
+        report["default_policy_ports"] = config.default_ports
+        report["port_policies"] = [
+            {"name": policy.name, "ports": policy.ports, "geo_mode": policy.geo.mode,
+             "countries": sorted(policy.geo.countries), "slot": policy.slot}
+            for policy in config.port_policies.values()
+        ]
     if config.publish_lock:
         report["publish_lock"] = {"enabled": True, "bridges": config.publish_bridges}
     return report
@@ -2316,6 +2446,15 @@ def active_report(config, expiry=None, fingerprint=None):
             "fleet": list(fleet_set_names(config)) if config.fleet_kernel else [],
             "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None,
             "rule_fingerprint": fingerprint}
+
+
+def recorded_port_count():
+    try:
+        record = json.loads((RUN_DIR / "active.json").read_text())
+        policies = record["scope"].get("port_policies", [])
+        return min(len(policies), MAX_PORT_POLICIES) if isinstance(policies, list) else 0
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return 0
 
 
 def recover_trial(audit):
@@ -2498,6 +2637,8 @@ class Runtime:
 
     def load_policy(self, config, data, restored=(), **options):
         started = time.monotonic()
+        if len(self.config.port_policies) > len(config.port_policies):
+            options["previous_port_count"] = len(self.config.port_policies)
         apply_policy(config, data, restored=restored, **options)
         delay = time.monotonic() - started
         self.feed_write_delay = self.fleet_write_delay = delay
@@ -2556,6 +2697,8 @@ class Runtime:
             yield f"allow{family}", ((value, None) for value in self.data.allow[family])
             if self.config.geo_mode != "off":
                 yield f"geo{family}", ((value, None) for value in self.data.geo[family])
+            for name, entries in self.data.port_sets(self.config, family):
+                yield name, ((value, None) for value in entries)
             yield from self.data.feed_entries(self.config, family)
             if self.config.fleet_kernel:
                 snapshots = self.fleet_applied if self.fleet_applied == self.fleet_snapshot else (None, None)
@@ -2843,7 +2986,8 @@ class Runtime:
         self.clear_trial_snapshot()
         state = {"active": active_report(baseline, fingerprint=self.rule_fingerprint),
                  "candidate": candidate.raw, "confirmed": active_report(candidate),
-                 "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False)
+                 "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False,
+                                              previous_port_count=len(candidate.port_policies))
                  if self.enforce else None,
                  "feed_elements": {name: list(entries) for family in (4, 6)
                                    for name, entries in self.data.feed_entries(baseline, family)}}
@@ -2946,7 +3090,7 @@ class Runtime:
                 if self.control:
                     self.publish_active_state()
                 self.audit.emit("data_reloaded",
-                                geo_ranges=sum(map(len, candidate.geo.values())),
+                                geo_ranges=candidate.geo_range_count,
                                 **candidate.feed_counts())
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error, subprocess.SubprocessError) as error:
             self.audit.emit("data_reload_failed", 3, detail=error_text(error))
@@ -3142,7 +3286,9 @@ class Runtime:
                     self.audit.emit("ban_snapshot_unavailable", 3, detail=str(error))
                 self.clear_trial_snapshot()
             if self.enforce:
-                self.load_policy(self.config, self.data, restored=self.saved_bans(False))
+                previous = recorded_port_count()
+                options = {"previous_port_count": previous} if previous > len(self.config.port_policies) else {}
+                self.load_policy(self.config, self.data, restored=self.saved_bans(False), **options)
                 self.capture_firewall_rules(self.config)
             if self.enforce or os.environ.get("NOTIFY_SOCKET"):
                 self.control = Control()
@@ -3153,7 +3299,7 @@ class Runtime:
             self.audit.emit("started", mode=self.config.mode, sources=len(self.followers),
                             geo_mode=self.config.geo_mode,
                             publish_lock=self.config.publish_lock,
-                            geo_ranges=sum(map(len, self.data.geo.values())),
+                            geo_ranges=self.data.geo_range_count,
                             **self.data.feed_counts())
             if self.control and not self.enforce:
                 self.report_observation_firewall()
@@ -3759,7 +3905,7 @@ def remove_ban(ip, trial, store):
     return target
 
 
-def explain(config, ip):
+def explain(config, ip, port=None, protocol="tcp"):
     report = {"ip": str(ip), "decision": None, "configured": active_report(config)}
     try:
         report["audit"] = recent_audit(ip)
@@ -3777,12 +3923,36 @@ def explain(config, ip):
         if not active or active["mode"] != "enforce":
             report["decision"] = "kernel_scope_unknown"
             return report
-        if active["scope"].get("publish_lock"):
+        scope = active["scope"]
+        if scope.get("publish_lock"):
             report["decision_scope"] = "source_ip_only"
-        destinations = active["scope"]["destinations"]
+        destinations = scope["destinations"]
         if destinations and not any(address(value).version == ip.version for value in destinations):
             report["decision"] = "address_family_out_of_scope"
             return report
+        if port is None and scope.get("port_policies"):
+            report["decision"] = "port_required"
+            return report
+        if port is not None:
+            report.update(port=port, protocol=protocol)
+            for policy in scope.get("port_policies", []):
+                if port not in policy["ports"][protocol]:
+                    continue
+                slot = integer(policy["slot"], 1, MAX_PORT_POLICIES)
+                report["port_policy"] = policy["name"]
+                entry = kernel_member(f"allow_p{slot}_", ip)
+                if entry:
+                    report.update(decision="exempt", kernel_entry=entry)
+                    return report
+                mode = policy["geo_mode"]
+                entry = kernel_member(f"geo_p{slot}_", ip)
+                report["decision"] = "geo_" + mode if bool(entry) == (mode == "deny") else "no_mojatinysec_block"
+                if entry:
+                    report["kernel_entry"] = entry
+                return report
+            if port not in scope.get("default_policy_ports", scope["ports"])[protocol]:
+                report["decision"] = "port_out_of_scope"
+                return report
         for name in ("allow", "geo", "rep", "reported", "drop", "crowdsec", "fleet", "fleetrep", "ban", "trialban"):
             if name == "trialban" and active["trial_expires_at"] is None:
                 continue
@@ -4242,7 +4412,9 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False, pu
     previous = Config(raw=original_output) if original_output is not None else installed
     raw = previous.raw.copy()
     configured = {(proto, port) for proto, ports in previous.ports.items() for port in ports}
-    choices = sorted(groups.keys() | configured)
+    dedicated = {(proto, port): name for name, policy in previous.port_policies.items()
+                 for proto, ports in policy.ports.items() for port in ports}
+    choices = sorted(groups.keys() | configured | dedicated.keys())
     print("MojaTinySec setup")
     for name, detail in errors.items():
         print(f"  {name}: {detail}")
@@ -4259,6 +4431,8 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False, pu
             labels.append("web candidate")
         if key in configured:
             labels.append("configured")
+        if key in dedicated:
+            labels.append(f"port policy {dedicated[key]}")
         if any(row.management for row in rows):
             labels.append("SSH or management")
         if rows and all(row.loopback for row in rows):
@@ -4849,6 +5023,8 @@ def main():
     feed_check.add_argument("candidate", type=Path)
     feed_check.add_argument("--approve-large-change", action="store_true", help="approve a change beyond local update limits")
     feed_check.add_argument("--report", action="store_true", help="show the change and local allowlist overlap as JSON")
+    feed_check.add_argument("--port-policy", help="check the GeoIP database for a named port policy")
+    feed_check.add_argument("--dbip-target", type=Path, help=argparse.SUPPRESS)
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
     tls_check = commands.add_parser("tls-check", help="verify a TLS certificate and report the negotiated key exchange")
     tls_check.add_argument("host", help="hostname or literal IP of the endpoint")
@@ -4877,6 +5053,8 @@ def main():
     replay_cmd.add_argument("source")
     explain_cmd = commands.add_parser("explain", help="show kernel decisions, scope and audit for one IP")
     explain_cmd.add_argument("ip")
+    explain_cmd.add_argument("--port", type=int, help="evaluate the selected destination port")
+    explain_cmd.add_argument("--protocol", choices=("tcp", "udp"), default="tcp")
     preview_cmd = commands.add_parser("preview", help="compare a proposed policy against recent access logs")
     preview_cmd.add_argument("candidate")
     preview_cmd.add_argument("--minutes", type=int, default=60)
@@ -4972,8 +5150,20 @@ def main():
             return run_policy_engine(args.check)
         config = Config(args.config)
         if args.command == "check-feed":
+            if args.dbip_target:
+                if args.provider != "geo" or args.report or args.port_policy is not None:
+                    raise ValueError("the DB-IP updater requires a GeoIP check without report or port selection")
+                policies = [(None, config.geo_policy)]
+                policies.extend((name, policy.geo) for name, policy in config.port_policies.items())
+                names = [name for name, geo in policies if geo.path == args.dbip_target and geo.format == "dbip"]
+                if not names:
+                    raise ValueError("no enabled DB-IP policy uses the managed database")
+                for name in names:
+                    check_feed_replacement(config, "geo", args.candidate, args.approve_large_change, port_policy=name)
+                audit.emit("feed_candidate_ok", provider="geo", large_change_approved=args.approve_large_change)
+                return 0
             changes = check_feed_replacement(config, args.provider, args.candidate, args.approve_large_change,
-                                             report=args.report)
+                                             report=args.report, port_policy=args.port_policy)
             if args.report:
                 allowed = args.approve_large_change or not any(change["exceeds_limit"] for change in changes.values())
                 print(json.dumps({"provider": args.provider, "allowed": allowed,
@@ -5006,13 +5196,14 @@ def main():
                 raise ValueError(f"unknown source: {args.source}")
             replay(config, source, audit)
         elif args.command == "explain":
-            print(json.dumps(explain(config, address(args.ip)), indent=2))
+            port = integer(args.port, 1, 65535) if args.port is not None else None
+            print(json.dumps(explain(config, address(args.ip), port, args.protocol), indent=2))
         elif args.command == "preview":
             report = preview(config, Config(args.candidate), integer(args.minutes, 1, 1440),
                              integer(args.limit, 0, 1000))
             print(json.dumps(report, indent=2))
         elif args.command == "doctor":
-            if config.geo_path or any(config.reputation_paths):
+            if config.geo_paths or any(config.reputation_paths):
                 print("Doctor: loading policy data. Large GeoIP databases may take a while.",
                       file=sys.stderr, flush=True)
             data = Data(config)
@@ -5046,7 +5237,7 @@ def main():
                 print(data.ruleset(config), end="")
             else:
                 audit.emit("config_ok", mode=config.mode, sources=len(config.sources),
-                           rules=len(config.rules), geo_ranges=sum(map(len, data.geo.values())),
+                           rules=len(config.rules), geo_ranges=data.geo_range_count,
                            **data.feed_counts())
     except (EOFError, KeyboardInterrupt):
         return 130

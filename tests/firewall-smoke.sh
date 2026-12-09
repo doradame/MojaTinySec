@@ -317,3 +317,59 @@ python3 mojatinysec.py -c "$scratch/unlocked.json" ruleset | nft -f -
 request http://192.0.2.1:18083/probe
 request 'http://[2001:db8::1]:18083/probe'
 echo 'PASS: Publish Lock blocks late IPv4 and IPv6 DNAT while approved and native ports keep working'
+
+cat > "$scratch/ports.json" <<CONFIG
+{
+  "mode": "enforce",
+  "scope": {"interfaces": ["edge"], "tcp": [18081]},
+  "sources": [{"name": "test", "path": "$scratch/access.jsonl", "format": "json"}],
+  "rules": [{"name": "probe", "paths": ["/port-policy-test"], "ban_seconds": 60}],
+  "port_policies": [{
+    "name": "mail",
+    "tcp": [18080, 18082],
+    "allow": ["192.0.2.4/32"],
+    "geo": {"mode": "allow", "countries": ["IT"], "database": "$scratch/geo.zip"}
+  }]
+}
+CONFIG
+python3 mojatinysec.py -c "$scratch/ports.json" doctor
+python3 mojatinysec.py -c "$scratch/ports.json" run > "$scratch/audit" &
+daemon=$!
+wait_event '"event": "started"'
+request --interface 192.0.2.2 http://192.0.2.1:18080/probe
+request --interface 192.0.2.4 http://192.0.2.1:18080/probe
+request --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
+must_block --interface 192.0.2.5 http://192.0.2.1:18080/probe
+must_block --interface 2001:db8::5 'http://[2001:db8::1]:18082/probe'
+request --interface 192.0.2.5 http://192.0.2.1:18081/probe
+request --interface 192.0.2.5 http://192.0.2.1:18083/probe
+python3 mojatinysec.py -c "$scratch/ports.json" explain 192.0.2.5 --port 18080 | python3 -c '
+import json
+import sys
+report = json.load(sys.stdin)
+assert report["decision"] == "geo_allow" and report["port_policy"] == "mail", report
+'
+python3 mojatinysec.py status --json | python3 -c '
+import json
+import sys
+report = json.load(sys.stdin)
+assert any(counter.get("port_policy") == "mail" and counter["action"] == "drop" and counter["packets"]
+           for counter in report["counters"]), report
+'
+printf '{"ts":%s,"ip":"192.0.2.2","peer_ip":"192.0.2.2","path":"/port-policy-test","status":200}\n' +    "$(date +%s)" >> "$scratch/access.jsonl"
+wait_event '"event": "ban"'
+must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
+request --interface 192.0.2.2 http://192.0.2.1:18080/probe
+
+kill "$daemon"
+wait "$daemon"
+daemon=
+python3 mojatinysec.py -c "$scratch/unlocked.json" run > "$scratch/audit" &
+daemon=$!
+wait_event '"event": "started"'
+request --interface 192.0.2.5 http://192.0.2.1:18080/probe
+if nft list set inet mojatinysec geo_p1_4 >/dev/null 2>&1; then
+    echo 'The removed port policy still has a kernel set' >&2
+    exit 1
+fi
+echo 'PASS: per-port country decisions, exemptions, web ban isolation, counters and cleanup'
