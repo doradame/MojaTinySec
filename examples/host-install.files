@@ -13,6 +13,7 @@
 0644 examples/systemd/mojatinysec-crowdsec-update.timer /etc/systemd/system/mojatinysec-crowdsec-update.timer
 0644 examples/systemd/mojatinysec-reputation-update@.service /etc/systemd/system/mojatinysec-reputation-update@.service
 0644 examples/systemd/mojatinysec-reputation-update@.timer /etc/systemd/system/mojatinysec-reputation-update@.timer
+0644 examples/systemd/mojatinysec-fleet.service /etc/systemd/system/mojatinysec-fleet.service
 0644 examples/Caddyfile /usr/local/share/mojatinysec/Caddyfile
 0644 examples/nginx.conf /usr/local/share/mojatinysec/nginx.conf
 0644 examples/apache2.conf /usr/local/share/mojatinysec/apache2.conf

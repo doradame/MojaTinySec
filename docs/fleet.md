@@ -87,6 +87,8 @@ mojatinysec fleet --state "$state" init --url https://fleet.example.com:8443 --o
 mojatinysec fleet --state "$state" serve --bind 127.0.0.1 --port 8878 --reportedip
 ```
 
+Signed host installs place a hardened `mojatinysec-fleet.service` unit for this topology. Initialize the state first as root — `mojatinysec fleet --state /var/lib/mojatinysec-fleet/fleet.sqlite3 init --url https://fleet.example.com:8443 --output-file /var/lib/mojatinysec-fleet/dashboard-password` — then `systemctl enable --now mojatinysec-fleet`. The unit runs with a dynamic unprivileged user, an empty capability set, and a private state directory; edit the `ExecStart` options to change the port or disable the ReportedIP refresh.
+
 For a persistent deployment, use a fixed private state directory and supervise the command as an unprivileged service. Forward `/`, `/v1/join` and `/v1/sync` to the loopback listener. Preserve `Authorization`, cap request bodies at 32 KiB, and avoid logging Authorization headers or request bodies. Let the proxy handle the certificate and TLS policy. The CLI accepts `--tls-cert` and `--tls-key` for a direct TLS listener on any selected IP and port.
 
 `--output-file` takes an absolute path in an existing private directory and refuses to replace an existing file or symlink. With it, `fleet init` in Basic authentication mode writes the password alone, and `fleet invite` writes the complete invitation. Authelia manages its own login credentials. If you omit the option, the commands retain their existing terminal output. Use a private, unrecorded operator terminal for that workflow.
