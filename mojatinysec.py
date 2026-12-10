@@ -8,6 +8,7 @@ from collections import Counter, OrderedDict
 from contextlib import closing, contextmanager, nullcontext
 import csv
 from dataclasses import dataclass
+import errno
 from datetime import datetime, timezone
 import fcntl
 from functools import lru_cache
@@ -444,7 +445,18 @@ def by_family(blocks):
 
 @contextmanager
 def feed_file(path, limit):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as file:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        # Updaters keep the configured name as a link to the current archive beside it.
+        target = os.readlink(path)
+        if "/" in target:
+            raise ValueError(f"{path} must link to a sibling file in its directory") from error
+        descriptor = os.open(os.path.join(os.path.dirname(path), target), flags)
+    with os.fdopen(descriptor, "rb") as file:
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"{path} must be a regular feed file")

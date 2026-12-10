@@ -253,3 +253,21 @@ class ReputationFeedTests(unittest.TestCase):
             with patch.object(sys, "argv", [*argv, "--approve-large-change"]), patch("builtins.print"):
                 main()
             self.assertIn("192.0.2.10,100,", output.read_text())
+
+    def test_feed_file_follows_only_sibling_symlinks(self):
+        target = self.root / "feed.csv"
+        target.write_text("ip\n")
+        sibling = self.root / "current.csv"
+        sibling.symlink_to(target.name)
+        with sec.feed_file(sibling, 1024) as file:
+            self.assertEqual(file.read(), b"ip\n")
+        outside = self.root / "outside.csv"
+        outside.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "sibling"):
+            with sec.feed_file(outside, 1024):
+                pass
+        chained = self.root / "chained.csv"
+        chained.symlink_to(sibling.name)
+        with self.assertRaises(OSError):
+            with sec.feed_file(chained, 1024):
+                pass
