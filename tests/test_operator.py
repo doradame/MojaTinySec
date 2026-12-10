@@ -1,5 +1,9 @@
+import contextlib
 import json
+import os
 from pathlib import Path
+import socket
+import stat
 from subprocess import CalledProcessError
 import tempfile
 import time
@@ -298,3 +302,27 @@ class OperatorTests(unittest.TestCase):
         state = json.loads((self.root / "active.json").read_text())
         self.assertIsNone(state["trial_expires_at"])
         self.assertEqual(state["mode"], "enforce")
+
+    def test_control_socket_binds_privately_and_rejects_foreign_peers(self):
+        with patch.object(mojatinysec, "RUN_DIR", self.root):
+            control = mojatinysec.Control()
+            self.addCleanup(control.close)
+            self.assertEqual(stat.S_IMODE(os.stat(control.path).st_mode), 0o600)
+            runtime = Mock()
+            runtime.command.return_value = {}
+            with patch.object(mojatinysec.engine, "peer_uid", return_value=os.getuid() + 1):
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(control.path))
+                    client.sendall(b'{"action": "status"}\n')
+                    control.poll(runtime)
+                    client.settimeout(1)
+                    with contextlib.suppress(ConnectionResetError):
+                        self.assertEqual(client.recv(16), b"")
+            runtime.command.assert_not_called()
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(control.path))
+                client.sendall(b'{"action": "status"}\n')
+                control.poll(runtime)
+                client.settimeout(1)
+                self.assertEqual(json.loads(client.recv(4096)), {"ok": True})
+            runtime.command.assert_called_once()

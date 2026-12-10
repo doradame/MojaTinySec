@@ -2513,6 +2513,7 @@ class Control:
         self.path = RUN_DIR / "control.sock"
         self.path.unlink(missing_ok=True)
         self.listener = socket.socket(socket.AF_UNIX)
+        mask = os.umask(0o177)
         try:
             self.listener.bind(str(self.path))
             self.path.chmod(0o600)
@@ -2521,6 +2522,8 @@ class Control:
         except OSError:
             self.close()
             raise
+        finally:
+            os.umask(mask)
 
     def close(self):
         self.listener.close()
@@ -2534,6 +2537,8 @@ class Control:
         with connection:
             connection.settimeout(2)
             try:
+                if engine.peer_uid(connection) != os.getuid():
+                    return
                 with connection.makefile("rb") as request:
                     result = runtime.command(json.loads(request.readline(MAX_CONTROL + 1)))
                 result = {"ok": True, **result}
