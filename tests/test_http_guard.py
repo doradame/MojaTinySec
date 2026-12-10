@@ -1,11 +1,11 @@
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import mojatinysec as sec
@@ -78,7 +78,7 @@ class HttpGuardTests(unittest.TestCase):
                 audit = Mock()
                 seen = []
 
-                def command(verb):
+                def command(verb, seen=seen, stage=stage):
                     seen.append(verb)
                     if verb == stage:
                         target.snippet.write_text(edited)

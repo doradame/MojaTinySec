@@ -1,18 +1,18 @@
-from base64 import b64decode
-from datetime import datetime, timezone
 import gzip
-from hashlib import sha256
 import io
 import json
 import os
-from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 import unittest
+from base64 import b64decode
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request

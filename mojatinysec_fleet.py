@@ -2,21 +2,14 @@
 """Fleet Guard coordinator, enrollment, and probe transport."""
 
 import base64
-from collections import Counter, OrderedDict, deque
-from contextlib import closing, contextmanager
 import csv
-from datetime import datetime, timezone
-from functools import lru_cache
 import hashlib
 import hmac
 import html
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import ipaddress
 import json
 import os
-from pathlib import Path
-from queue import Empty, Queue
 import re
 import secrets
 import signal
@@ -26,12 +19,18 @@ import ssl
 import stat
 import subprocess
 import sys
-from threading import BoundedSemaphore, Event, Lock, Thread
 import time
+from collections import Counter, OrderedDict, deque
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import Empty, Queue
+from threading import BoundedSemaphore, Event, Lock, Thread
 from urllib.parse import urlsplit
 
 import mojatinysec_http as http_guard
-
 
 STATE = Path("/var/lib/mojatinysec-fleet/fleet.sqlite3")
 REPORTEDIP_NAME = "reportedip-reputation.csv"
@@ -1363,7 +1362,7 @@ def request(url, path, payload, secret=None):
     message = json.dumps(request_data, separators=(",", ":")).encode()
     timeout_detail = "Fleet Guard request exceeded the overall deadline"
     try:
-        result = subprocess.run(command, input=message, capture_output=True, timeout=PROBE_REQUEST_TIMEOUT)
+        result = subprocess.run(command, input=message, capture_output=True, timeout=PROBE_REQUEST_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         raise TimeoutError(timeout_detail) from None
     if result.returncode == -signal.SIGALRM:

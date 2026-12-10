@@ -1,11 +1,11 @@
-from collections import Counter
 import gzip
 import json
-from pathlib import Path
 import subprocess
 import tempfile
 import time
 import unittest
+from collections import Counter
+from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 

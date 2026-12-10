@@ -1,11 +1,11 @@
 import json
 import os
-from pathlib import Path
 import socket
 import tempfile
-from threading import Thread
 import time
 import unittest
+from pathlib import Path
+from threading import Thread
 from unittest.mock import Mock, patch
 
 import mojatinysec as sec

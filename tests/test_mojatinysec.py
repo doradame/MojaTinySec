@@ -1,13 +1,13 @@
 import contextlib
 import io
 import json
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
@@ -86,8 +86,8 @@ class MojaTinySecTests(unittest.TestCase):
 
     @staticmethod
     def line(**fields):
-        event = dict(ts=time.time(), ip="192.0.2.10", peer_ip="192.0.2.10",
-                     path="/.git/config", method="GET", host="edge.example", status=404)
+        event = {"ts": time.time(), "ip": "192.0.2.10", "peer_ip": "192.0.2.10",
+                 "path": "/.git/config", "method": "GET", "host": "edge.example", "status": 404}
         return json.dumps(event | fields).encode() + b"\n"
 
     def test_proxy_spoofing_and_encoded_paths(self):

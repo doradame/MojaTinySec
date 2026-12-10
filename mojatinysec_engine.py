@@ -3,11 +3,10 @@
 
 import json
 import os
-from pathlib import Path
 import socket
 import struct
 import time
-
+from pathlib import Path
 
 SOCKET_PATH = Path("/run/mojatinysec/engine.sock")
 MAX_MESSAGE = 16 * 1024 * 1024

@@ -1,16 +1,16 @@
-from contextlib import redirect_stdout
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
-from pathlib import Path
 import shutil
 import ssl
 import subprocess
 import tempfile
-from threading import Thread
 import time
-from types import SimpleNamespace
 import unittest
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import mojatinysec as sec

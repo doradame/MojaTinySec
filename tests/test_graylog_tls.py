@@ -1,10 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
-from http.client import HTTPConnection
-from io import StringIO
 import json
-from pathlib import Path
-from queue import Queue
 import secrets
 import shutil
 import socket
@@ -12,12 +6,17 @@ import ssl
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
+from http.client import HTTPConnection
+from io import StringIO
+from pathlib import Path
+from queue import Queue
+from threading import Event, Thread
 
-from mojatinysec import Audit
 import mojatinysec_fleet as fleet
-
+from mojatinysec import Audit
 
 CLI = Path(__file__).resolve().parents[1] / "mojatinysec.py"
 
@@ -62,7 +61,7 @@ class GraylogTLSTest(unittest.TestCase):
         command = ["-c", str(settings)] if component == "instance" else [
             "fleet", "--state", str(self.directory / "fleet.sqlite")]
         return subprocess.run([sys.executable, str(CLI), *command, "audit-test", "tls-check"],
-                              text=True, capture_output=True, timeout=10)
+                              text=True, capture_output=True, timeout=10, check=False)
 
     def receive(self, listener):
         connection, _ = listener.accept()

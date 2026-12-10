@@ -1,13 +1,13 @@
 import contextlib
 import json
 import os
-from pathlib import Path
 import socket
 import stat
-from subprocess import CalledProcessError
 import tempfile
 import time
 import unittest
+from pathlib import Path
+from subprocess import CalledProcessError
 from unittest.mock import Mock, patch
 
 import mojatinysec
@@ -43,8 +43,8 @@ class OperatorTests(unittest.TestCase):
 
     def test_preview_replays_one_snapshot_for_both_configs(self):
         now = time.time()
-        base = dict(ts=now - 1, ip="192.0.2.4", peer_ip="192.0.2.4",
-                    host="demo.example", path="/probe", status=404)
+        base = {"ts": now - 1, "ip": "192.0.2.4", "peer_ip": "192.0.2.4",
+                "host": "demo.example", "path": "/probe", "status": 404}
         self.log.write_text("\n".join(json.dumps(row) for row in
                             (base, base | {"ts": now - 4000}, base | {"ip": "192.0.2.5"})) + "\n")
         with patch("mojatinysec.nft") as nft:

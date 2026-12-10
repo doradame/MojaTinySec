@@ -3,29 +3,18 @@
 """MojaTinySec service and command-line interface."""
 import argparse
 import base64
-from bisect import bisect_right, insort
-from collections import Counter, OrderedDict
-from contextlib import closing, contextmanager, nullcontext
 import csv
-from dataclasses import dataclass
 import errno
-from datetime import datetime, timezone
 import fcntl
-from functools import lru_cache
-from getpass import getpass
 import gzip
 import hashlib
-from http.client import HTTPException
 import io
 import ipaddress
-from itertools import dropwhile
 import json
 import math
 import os
-from pathlib import Path
 import posixpath
 import pwd
-from queue import Empty, Full, Queue
 import re
 import shlex
 import signal
@@ -35,14 +24,25 @@ import ssl
 import stat
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile, TemporaryFile
-from threading import Lock, Thread
 import time
-from urllib.parse import unquote, urlsplit
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 import zlib
+from bisect import bisect_right, insort
+from collections import Counter, OrderedDict
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from functools import lru_cache
+from getpass import getpass
+from http.client import HTTPException
+from itertools import dropwhile
+from pathlib import Path
+from queue import Empty, Full, Queue
+from tempfile import NamedTemporaryFile, TemporaryFile
+from threading import Lock, Thread
+from urllib.error import HTTPError, URLError
+from urllib.parse import unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
@@ -932,7 +932,7 @@ def fleet_family_entries(rows, family):
 
 
 def fleet_elements(config, snapshot, now):
-    for label, rows in zip(fleet_set_names(config), snapshot or ({}, {})):
+    for label, rows in zip(fleet_set_names(config), snapshot or ({}, {}), strict=False):
         for family in (4, 6):
             name = f"{label}{family}"
             yield f"flush set {TABLE} {name}"
@@ -981,11 +981,12 @@ def firewall_expression_digest(snapshot):
         expressions = []
         for expression in rule["expr"]:
             counter = expression.get("counter")
+            cleaned = expression
             if isinstance(counter, dict):
-                expression = {**expression, "counter": {
+                cleaned = {**expression, "counter": {
                     key: value for key, value in counter.items() if key not in ("packets", "bytes")
                 }}
-            expressions.append(expression)
+            expressions.append(cleaned)
         observed[rule["chain"]].append(expressions)
     return hashlib.sha256(json.dumps(observed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -1564,6 +1565,7 @@ class Audit:
     def forward_tls(self):
         remote = None
         reconnect_at = 0
+        refresh_at = 0
         host = self.graylog["host"]
         while (payload := self.next_payload()) is not None:
             now = time.monotonic()
@@ -1654,8 +1656,8 @@ def parse_line(source, line):
     if source.format == "apache":
         fields = line.decode("utf-8", errors="replace").rstrip("\r\n").split("\t")
         stamp, ip, peer, host, method, path, status = fields
-        record = dict(ts=int(stamp) / 1000, ip=ip, peer_ip=peer,
-                      host=host, method=method, path=path, status=status)
+        record = {"ts": int(stamp) / 1000, "ip": ip, "peer_ip": peer,
+                  "host": host, "method": method, "path": path, "status": status}
     else:
         record = json.loads(line)
     if not isinstance(record, dict):
@@ -1666,9 +1668,9 @@ def parse_line(source, line):
         request = record["request"]
         peer = request["remote_ip"]
         client = request.get("client_ip", peer) if source.ingress == "direct" else request["client_ip"]
-        record = dict(ts=record["ts"], ip=client, peer_ip=peer,
-                      host=request["host"], method=request["method"], path=request["uri"],
-                      status=record["status"])
+        record = {"ts": record["ts"], "ip": client, "peer_ip": peer,
+                  "host": request["host"], "method": request["method"], "path": request["uri"],
+                  "status": record["status"]}
     stamp = float(record["ts"])
     if not math.isfinite(stamp) or stamp <= 0:
         raise ValueError("invalid timestamp")
@@ -2225,7 +2227,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def download_crowdsec(identifier, user, password):
-    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
     request = Request(CROWDSEC_URL.format(identifier), headers={"Authorization": "Basic " + token,
                                                               "Accept": "text/plain", "Accept-Encoding": "gzip"})
     try:
@@ -2719,7 +2721,7 @@ class Runtime:
             yield from self.data.feed_entries(self.config, family)
             if self.config.fleet_kernel:
                 snapshots = self.fleet_applied if self.fleet_applied == self.fleet_snapshot else (None, None)
-                for label, rows in zip(fleet_set_names(self.config), snapshots):
+                for label, rows in zip(fleet_set_names(self.config), snapshots, strict=False):
                     yield f"{label}{family}", fleet_family_entries(rows, family) if rows is not None else None
         names = ("ban4", "ban6", "ban6net")
         if self.trial:
@@ -2739,7 +2741,7 @@ class Runtime:
             self.set_check = None
             self.set_check_at = monotonic + FIREWALL_SET_CHECK
             if self.enforce and all(old is current for old, current in
-                                    zip(job.context, self.set_check_context(job.name))):
+                                    zip(job.context, self.set_check_context(job.name), strict=False)):
                 outcome = job.outcome or ("unverified", "set verifier exited without a result")
                 self.apply_set_check(job.name, *outcome)
             return
@@ -2903,7 +2905,7 @@ class Runtime:
         key = ("fleet-observe", ip)
         if self.policy.allowed(event.client) or self.recent.get(key, 0) > monotonic:
             return
-        for reason, entries in zip(("fleet", "fleet_reportedip"), self.fleet_snapshot):
+        for reason, entries in zip(("fleet", "fleet_reportedip"), self.fleet_snapshot, strict=False):
             if entries.get(ip, 0) > now:
                 self.audit.emit("would_block", source=source.name, ip=ip, rule=reason, ingress=source.ingress)
                 self.remember(key, monotonic + 60)
@@ -3198,14 +3200,13 @@ class Runtime:
                 if self.recent.get(key, 0) > monotonic:
                     continue
                 self.observe_fleet(source, event, now, monotonic)
-                if not self.enforce or source.ingress == "proxied":
-                    if not self.policy.allowed(event.client):
-                        reason = self.data.reason(self.config, event.client, now)
-                        if reason:
-                            self.audit.emit("would_block", source=source.name, site=event.host,
-                                            ip=str(event.client), rule=reason, ingress=source.ingress)
-                            self.remember(key, monotonic + 60)
-                            continue
+                if (not self.enforce or source.ingress == "proxied") and not self.policy.allowed(event.client):
+                    reason = self.data.reason(self.config, event.client, now)
+                    if reason:
+                        self.audit.emit("would_block", source=source.name, site=event.host,
+                                        ip=str(event.client), rule=reason, ingress=source.ingress)
+                        self.remember(key, monotonic + 60)
+                        continue
                 if rule := self.policy.match(source, event):
                     if (self.fleet_probe and not trial and source.ingress == "direct"
                             and rule.name in self.config.fleet_rules
@@ -3546,11 +3547,11 @@ class FirewallRuntime(Runtime):
         for ip, expiry in raw.items():
             if len(ip) > 45:
                 raise ValueError(f"invalid {label} address")
-            ip = fleet.public_ip(ip)
+            address = fleet.public_ip(ip)
             if type(expiry) is not int or not 0 < expiry <= now + lifetime:
                 raise ValueError(f"invalid {label} expiry")
             if expiry > now:
-                result[ip] = expiry
+                result[address] = expiry
         return result
 
     def install_engine_fleet(self, raw_leases, raw_feed):
@@ -3870,7 +3871,7 @@ def recent_audit(ip):
     result = subprocess.run(
         ["journalctl", "-u", "mojatinysec.service", "-u", "mojatinysec-engine.service", "--since", "7 days ago", "--no-pager",
          "-o", "cat", "--grep", "|".join(re.escape(json.dumps(target)) for target in sorted(targets)), "-n", "30"],
-        capture_output=True, text=True, timeout=10
+        capture_output=True, text=True, timeout=10, check=False
     )
     if result.returncode and (result.stderr or result.returncode != 1):
         result.check_returncode()
@@ -4231,7 +4232,7 @@ def discover(docker_socket):
     interfaces = read("interfaces", lambda: json.loads(local_command("ip", "-j", "address", "show")), [])
     defaults = set()
     for family in ("-4", "-6"):
-        routes = read(f"default_routes_{family[1:]}", lambda: json.loads(
+        routes = read(f"default_routes_{family[1:]}", lambda family=family: json.loads(
             local_command("ip", "-j", family, "route", "show", "default")), [])
         defaults.update(route["dev"] for route in routes if "dev" in route)
     interfaces = {
@@ -4465,9 +4466,9 @@ def setup(config_path, output, inventory_only, docker_socket, proposal=False, pu
     selected = ask("Ports to protect (numbers, tcp:PORT, web, or none)",
                    lambda value: port_selection(value, choices, suggested), default_ports)
     for key in sorted(selected):
-        if any(row.management for row in groups.get(key, ())) or key[1] == 22:
-            if not ask(f"Include management port {key[1]}/{key[0]}? (y/n)", yes_no, "n"):
-                selected.remove(key)
+        management = any(row.management for row in groups.get(key, ())) or key[1] == 22
+        if management and not ask(f"Include management port {key[1]}/{key[0]}? (y/n)", yes_no, "n"):
+            selected.remove(key)
     choices = sorted(set(interfaces) | set(previous.interfaces))
     print("\nIngress interfaces")
     for index, name in enumerate(choices, 1):
@@ -4880,7 +4881,7 @@ def ssh_trial_request(destination, *arguments, timeout):
     result = subprocess.run(["ssh", "-T", "-S", "none", "-o", "ControlMaster=no", "-o", "BatchMode=yes",
                              "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5",
                              "-o", "ClearAllForwardings=yes", "--", destination, remote],
-                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()[:600]
         raise OSError(detail or f"SSH exited with status {result.returncode}")
@@ -4946,7 +4947,7 @@ def check_tls_endpoint(host, port, ca_file):
                                     "-verify_return_error", "-showcerts", "-no_ign_eof",
                                     *(["-CAfile", str(ca_file)] if ca_file else [])], stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, errors="replace", timeout=12,
-                                   env={**os.environ, "LC_ALL": "C"})
+                                   env={**os.environ, "LC_ALL": "C"}, check=False)
     except FileNotFoundError:
         raise ValueError("tls-check requires the OpenSSL command-line client") from None
     if handshake.returncode:

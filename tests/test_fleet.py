@@ -1,23 +1,22 @@
 import argparse
 import base64
 import contextlib
-from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection
-from http.client import HTTPMessage
-from importlib.util import find_spec
 import io
 import json
-from pathlib import Path
-from queue import Empty
 import secrets
 import socket
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
 import time
-from types import SimpleNamespace
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection, HTTPMessage
+from importlib.util import find_spec
+from pathlib import Path
+from queue import Empty
+from threading import Event, Thread
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import mojatinysec as sec
