@@ -144,6 +144,8 @@ The bundled DB-IP unit runs without Linux capabilities. It keeps `config.json` r
 
 Local GeoIP CSV readers cap each decompressed input at 128 MiB and limit the number of selected ranges. Local reputation snapshots have a 32 MiB file limit, in addition to entry and expiry checks. Regular files are required for these inputs.
 
+A configured feed path may be a relative or absolute symlink to a regular file, including an archive in a different directory. The symlink must be owned by root, the MojaTinySec reader, or the owner of the directory containing the link. Point the link directly at the archive and keep both directories under the control of trusted operators or publishers. Verify feed permissions with the firewall service and policy engine when using process isolation.
+
 Set `refresh_limits.reputation_changes` to an address change budget for each active CSV feed. Set `refresh_limits.cidr_coverage_percent` to limit the address-space change in each address family for GeoIP and Spamhaus DROP. The coverage comparison measures the address space added or removed as a percentage of the previous coverage. For example, two adjacent IPv4 prefixes that cover exactly the same range as one larger prefix have zero coverage change. An empty or expired previous feed establishes a new baseline.
 
 The bundled ReportedIP, CrowdSec, Spamhaus DROP, DB-IP and AbuseIPDB updaters check the relevant limits before replacing the active file. A rejected update leaves the previous file and its original expiries available across a service restart. Rejections include the counts and limit that blocked the change. Audit output records upstream timestamps or SHA-256 values where available. To validate a manually supplied replacement without publishing it, run `sudo mojatinysec check-feed geo /path/to/candidate.csv.gz` for geographic data or use `check-feed local-csv` for a generic reputation CSV.
@@ -159,6 +161,8 @@ The JSON shows the previous and proposed counts, additions, removals, configured
 A rejected live reload keeps the last accepted in-memory policy. Startup validates the files and establishes its baseline from disk. For feed publishers outside the bundled updaters, use `check-feed` before an atomic replacement so the same limits apply across restarts. After reviewing an exceptional change, use the updater's `--approve-large-change` option or validate the specific candidate with that option before publishing it. Restart the service through the normal rollout workflow to use the approved file as the new live baseline. CrowdSec's download interval still applies.
 
 `mojatinysec setup` accepts multiple feed names. Use `keep` to retain the current choices or `none` to remove reputation from the configuration. Each feed is optional. The fields below take absolute paths.
+
+The ReportedIP, Spamhaus DROP and CrowdSec systemd updaters use the configured output directories, including directories outside `/etc/mojatinysec`. If you add a local filesystem sandbox to those units, allow writes to the specific output directories so the updaters can create temporary files, locks and update stamps beside the feed. Keep the existing paths when upgrading.
 
 | Setup choice | Configuration field | Credentials |
 | --- | --- | --- |

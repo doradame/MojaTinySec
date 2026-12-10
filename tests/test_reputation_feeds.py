@@ -3,6 +3,7 @@ import io
 import json
 import os
 import runpy
+import stat
 import subprocess
 import sys
 import tempfile
@@ -254,17 +255,35 @@ class ReputationFeedTests(unittest.TestCase):
                 main()
             self.assertIn("192.0.2.10,100,", output.read_text())
 
-    def test_feed_file_follows_only_sibling_symlinks(self):
+    def test_feed_file_supports_relative_and_absolute_archive_links(self):
+        target = self.root / "feed.csv"
+        target.write_text("ip\n")
+        subdir = self.root / "current"
+        subdir.mkdir()
+        for path, destination in ((self.root / "relative.csv", target.name),
+                                  (self.root / "absolute.csv", target),
+                                  (subdir / "relative.csv", "../feed.csv"),
+                                  (subdir / "absolute.csv", target)):
+            with self.subTest(path=path):
+                path.symlink_to(destination)
+                with sec.feed_file(path, 1024) as file:
+                    self.assertEqual(file.read(), b"ip\n")
+
+    def test_feed_file_rejects_an_untrusted_owner_and_chained_leaf_links(self):
         target = self.root / "feed.csv"
         target.write_text("ip\n")
         sibling = self.root / "current.csv"
         sibling.symlink_to(target.name)
-        with sec.feed_file(sibling, 1024) as file:
-            self.assertEqual(file.read(), b"ip\n")
-        outside = self.root / "outside.csv"
-        outside.symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "sibling"):
-            with sec.feed_file(outside, 1024):
+        descriptor_stat = os.fstat
+
+        def foreign_link(descriptor):
+            info = descriptor_stat(descriptor)
+            if stat.S_ISLNK(info.st_mode):
+                return SimpleNamespace(st_uid=os.geteuid() + 1)
+            return info
+
+        with patch.object(sec.os, "fstat", side_effect=foreign_link), self.assertRaisesRegex(ValueError, "symlink owner"):
+            with sec.feed_file(sibling, 1024):
                 pass
         chained = self.root / "chained.csv"
         chained.symlink_to(sibling.name)

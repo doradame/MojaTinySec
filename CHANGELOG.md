@@ -6,13 +6,13 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 
 ### Security
 - The control socket now verifies the connecting peer's uid with `SO_PEERCRED` and is created under a private umask.
-- Feed files are opened with `O_NOFOLLOW` and follow only a single symlink to a sibling file, matching the updaters' current-archive links while refusing redirection outside the feed directory.
-- The Fleet coordinator reports `fleet_auth_denied` and `fleet_dashboard_auth_failed` audit events, and repeated Basic authentication failures from one network back off with HTTP 429.
-- The reputation updater units gained the full sandbox set already used elsewhere (`ProtectSystem=strict`, address-family and namespace restrictions, `MemoryDenyWriteExecute`, and related directives).
+- Feed readers open regular files with `O_NOFOLLOW` and allow one trusted archive link, including absolute links and links to a different directory.
+- The Fleet coordinator reports `fleet_auth_denied` and `fleet_dashboard_auth_failed` audit events. Direct TLS backs off repeated failed Basic credentials from the same client network. Correct credentials remain usable.
+- Feed updater units restrict address families, namespaces and executable memory. Managed ReportedIP, Spamhaus DROP and CrowdSec feeds retain support for custom output directories.
 
 ### Added
-- A hardened `mojatinysec-fleet.service` unit for the native coordinator behind an existing HTTPS reverse proxy.
-- Ruff and mypy configuration (`pyproject.toml`), a CI lint job, a coverage floor, and a Python 3.10–3.13 test matrix.
+- A hardened `mojatinysec-fleet.service` unit for the native coordinator behind an existing HTTPS reverse proxy, with bootstrap credentials stored separately.
+- Ruff and mypy configuration (`pyproject.toml`), a coverage floor, and a Python 3.10–3.13 matrix. The required `tests` check verifies both the matrix and lint.
 
 ### Fixed
 - Initialized the TLS Graylog reconnect deadline that was previously only assigned inside the connection path.

@@ -947,36 +947,19 @@ def peer_network(value):
 
 
 class PeerRate:
-    def __init__(self):
+    def __init__(self, burst=PEER_REQUEST_BURST, rate=PEER_REQUEST_RATE):
+        self.burst = burst
+        self.rate = rate
         self.budgets = OrderedDict()
 
     def accept(self, peer, now):
-        credit, previous = self.budgets.pop(peer, (PEER_REQUEST_BURST, now))
-        credit = min(PEER_REQUEST_BURST, credit + (now - previous) * PEER_REQUEST_RATE)
+        credit, previous = self.budgets.pop(peer, (self.burst, now))
+        credit = min(self.burst, credit + (now - previous) * self.rate)
         allowed = credit >= 1
         self.budgets[peer] = (credit - 1 if allowed else credit, now)
         if len(self.budgets) > MAX_PEER_BUDGETS:
             self.budgets.popitem(last=False)
         return allowed
-
-
-class AuthBackoff:
-    def __init__(self):
-        self.budgets = OrderedDict()
-
-    def credit(self, peer, now):
-        balance, previous = self.budgets.get(peer, (AUTH_FAILURE_BURST, now))
-        return min(AUTH_FAILURE_BURST, balance + (now - previous) * AUTH_FAILURE_RATE)
-
-    def blocked(self, peer, now):
-        return self.credit(peer, now) < 1
-
-    def record(self, peer, now):
-        balance = max(self.credit(peer, now) - 1, 0)
-        self.budgets.pop(peer, None)
-        self.budgets[peer] = (balance, now)
-        if len(self.budgets) > MAX_PEER_BUDGETS:
-            self.budgets.popitem(last=False)
 
 
 class Coordinator(ThreadingHTTPServer):
@@ -1005,7 +988,7 @@ class Coordinator(ThreadingHTTPServer):
         self.peer_lock = Lock()
         self.peers = Counter()
         self.rate = PeerRate()
-        self.auth_backoff = AuthBackoff()
+        self.auth_backoff = PeerRate(AUTH_FAILURE_BURST, AUTH_FAILURE_RATE) if tls else None
         self.admission_limited = Counter()
         self.admission_log_at = 0
         super().__init__((bind, port), Handler)
@@ -1200,14 +1183,6 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, content, "text/html; charset=utf-8")
 
     def basic_dashboard_auth(self):
-        peer = peer_network(self.client_address[0])
-        now = time.monotonic()
-        with self.server.peer_lock:
-            blocked = self.server.auth_backoff.blocked(peer, now)
-        if blocked:
-            self.server.report_admission_limits("dashboard_auth")
-            self.respond(429, {"error": "too many failed sign-in attempts"}, headers=(("Retry-After", "60"),))
-            return False
         auth = self.headers.get("Authorization", "")
         try:
             if not auth.startswith("Basic ") or len(auth) > 256:
@@ -1222,8 +1197,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             if auth:
-                with self.server.peer_lock:
-                    self.server.auth_backoff.record(peer, now)
+                # Direct TLS sees the connection source. A loopback HTTP proxy shares its address.
+                if self.server.auth_backoff is not None:
+                    peer = peer_network(self.client_address[0])
+                    with self.server.peer_lock:
+                        allowed = self.server.auth_backoff.accept(peer, time.monotonic())
+                    if not allowed:
+                        self.server.report_admission_limits("dashboard_auth")
+                        self.respond(429, {"error": "too many failed sign-in attempts"},
+                                     headers=(("Retry-After", "60"),))
+                        return False
                 self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0])
             self.respond(401, "Fleet Guard authentication required", "text/plain; charset=utf-8",
                          (("WWW-Authenticate", 'Basic realm="MojaTinySec Fleet Guard"'),))

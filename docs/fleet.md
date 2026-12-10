@@ -87,7 +87,16 @@ mojatinysec fleet --state "$state" init --url https://fleet.example.com:8443 --o
 mojatinysec fleet --state "$state" serve --bind 127.0.0.1 --port 8878 --reportedip
 ```
 
-Signed host installs place a hardened `mojatinysec-fleet.service` unit for this topology. Initialize the state first as root — `mojatinysec fleet --state /var/lib/mojatinysec-fleet/fleet.sqlite3 init --url https://fleet.example.com:8443 --output-file /var/lib/mojatinysec-fleet/dashboard-password` — then `systemctl enable --now mojatinysec-fleet`. The unit runs with a dynamic unprivileged user, an empty capability set, and a private state directory; edit the `ExecStart` options to change the port or disable the ReportedIP refresh.
+Signed host installs supply `mojatinysec-fleet.service` for this topology. For a fresh native deployment, initialize it from a root shell. Store the bootstrap password in a root-private directory outside the service's state.
+
+```sh
+bootstrap_dir=$(mktemp -d /root/mojatinysec-fleet.XXXXXX)
+mojatinysec fleet --state /var/lib/mojatinysec-fleet/fleet.sqlite3 init \
+  --url https://fleet.example.com:8443 --output-file "$bootstrap_dir/dashboard-password"
+systemctl enable --now mojatinysec-fleet
+```
+
+Import the password into your password manager and remove the bootstrap copy after import. If an earlier setup put the password under `/var/lib/mojatinysec-fleet`, move it to root-private storage before starting the unit. The unit runs with a dynamic unprivileged user, an empty capability set, and a private state directory. Use a systemd drop-in to change its port or disable the ReportedIP refresh.
 
 For a persistent deployment, use a fixed private state directory and supervise the command as an unprivileged service. Forward `/`, `/v1/join` and `/v1/sync` to the loopback listener. Preserve `Authorization`, cap request bodies at 32 KiB, and avoid logging Authorization headers or request bodies. Let the proxy handle the certificate and TLS policy. The CLI accepts `--tls-cert` and `--tls-key` for a direct TLS listener on any selected IP and port.
 
@@ -95,7 +104,9 @@ For a persistent deployment, use a fixed private state directory and supervise t
 
 ## Forward coordinator audit to Graylog
 
-The coordinator writes JSON audit events to its local service log. It reports `fleet_auth_denied` for rejected probe requests and `fleet_dashboard_auth_failed` for failed dashboard sign-ins; repeated Basic authentication failures from one network back off with HTTP 429 and are aggregated under `fleet_admission_limited`. Behind a shared reverse proxy, the failure budget is shared by all dashboard clients. To enable direct GELF forwarding, place an `audit.json` file next to the SQLite state database. Both Compose profiles mount this directory at `/var/lib/mojatinysec-fleet`. On the host, use the active `FLEET_STATE_DIR` and make the file readable by the coordinator with owner and group `10001:10001` and mode `0600`. A native coordinator can select a different file with `mojatinysec fleet --audit-config /etc/mojatinysec/fleet-audit.json serve ...`.
+The coordinator writes JSON audit events to its local service log. It reports `fleet_auth_denied` for rejected probe requests and `fleet_dashboard_auth_failed` for failed dashboard sign-ins. On a direct TLS listener, repeated failed Basic credentials from a single IPv4 address or IPv6 /64 receive HTTP 429 and are counted in `fleet_admission_limited`. Valid credentials continue through normal authentication. For a loopback HTTP listener behind a reverse proxy, apply client-specific login limits at the gateway using the client address the gateway has verified. The bundled SSO profile handles dashboard authentication through Authelia.
+
+To enable direct GELF forwarding, place an `audit.json` file next to the SQLite state database. Both Compose profiles mount this directory at `/var/lib/mojatinysec-fleet`. On the host, use the active `FLEET_STATE_DIR` and make the file readable by the coordinator with owner and group `10001:10001` and mode `0600`. A native coordinator can select a different file with `mojatinysec fleet --audit-config /etc/mojatinysec/fleet-audit.json serve ...`.
 
 ```json
 {

@@ -189,14 +189,12 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(connection.recv_into.call_count, 2)
 
     def test_peer_rate_tracks_ipv6_prefixes_with_a_bounded_budget(self):
-        quota = fleet.PeerRate()
+        quota = fleet.PeerRate(burst=2, rate=1)
         peer = fleet.peer_network("2001:db8:61::1")
         self.assertEqual(peer, fleet.peer_network("2001:db8:61::2"))
         self.assertNotEqual(peer, fleet.peer_network("2001:db8:62::1"))
         self.assertEqual(fleet.peer_network("::ffff:192.0.2.1"), fleet.peer_network("192.0.2.1"))
-        with patch.object(fleet, "PEER_REQUEST_BURST", 2), patch.object(fleet, "PEER_REQUEST_RATE", 1), patch.object(
-            fleet, "MAX_PEER_BUDGETS", 2
-        ):
+        with patch.object(fleet, "MAX_PEER_BUDGETS", 2):
             self.assertTrue(quota.accept(peer, 10))
             self.assertTrue(quota.accept(peer, 10))
             self.assertFalse(quota.accept(peer, 10.5))
@@ -955,7 +953,7 @@ class FleetTests(unittest.TestCase):
                 worker.join()
 
 
-    def test_auth_failures_are_audited_and_the_dashboard_password_backs_off(self):
+    def test_proxy_clients_keep_access_and_failures_are_audited(self):
         audit = Mock()
         with fleet.Coordinator(0, self.state, emit=audit) as server:
             def request(headers, path="/", method="GET", body=None):
@@ -978,9 +976,25 @@ class FleetTests(unittest.TestCase):
                 self.assertEqual(request(wrong), 401)
             failures = [call for call in audit.call_args_list if call.args[0] == "fleet_dashboard_auth_failed"]
             self.assertEqual(len(failures), fleet.AUTH_FAILURE_BURST)
-            self.assertEqual(request(wrong), 429)
+            self.assertEqual(request(wrong), 401)
             good = {"Authorization": "Basic " + base64.b64encode(f"admin:{self.admin}".encode()).decode()}
-            self.assertEqual(request(good), 429)
+            self.assertEqual(request(good), 200)
+
+    def test_direct_tls_backoff_limits_only_failed_credentials(self):
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, tls=Mock(), emit=audit) as server:
+            handler = object.__new__(fleet.Handler)
+            handler.server = server
+            handler.client_address = ("192.0.2.3", 12345)
+            handler.respond = Mock()
+            handler.headers = {"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode()}
+            for _ in range(fleet.AUTH_FAILURE_BURST):
+                self.assertFalse(handler.basic_dashboard_auth())
+                self.assertEqual(handler.respond.call_args.args[0], 401)
+            self.assertFalse(handler.basic_dashboard_auth())
+            self.assertEqual(handler.respond.call_args.args[0], 429)
+            handler.headers = {"Authorization": "Basic " + base64.b64encode(f"admin:{self.admin}".encode()).decode()}
+            self.assertTrue(handler.basic_dashboard_auth())
 
 
 if __name__ == "__main__":

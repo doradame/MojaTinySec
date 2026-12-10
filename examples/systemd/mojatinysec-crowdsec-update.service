@@ -13,10 +13,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-ProtectHome=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ReadWritePaths=/etc/mojatinysec
+# The configured output and update stamp can live at any absolute path.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
 RestrictSUIDSGID=yes

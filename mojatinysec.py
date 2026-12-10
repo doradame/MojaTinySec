@@ -445,17 +445,27 @@ def by_family(blocks):
 
 @contextmanager
 def feed_file(path, limit):
+    path = Path(path)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    directory = os.open(path.parent, os.O_DIRECTORY | os.O_PATH)
     try:
-        descriptor = os.open(path, flags)
-    except OSError as error:
-        if error.errno != errno.ELOOP:
-            raise
-        # Updaters keep the configured name as a link to the current archive beside it.
-        target = os.readlink(path)
-        if "/" in target:
-            raise ValueError(f"{path} must link to a sibling file in its directory") from error
-        descriptor = os.open(os.path.join(os.path.dirname(path), target), flags)
+        try:
+            descriptor = os.open(path.name, flags, dir_fd=directory)
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
+            # Pin the configured link so archive rotation cannot swap it between validation and readlink.
+            link = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                owners = (0, os.geteuid(), os.fstat(directory).st_uid)
+                if os.fstat(link).st_uid not in owners:
+                    raise ValueError(f"untrusted feed symlink owner for {path}") from error
+                target = os.readlink("", dir_fd=link)
+            finally:
+                os.close(link)
+            descriptor = os.open(target, flags, dir_fd=directory)
+    finally:
+        os.close(directory)
     with os.fdopen(descriptor, "rb") as file:
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode):
