@@ -254,7 +254,8 @@ class FleetTests(unittest.TestCase):
     def test_unknown_probe_is_rejected_before_body_and_without_writer(self):
         handler = object.__new__(fleet.Handler)
         handler.path = "/v1/sync"
-        handler.server = SimpleNamespace(path=self.state)
+        handler.server = SimpleNamespace(path=self.state, emit=Mock())
+        handler.client_address = ("127.0.0.1", 12345)
         handler.headers = HTTPMessage()
         handler.headers.add_header("Content-Length", "2")
         handler.headers.add_header("Content-Type", "application/json")
@@ -953,6 +954,34 @@ class FleetTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+
+    def test_auth_failures_are_audited_and_the_dashboard_password_backs_off(self):
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, emit=audit) as server:
+            def request(headers, path="/", method="GET", body=None):
+                worker = Thread(target=server.handle_request, daemon=True)
+                worker.start()
+                with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
+                    client.request(method, path, body, headers)
+                    status = client.getresponse().status
+                worker.join(timeout=2)
+                return status
+
+            bearer = {"Authorization": "Bearer " + "x" * 43, "Content-Type": "application/json"}
+            self.assertEqual(request(bearer, "/v1/sync", "POST", "{}"), 403)
+            audit.assert_any_call("fleet_auth_denied", path="/v1/sync", peer="127.0.0.1",
+                                  detail="probe is not authorized")
+
+            self.assertEqual(request({}), 401)  # a plain challenge consumes no budget
+            wrong = {"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode()}
+            for _ in range(fleet.AUTH_FAILURE_BURST):
+                self.assertEqual(request(wrong), 401)
+            failures = [call for call in audit.call_args_list if call.args[0] == "fleet_dashboard_auth_failed"]
+            self.assertEqual(len(failures), fleet.AUTH_FAILURE_BURST)
+            self.assertEqual(request(wrong), 429)
+            good = {"Authorization": "Basic " + base64.b64encode(f"admin:{self.admin}".encode()).decode()}
+            self.assertEqual(request(good), 429)
 
 
 if __name__ == "__main__":

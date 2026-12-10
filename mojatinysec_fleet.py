@@ -59,6 +59,8 @@ MAX_GATEWAY_PEER_CONNECTIONS = 12
 PEER_REQUEST_RATE = 40
 PEER_REQUEST_BURST = 80
 MAX_PEER_BUDGETS = 2048
+AUTH_FAILURE_BURST = 5
+AUTH_FAILURE_RATE = 1 / 60
 ADMISSION_LOG_INTERVAL = 30
 MAX_RESPONSE = 2 * 1024 * 1024
 SIGNAL_LIFETIME = 3600
@@ -959,6 +961,25 @@ class PeerRate:
         return allowed
 
 
+class AuthBackoff:
+    def __init__(self):
+        self.budgets = OrderedDict()
+
+    def credit(self, peer, now):
+        balance, previous = self.budgets.get(peer, (AUTH_FAILURE_BURST, now))
+        return min(AUTH_FAILURE_BURST, balance + (now - previous) * AUTH_FAILURE_RATE)
+
+    def blocked(self, peer, now):
+        return self.credit(peer, now) < 1
+
+    def record(self, peer, now):
+        balance = max(self.credit(peer, now) - 1, 0)
+        self.budgets.pop(peer, None)
+        self.budgets[peer] = (balance, now)
+        if len(self.budgets) > MAX_PEER_BUDGETS:
+            self.budgets.popitem(last=False)
+
+
 class Coordinator(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
@@ -985,6 +1006,7 @@ class Coordinator(ThreadingHTTPServer):
         self.peer_lock = Lock()
         self.peers = Counter()
         self.rate = PeerRate()
+        self.auth_backoff = AuthBackoff()
         self.admission_limited = Counter()
         self.admission_log_at = 0
         super().__init__((bind, port), Handler)
@@ -1165,6 +1187,7 @@ class Handler(BaseHTTPRequestHandler):
             identities = self.headers.get_all(ADMIN_PROXY_HEADER) or []
             if (not ipaddress.ip_address(self.client_address[0]).is_loopback
                     or len(identities) != 1 or not ADMIN_IDENTITY.fullmatch(identities[0])):
+                self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0], gateway=True)
                 self.respond(403, {"error": "dashboard requires the authenticated gateway"})
                 return
         elif not self.basic_dashboard_auth():
@@ -1178,8 +1201,16 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, content, "text/html; charset=utf-8")
 
     def basic_dashboard_auth(self):
+        peer = peer_network(self.client_address[0])
+        now = time.monotonic()
+        with self.server.peer_lock:
+            blocked = self.server.auth_backoff.blocked(peer, now)
+        if blocked:
+            self.server.report_admission_limits("dashboard_auth")
+            self.respond(429, {"error": "too many failed sign-in attempts"}, headers=(("Retry-After", "60"),))
+            return False
+        auth = self.headers.get("Authorization", "")
         try:
-            auth = self.headers.get("Authorization", "")
             if not auth.startswith("Basic ") or len(auth) > 256:
                 raise ValueError
             user, sep, password = base64.b64decode(auth[6:], validate=True).decode("ascii").partition(":")
@@ -1191,6 +1222,10 @@ class Handler(BaseHTTPRequestHandler):
             if not hmac.compare_digest(expected, supplied):
                 raise ValueError
         except ValueError:
+            if auth:
+                with self.server.peer_lock:
+                    self.server.auth_backoff.record(peer, now)
+                self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0])
             self.respond(401, "Fleet Guard authentication required", "text/plain; charset=utf-8",
                          (("WWW-Authenticate", 'Basic realm="MojaTinySec Fleet Guard"'),))
             return False
@@ -1244,7 +1279,8 @@ class Handler(BaseHTTPRequestHandler):
                 if "vote_signatures" in payload:
                     answer["vote_signatures_ack"] = signal_receipt(payload["vote_signatures"])
             self.respond(200, answer)
-        except Denied:
+        except Denied as error:
+            self.server.emit("fleet_auth_denied", path=self.path, peer=self.client_address[0], detail=str(error))
             self.respond(403, {"error": "Fleet Guard authorization denied"})
         except (ValueError, KeyError, RecursionError):
             self.respond(400, {"error": "invalid Fleet Guard request"})

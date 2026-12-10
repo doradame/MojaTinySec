@@ -93,7 +93,7 @@ For a persistent deployment, use a fixed private state directory and supervise t
 
 ## Forward coordinator audit to Graylog
 
-The coordinator writes JSON audit events to its local service log. To enable direct GELF forwarding, place an `audit.json` file next to the SQLite state database. Both Compose profiles mount this directory at `/var/lib/mojatinysec-fleet`. On the host, use the active `FLEET_STATE_DIR` and make the file readable by the coordinator with owner and group `10001:10001` and mode `0600`. A native coordinator can select a different file with `mojatinysec fleet --audit-config /etc/mojatinysec/fleet-audit.json serve ...`.
+The coordinator writes JSON audit events to its local service log. It reports `fleet_auth_denied` for rejected probe requests and `fleet_dashboard_auth_failed` for failed dashboard sign-ins; repeated Basic authentication failures from one network back off with HTTP 429 and are aggregated under `fleet_admission_limited`. Behind a shared reverse proxy, the failure budget is shared by all dashboard clients. To enable direct GELF forwarding, place an `audit.json` file next to the SQLite state database. Both Compose profiles mount this directory at `/var/lib/mojatinysec-fleet`. On the host, use the active `FLEET_STATE_DIR` and make the file readable by the coordinator with owner and group `10001:10001` and mode `0600`. A native coordinator can select a different file with `mojatinysec fleet --audit-config /etc/mojatinysec/fleet-audit.json serve ...`.
 
 ```json
 {
