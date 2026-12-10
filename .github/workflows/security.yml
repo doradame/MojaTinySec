@@ -10,17 +10,40 @@ permissions:
 
 jobs:
   tests:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python }}
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends git openssh-client openssl python3-cryptography
-      - run: python3 -m unittest discover -s tests
+          sudo apt-get install -y --no-install-recommends git openssh-client openssl
+      - run: python -m pip install coverage cryptography
+      - run: python -m coverage run -m unittest discover -s tests
+      - run: python -m coverage report --include='mojatinysec*' --fail-under=76
       - run: sh -n install.sh
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ruff==0.17.6 mypy==2.4.1
+      - run: python -m ruff check .
+      - run: python -m mypy mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py
 
   kernel:
     runs-on: ubuntu-24.04
