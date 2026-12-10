@@ -89,6 +89,27 @@ class SetupTests(unittest.TestCase):
             self.assertIn("unchanged", output)
             self.assertEqual(path.stat().st_ino, initial_inode)
 
+    def test_remove_source_keeps_remaining_rule_scopes_and_updates_fleet_votes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            source = {"format": "json", "ingress": "direct"}
+            original = {
+                "sources": [dict(source, name="edge", path="/logs/edge"),
+                            dict(source, name="other", path="/logs/other")],
+                "rules": [{"name": "edge-probe", "sources": ["edge"], "paths": ["/probe"]},
+                          {"name": "both-probe", "sources": ["edge", "other"], "paths": ["/probe"]},
+                          {"name": "global-probe", "paths": ["/probe"]}],
+                "fleet": {"credentials": "/etc/mojatinysec/node.json", "rules": ["edge-probe", "both-probe"]},
+            }
+            path.write_text(json.dumps(original))
+            output = self.run_setup(path, ["web", "", "", "remove edge", "done", "", "y"])
+            updated = json.loads(path.read_text())
+            self.assertIn("Removed rule edge-probe", output)
+            self.assertEqual([item["name"] for item in updated["sources"]], ["other"])
+            self.assertEqual(updated["rules"],
+                             [dict(original["rules"][1], sources=["other"]), original["rules"][2]])
+            self.assertEqual(updated["fleet"]["rules"], ["both-probe"])
+
     def test_proposal_does_not_change_installed_config(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"

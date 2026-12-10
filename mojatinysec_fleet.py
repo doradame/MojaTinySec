@@ -106,7 +106,8 @@ def build_version():
     if not entry.is_file():
         entry = folder / "mojatinysec"
     build = hashlib.sha256()
-    for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py"):
+    for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
+                 folder / "mojatinysec_files.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
     return "0.2.0+" + build.hexdigest()[:12]
 
@@ -618,8 +619,8 @@ def validated_sync(payload, now):
         if not isinstance(event, dict) or set(event) != {"ip", "rule", "stamp"} or type(event["stamp"]) is not int:
             raise ValueError("invalid Fleet Guard signal")
         ip, rule, stamp = public_ip(event["ip"]), name(event["rule"]), event["stamp"]
-        if now - SIGNAL_LIFETIME <= stamp <= now + 30:
-            events.append((ip, rule, min(now, stamp), signatures[index] if signatures and stamp <= now else None))
+        if now - SIGNAL_LIFETIME <= stamp <= now + 30 and (not signatures or stamp <= now):
+            events.append((ip, rule, min(now, stamp), signatures[index] if signatures else None))
     info = probe_info(payload["probe_info"]) if "probe_info" in payload else None
     return events, http_guard.validate_report(payload.get("http_guards", [])), info
 
@@ -991,6 +992,7 @@ class Coordinator(ThreadingHTTPServer):
         self.auth_backoff = PeerRate(AUTH_FAILURE_BURST, AUTH_FAILURE_RATE) if tls else None
         self.admission_limited = Counter()
         self.admission_log_at = 0
+        self.reportedip_warning_at = 0
         super().__init__((bind, port), Handler)
 
     def report_admission_limits(self, reason=None):
@@ -1066,12 +1068,22 @@ class Coordinator(ThreadingHTTPServer):
         try:
             with path.open("rb") as file:
                 content = file.read(MAX_RESPONSE // 2 + 1)
+            if len(content) > MAX_RESPONSE // 2:
+                raise ValueError("Fleet Guard ReportedIP snapshot is too large")
+            digest = hashlib.sha256(content).hexdigest()
+            return {"feed_version": digest, "reportedip": content.decode("utf-8") if digest != version else None}
         except FileNotFoundError:
             return {"feed_version": "", "reportedip": None}
-        if len(content) > MAX_RESPONSE // 2:
-            raise ValueError("Fleet Guard ReportedIP snapshot is too large")
-        digest = hashlib.sha256(content).hexdigest()
-        return {"feed_version": digest, "reportedip": content.decode("utf-8") if digest != version else None}
+        except (OSError, ValueError) as error:
+            now = time.monotonic()
+            with self.peer_lock:
+                warn = now >= self.reportedip_warning_at
+                if warn:
+                    self.reportedip_warning_at = now + 60
+            if warn:
+                self.emit("fleet_reportedip_unavailable", level=4, detail=str(error)[:180])
+            # Keep the probe's last accepted feed and its original expiries.
+            return {"feed_version": version, "reportedip": None}
 
 
 class DeadlineInput(io.RawIOBase):
@@ -1147,19 +1159,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, status, body, mime="application/json", headers=()):
         content = (json.dumps(body, ensure_ascii=True) if mime == "application/json" else body).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Strict-Transport-Security", "max-age=31536000")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-        for key, value in headers:
-            self.send_header(key, value)
-        self.end_headers()
-        self.write_timeout()
-        self.wfile.write(content)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            for key, value in headers:
+                self.send_header(key, value)
+            self.end_headers()
+            self.write_timeout()
+            self.wfile.write(content)
+        except (ConnectionError, ssl.SSLError):
+            self.close_connection = True
 
     def do_GET(self):
         if self.path not in ("/", "/?range=7d"):
@@ -1258,9 +1273,9 @@ class Handler(BaseHTTPRequestHandler):
                           **self.server.reportedip(payload["feed_version"])}
                 if payload.get("quorum_proof"):
                     answer["quorum_proof"] = True
-                if "vote_signatures" in payload:
+                # The existing receipt protocol lets signing probes retry until the clocks agree.
+                if "vote_signatures" in payload and all(event["stamp"] <= now for event in payload["signals"]):
                     answer["vote_signatures_ack"] = signal_receipt(payload["vote_signatures"])
-            self.respond(200, answer)
         except Denied as error:
             self.server.emit("fleet_auth_denied", path=self.path, peer=self.client_address[0], detail=str(error))
             self.respond(403, {"error": "Fleet Guard authorization denied"})
@@ -1270,6 +1285,8 @@ class Handler(BaseHTTPRequestHandler):
             raise
         except (sqlite3.Error, OSError):
             self.respond(503, {"error": "coordinator unavailable"})
+        else:
+            self.respond(200, answer)
 
 
 def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None, trusted_edge_peer=False):

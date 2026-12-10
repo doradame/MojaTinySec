@@ -113,6 +113,18 @@ class MojaTinySecTests(unittest.TestCase):
             rule = policy.match(source, mojatinysec.parse_line(source, line))
             self.assertEqual(rule.name if rule else None, expected)
 
+    def test_logged_absolute_urls_use_the_same_rule_paths(self):
+        config = self.config(rules=[{"name": "exact", "paths": ["/news"]},
+                                    {"name": "prefix", "prefixes": ["/assets/"]}])
+        source = config.sources[0]
+        for path, target, name in (("https://edge.example/news?lang=en", "/news", "exact"),
+                                   ("http://[2001:db8::1]:8080/assets/banner", "/assets/banner", "prefix")):
+            with self.subTest(path=path):
+                event = mojatinysec.parse_line(source, self.line(path=path))
+                self.assertEqual(event.path, target)
+                self.assertEqual(mojatinysec.Policy(config).match(source, event).name, name)
+        self.assertEqual(mojatinysec.normalized_path("https://edge.example?lang=en"), "/")
+
     def test_optional_probe_rules_require_distinct_denied_paths_in_window(self):
         pack = Path(__file__).resolve().parents[1] / "examples/fleet-probe-rules.json"
         rules = json.loads(pack.read_text())

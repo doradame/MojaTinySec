@@ -17,7 +17,7 @@ CI also lints and type-checks every change. To run the same checks locally, `pip
 
 ```sh
 python3 -m ruff check .
-python3 -m mypy mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py
+python3 -m mypy mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py
 python3 -m coverage run -m unittest discover -s tests && python3 -m coverage report --include='mojatinysec*'
 ```
 

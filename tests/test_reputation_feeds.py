@@ -1,3 +1,4 @@
+import errno
 import gzip
 import io
 import json
@@ -13,6 +14,7 @@ from base64 import b64decode
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
+from struct import pack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -213,7 +215,7 @@ class ReputationFeedTests(unittest.TestCase):
         key.write_text("synthetic-test-key\n")
         key.chmod(0o600)
         download = Mock(return_value={"meta": {"generatedAt": "2026-11-29T08:00:00Z"},
-                                      "data": [{"ipAddress": "192.0.2.10", "abuseConfidenceScore": 100}]})
+                                      "data": [{"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100}]})
         with patch.dict(main.__globals__, {"OUTPUT": output, "KEY_FILE": key, "CONFIG": installed, "download": download}), \
                 patch.dict(os.environ, {}, clear=True), patch.object(sec.time, "time", return_value=self.now):
             with patch.object(sys, "argv", [str(updater), "--if-configured"]):
@@ -222,7 +224,7 @@ class ReputationFeedTests(unittest.TestCase):
             with patch.object(sys, "argv", [str(updater), "-c", str(proposal)]), patch("builtins.print"):
                 main()
         download.assert_called_once_with("synthetic-test-key")
-        self.assertIn("192.0.2.10,100,", output.read_text())
+        self.assertIn("8.8.8.8,100,", output.read_text())
 
     def test_abuseipdb_checks_change_budget_before_replacement(self):
         project = Path(__file__).resolve().parents[1]
@@ -238,7 +240,7 @@ class ReputationFeedTests(unittest.TestCase):
         key.write_text("synthetic-test-key\n")
         key.chmod(0o600)
         payload = {"meta": {"generatedAt": datetime.fromtimestamp(now, timezone.utc).isoformat()},
-                   "data": [{"ipAddress": "192.0.2.10", "abuseConfidenceScore": 100}]}
+                   "data": [{"ipAddress": "8.8.8.8", "abuseConfidenceScore": 100}]}
 
         def verify(command, *, check):
             return subprocess.run([command[0], str(project / "mojatinysec.py"), *command[2:]],
@@ -253,7 +255,35 @@ class ReputationFeedTests(unittest.TestCase):
             self.assertEqual(output.read_text(), original)
             with patch.object(sys, "argv", [*argv, "--approve-large-change"]), patch("builtins.print"):
                 main()
-            self.assertIn("192.0.2.10,100,", output.read_text())
+            self.assertIn("8.8.8.8,100,", output.read_text())
+
+    def test_abuseipdb_filters_non_global_hosts_and_merges_mapped_addresses(self):
+        updater = Path(__file__).resolve().parents[1] / "examples/update-abuseipdb"
+        feed_rows = runpy.run_path(str(updater))["feed_rows"]
+        rows = [("8.8.8.8", 95), ("::ffff:8.8.8.8", 99), ("::ffff:10.0.0.1", 100), ("127.0.0.1", 100),
+                ("fe80::1", 100), ("224.0.0.1", 100), ("100.64.0.1", 100), ("2001:4860:4860::8888", 98)]
+        payload = {"meta": {"generatedAt": datetime.fromtimestamp(self.now, timezone.utc).isoformat()},
+                   "data": [{"ipAddress": ip, "abuseConfidenceScore": score} for ip, score in rows]}
+        self.assertEqual(feed_rows(payload, self.now), [("8.8.8.8", 99, self.now + 172800),
+                                                       ("2001:4860:4860::8888", 98, self.now + 172800)])
+
+    def test_feed_publication_preserves_the_existing_read_acl(self):
+        self.reported.write_text("before")
+        acl = pack("<I", 2) + b"".join(pack("<HHI", *entry) for entry in
+                                      ((1, 6, 0xFFFFFFFF), (2, 4, 65534), (4, 0, 0xFFFFFFFF),
+                                       (16, 4, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)))
+        try:
+            os.setxattr(self.reported, "system.posix_acl_access", acl)
+        except OSError as error:
+            if error.errno == errno.ENOTSUP:
+                self.skipTest("filesystem does not support POSIX access ACLs")
+            raise
+        before = self.reported.stat()
+        with sec.publish_reputation(sec.Config(raw={}), self.reported, "reportedip", False) as out:
+            out.write("after")
+        self.assertNotEqual(self.reported.stat().st_ino, before.st_ino)
+        self.assertEqual(self.reported.stat().st_gid, before.st_gid)
+        self.assertEqual(os.getxattr(self.reported, "system.posix_acl_access"), acl)
 
     def test_feed_file_supports_relative_and_absolute_archive_links(self):
         target = self.root / "feed.csv"

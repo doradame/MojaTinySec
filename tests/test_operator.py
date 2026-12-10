@@ -205,6 +205,36 @@ class OperatorTests(unittest.TestCase):
         probe.set_vote_policy.assert_called_with(False, {"probe"})
         self.assertFalse(probe.inventory["trial"])
 
+    def test_stopped_trial_replays_only_unexpired_leases_for_the_installed_coordinator(self):
+        credentials = self.root / "node.json"
+        credentials.write_text('{"url":"https://fleet.example.test","token":"fixture"}')
+        credentials.chmod(0o600)
+        settings = {"credentials": str(credentials), "mode": "enforce", "reportedip": True}
+        base = dict(self.proposed, fleet=settings)
+        self.installed.write_text(json.dumps(base))
+        runtime = self.runtime()
+        candidate = mojatinysec.Config(raw=dict(base, fleet=dict(settings, mode="observe")))
+        with patch.object(mojatinysec.time, "time", return_value=1000), patch.object(
+            mojatinysec, "nft"
+        ) as nft, patch.object(mojatinysec, "firewall_snapshot", return_value=None), patch.object(
+            runtime, "start_fleet"
+        ), patch.object(runtime, "trial_check", return_value=0):
+            runtime.update_fleet(({"8.8.8.8": 1060, "9.9.9.9": 1001}, {"1.1.1.1": 1020}), 0)
+            runtime.begin_trial(candidate, 60)
+            self.assertTrue((self.root / "trial.json").is_file())
+            with patch.object(mojatinysec.time, "time", return_value=1005):
+                mojatinysec.recover_trial(runtime.audit)
+                script = nft.call_args.kwargs["script"]
+                self.assertIn("8.8.8.8 timeout 55s", script)
+                self.assertIn("1.1.1.1 timeout 15s", script)
+                self.assertNotIn("9.9.9.9", script)
+                self.assertEqual(mojatinysec.saved_fleet_leases(runtime.trial.fleet_scope, runtime.audit),
+                                 ({"8.8.8.8": 1060}, {"1.1.1.1": 1020}))
+        self.assertFalse((self.root / "trial.json").exists())
+        credentials.write_text('{"url":"https://replacement.example.test","token":"fixture"}')
+        scope = mojatinysec.fleet_lease_scope(mojatinysec.Config(self.installed))
+        self.assertIsNone(mojatinysec.saved_fleet_leases(scope, runtime.audit))
+
     def test_trial_rejects_an_over_budget_update_to_a_shared_feed(self):
         feed = self.root / "reputation.csv"
         expiry = int(time.time()) + 600

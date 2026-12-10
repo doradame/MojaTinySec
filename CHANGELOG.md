@@ -16,6 +16,11 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 
 ### Fixed
 - Initialized the TLS Graylog reconnect deadline that was previously only assigned inside the connection path.
+- Match HTTP paths consistently when access logs contain full request URLs. Wait for the coordinator clock to reach a future-dated signed Fleet vote before confirming its signature.
+- Keep Fleet lease sync available when the optional ReportedIP snapshot is temporarily unreadable, including during a native coordinator refresh.
+- Preserve the configured read group and per-file access ACL when bundled feed updaters replace a snapshot. Ignore non-public AbuseIPDB addresses and normalize IPv4-mapped hosts.
+- Wake the isolated firewall service on socket activity, preserve accepted Fleet leases through trial recovery until their original expiry, and handle client disconnects during Fleet HTTP replies.
+- Let operators remove log sources from guided setup and review any affected detection rules before saving.
 
 ## 0.2.0 — 2026-12-10
 

@@ -705,6 +705,7 @@ class FeedStatusTests(unittest.TestCase):
             "directory=/etc/mojatinysec", "directory=" + shlex.quote(str(self.directory)))
         command = shlex.join([sys.executable, str(ROOT / "mojatinysec.py")])
         script = script.replace("/usr/local/sbin/mojatinysec", command)
+        script = script.replace('"/usr/local/sbin"', repr(str(ROOT)))
         environment = {**os.environ, "PATH": str(self.directory) + ":" + os.environ["PATH"],
                        "TEST_ARCHIVE": str(archive), "COUNT_FILE": str(counter)}
         for _ in range(2):

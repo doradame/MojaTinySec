@@ -76,6 +76,75 @@ class FleetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid Fleet Guard audit configuration"):
                 sec.fleet_audit(args)
 
+    def sync_http(self, server, token, payload):
+        listener = Thread(target=server.handle_request, daemon=True)
+        listener.start()
+        try:
+            with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
+                body = json.dumps(payload)
+                client.request("POST", "/v1/sync", body,
+                               {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.loads(response.read())
+        finally:
+            listener.join(timeout=3)
+
+    def test_signed_vote_retries_until_its_original_timestamp_is_accepted(self):
+        _, node = self.enroll("alpha")
+        event = {"ip": "8.8.8.8", "rule": "health", "stamp": self.now + 1}
+        signatures = ["a" * 128]
+        payload = {"signals": [event], "feed_version": None, "mode": "observe", "applied": 0,
+                   "vote_signatures": signatures}
+        with fleet.Coordinator(0, self.state) as server:
+            with patch.object(fleet.time, "time", return_value=self.now):
+                early = self.sync_http(server, node, payload)
+            self.assertEqual(early["signal_ack"], fleet.signal_receipt([event]))
+            self.assertNotIn("vote_signatures_ack", early)
+            with fleet.database(self.state) as db:
+                self.assertIsNone(db.execute("SELECT seen FROM signals WHERE probe='alpha'").fetchone())
+            with patch.object(fleet.time, "time", return_value=self.now + 1):
+                accepted = self.sync_http(server, node, payload)
+        self.assertEqual(accepted["vote_signatures_ack"], fleet.signal_receipt(signatures))
+        with fleet.database(self.state) as db:
+            attestation = db.execute("SELECT seen, signature FROM signal_attestations WHERE probe='alpha'").fetchone()
+            self.assertEqual(tuple(attestation), (event["stamp"], signatures[0]))
+
+    def test_unavailable_reportedip_does_not_interrupt_lease_sync(self):
+        _, node = self.enroll("alpha")
+        _, peer = self.enroll("bravo")
+        event = {"ip": "8.8.8.8", "rule": "health", "stamp": self.now}
+        self.send(node, event)
+        self.send(peer, event)
+        snapshot = self.state.with_name(fleet.REPORTEDIP_NAME)
+        snapshot.mkdir()  # A local read failure, independent of the permissions of the test runner.
+        version = "a" * 64
+        payload = {"signals": [], "feed_version": version, "mode": "observe", "applied": 0}
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, emit=audit) as server:
+            with patch.object(fleet.time, "time", return_value=self.now):
+                for _ in range(2):
+                    answer = self.sync_http(server, node, payload)
+                    self.assertEqual(answer["feed_version"], version)
+                    self.assertIsNone(answer["reportedip"])
+                    self.assertEqual(answer["signal_ack"], fleet.signal_receipt([]))
+                    self.assertEqual(answer["leases"], [{"ip": event["ip"], "expires": self.now + 120}])
+        audit.assert_called_once()
+        self.assertEqual(audit.call_args.args[0], "fleet_reportedip_unavailable")
+
+    def test_disconnected_client_gets_no_second_response(self):
+        handler = fleet.Handler.__new__(fleet.Handler)
+        handler.close_connection = False
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler.write_timeout = Mock()
+        handler.wfile = Mock()
+        handler.wfile.write.side_effect = BrokenPipeError
+        handler.respond(200, {"ok": True})
+        handler.send_response.assert_called_once_with(200)
+        self.assertTrue(handler.close_connection)
+
     def test_coordinator_forwards_enrollment_without_credentials(self):
         _, invite = fleet.decode_invite(fleet.create_invite(self.state, "node"))
         probe_token = secrets.token_urlsafe(32)

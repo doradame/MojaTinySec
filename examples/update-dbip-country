@@ -48,8 +48,17 @@ download_limit=134217728
 /usr/local/sbin/mojatinysec -c "$config" check-feed geo "$work/$archive" --dbip-target "$current" "$@"
 checksum=$(sha256sum < "$work/$archive")
 
-chmod 0640 "$work/$archive"
-mv -fT "$work/$archive" "$directory/$archive"
+python3 - "$work/$archive" "$current" "$directory/$archive" <<'PY'
+import os
+import sys
+
+sys.path[0] = "/usr/local/sbin"
+from mojatinysec_files import feed_file, inherit_feed_access
+
+with feed_file(sys.argv[1], None) as file:
+    inherit_feed_access(file.fileno(), sys.argv[2])
+os.replace(sys.argv[1], sys.argv[3])
+PY
 ln -s "$archive" "$work/current"
 mv -fT "$work/current" "$current"
 printf 'Published DB-IP Country Lite %s with source SHA-256 %s\n' "$release" "${checksum%% *}"

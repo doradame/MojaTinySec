@@ -29,6 +29,30 @@ class EngineTests(unittest.TestCase):
     def local_dispatch(self):
         return sec.FirewallRuntime(sec.Config(raw=self.config), Mock(), None)
 
+    def test_socket_wait_monitors_engine_and_operator_connections(self):
+        runtime = self.local_dispatch()
+        runtime.engine_socket = Mock()
+        runtime.control = Mock()
+        with patch.object(sec.select, "select") as select:
+            runtime.wait(0.25)
+        select.assert_called_once_with([runtime.engine_socket.listener, runtime.control.listener], [], [], 0.25)
+
+    def test_socket_poll_drains_a_burst_of_authenticated_requests(self):
+        firewall = engine.FirewallSocket(self.root / "engine.sock", os.getuid(), os.getgid())
+        self.addCleanup(firewall.close)
+        clients = []
+        for index in range(3):
+            client = socket.socket(socket.AF_UNIX)
+            self.addCleanup(client.close)
+            client.connect(str(firewall.path))
+            engine.send(client, {"action": "fixture", "index": index}, time.monotonic() + 1)
+            clients.append(client)
+        with patch.object(engine, "POLL_BUDGET", 1):
+            self.assertTrue(firewall.poll(lambda request: {"index": request["index"]}))
+        for index, client in enumerate(clients):
+            self.assertEqual(engine.receive(client, time.monotonic() + 1), {"ok": True, "index": index})
+        self.assertFalse(firewall.poll(lambda request: self.fail("unexpected request")))
+
     def test_worker_requests_scoped_ban_and_helper_applies_only_owned_set(self):
         privileged = self.local_dispatch()
         client = Mock()

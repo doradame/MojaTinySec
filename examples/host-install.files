@@ -1,6 +1,7 @@
 0644 mojatinysec_fleet.py /usr/local/sbin/mojatinysec_fleet.py
 0644 mojatinysec_http.py /usr/local/sbin/mojatinysec_http.py
 0644 mojatinysec_engine.py /usr/local/sbin/mojatinysec_engine.py
+0644 mojatinysec_files.py /usr/local/sbin/mojatinysec_files.py
 0755 mojatinysec.py /usr/local/sbin/mojatinysec
 0755 examples/update-abuseipdb /usr/local/sbin/mojatinysec-update-abuseipdb
 0755 examples/prepare-release /usr/local/sbin/mojatinysec-prepare-release
