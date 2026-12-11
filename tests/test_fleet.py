@@ -1,23 +1,22 @@
 import argparse
 import base64
 import contextlib
-from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection
-from http.client import HTTPMessage
-from importlib.util import find_spec
 import io
 import json
-from pathlib import Path
-from queue import Empty
 import secrets
 import socket
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
 import time
-from types import SimpleNamespace
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection, HTTPMessage
+from importlib.util import find_spec
+from pathlib import Path
+from queue import Empty
+from threading import Event, Thread
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import mojatinysec as sec
@@ -76,6 +75,75 @@ class FleetTests(unittest.TestCase):
             args.fleet_action = "audit-test"
             with self.assertRaisesRegex(ValueError, "invalid Fleet Guard audit configuration"):
                 sec.fleet_audit(args)
+
+    def sync_http(self, server, token, payload):
+        listener = Thread(target=server.handle_request, daemon=True)
+        listener.start()
+        try:
+            with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
+                body = json.dumps(payload)
+                client.request("POST", "/v1/sync", body,
+                               {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.loads(response.read())
+        finally:
+            listener.join(timeout=3)
+
+    def test_signed_vote_retries_until_its_original_timestamp_is_accepted(self):
+        _, node = self.enroll("alpha")
+        event = {"ip": "8.8.8.8", "rule": "health", "stamp": self.now + 1}
+        signatures = ["a" * 128]
+        payload = {"signals": [event], "feed_version": None, "mode": "observe", "applied": 0,
+                   "vote_signatures": signatures}
+        with fleet.Coordinator(0, self.state) as server:
+            with patch.object(fleet.time, "time", return_value=self.now):
+                early = self.sync_http(server, node, payload)
+            self.assertEqual(early["signal_ack"], fleet.signal_receipt([event]))
+            self.assertNotIn("vote_signatures_ack", early)
+            with fleet.database(self.state) as db:
+                self.assertIsNone(db.execute("SELECT seen FROM signals WHERE probe='alpha'").fetchone())
+            with patch.object(fleet.time, "time", return_value=self.now + 1):
+                accepted = self.sync_http(server, node, payload)
+        self.assertEqual(accepted["vote_signatures_ack"], fleet.signal_receipt(signatures))
+        with fleet.database(self.state) as db:
+            attestation = db.execute("SELECT seen, signature FROM signal_attestations WHERE probe='alpha'").fetchone()
+            self.assertEqual(tuple(attestation), (event["stamp"], signatures[0]))
+
+    def test_unavailable_reportedip_does_not_interrupt_lease_sync(self):
+        _, node = self.enroll("alpha")
+        _, peer = self.enroll("bravo")
+        event = {"ip": "8.8.8.8", "rule": "health", "stamp": self.now}
+        self.send(node, event)
+        self.send(peer, event)
+        snapshot = self.state.with_name(fleet.REPORTEDIP_NAME)
+        snapshot.mkdir()  # A local read failure, independent of the permissions of the test runner.
+        version = "a" * 64
+        payload = {"signals": [], "feed_version": version, "mode": "observe", "applied": 0}
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, emit=audit) as server:
+            with patch.object(fleet.time, "time", return_value=self.now):
+                for _ in range(2):
+                    answer = self.sync_http(server, node, payload)
+                    self.assertEqual(answer["feed_version"], version)
+                    self.assertIsNone(answer["reportedip"])
+                    self.assertEqual(answer["signal_ack"], fleet.signal_receipt([]))
+                    self.assertEqual(answer["leases"], [{"ip": event["ip"], "expires": self.now + 120}])
+        audit.assert_called_once()
+        self.assertEqual(audit.call_args.args[0], "fleet_reportedip_unavailable")
+
+    def test_disconnected_client_gets_no_second_response(self):
+        handler = fleet.Handler.__new__(fleet.Handler)
+        handler.close_connection = False
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler.write_timeout = Mock()
+        handler.wfile = Mock()
+        handler.wfile.write.side_effect = BrokenPipeError
+        handler.respond(200, {"ok": True})
+        handler.send_response.assert_called_once_with(200)
+        self.assertTrue(handler.close_connection)
 
     def test_coordinator_forwards_enrollment_without_credentials(self):
         _, invite = fleet.decode_invite(fleet.create_invite(self.state, "node"))
@@ -190,14 +258,12 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(connection.recv_into.call_count, 2)
 
     def test_peer_rate_tracks_ipv6_prefixes_with_a_bounded_budget(self):
-        quota = fleet.PeerRate()
+        quota = fleet.PeerRate(burst=2, rate=1)
         peer = fleet.peer_network("2001:db8:61::1")
         self.assertEqual(peer, fleet.peer_network("2001:db8:61::2"))
         self.assertNotEqual(peer, fleet.peer_network("2001:db8:62::1"))
         self.assertEqual(fleet.peer_network("::ffff:192.0.2.1"), fleet.peer_network("192.0.2.1"))
-        with patch.object(fleet, "PEER_REQUEST_BURST", 2), patch.object(fleet, "PEER_REQUEST_RATE", 1), patch.object(
-            fleet, "MAX_PEER_BUDGETS", 2
-        ):
+        with patch.object(fleet, "MAX_PEER_BUDGETS", 2):
             self.assertTrue(quota.accept(peer, 10))
             self.assertTrue(quota.accept(peer, 10))
             self.assertFalse(quota.accept(peer, 10.5))
@@ -254,7 +320,8 @@ class FleetTests(unittest.TestCase):
     def test_unknown_probe_is_rejected_before_body_and_without_writer(self):
         handler = object.__new__(fleet.Handler)
         handler.path = "/v1/sync"
-        handler.server = SimpleNamespace(path=self.state)
+        handler.server = SimpleNamespace(path=self.state, emit=Mock())
+        handler.client_address = ("127.0.0.1", 12345)
         handler.headers = HTTPMessage()
         handler.headers.add_header("Content-Length", "2")
         handler.headers.add_header("Content-Type", "application/json")
@@ -953,6 +1020,80 @@ class FleetTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+
+    def test_proxy_clients_keep_access_and_failures_are_audited(self):
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, emit=audit) as server:
+            def request(headers, path="/", method="GET", body=None):
+                worker = Thread(target=server.handle_request, daemon=True)
+                worker.start()
+                with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
+                    client.request(method, path, body, headers)
+                    status = client.getresponse().status
+                worker.join(timeout=2)
+                return status
+
+            bearer = {"Authorization": "Bearer " + "x" * 43, "Content-Type": "application/json"}
+            self.assertEqual(request(bearer, "/v1/sync", "POST", "{}"), 403)
+            audit.assert_any_call("fleet_auth_denied", path="/v1/sync", peer="127.0.0.1",
+                                  detail="probe is not authorized")
+
+            self.assertEqual(request({}), 401)  # a plain challenge consumes no budget
+            wrong = {"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode()}
+            for _ in range(fleet.AUTH_FAILURE_BURST):
+                self.assertEqual(request(wrong), 401)
+            failures = [call for call in audit.call_args_list if call.args[0] == "fleet_dashboard_auth_failed"]
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0].kwargs["count"], 1)
+            self.assertEqual(request(wrong), 401)
+            good = {"Authorization": "Basic " + base64.b64encode(f"admin:{self.admin}".encode()).decode()}
+            self.assertEqual(request(good), 200)
+            with patch.object(fleet.time, "monotonic", return_value=server.proxy_auth_log_at):
+                server.service_actions()
+            audit.assert_called_with("fleet_dashboard_auth_failed", gateway=True, count=fleet.AUTH_FAILURE_BURST)
+
+    def test_direct_tls_backoff_limits_only_failed_credentials(self):
+        audit = Mock()
+        with fleet.Coordinator(0, self.state, tls=Mock(), emit=audit) as server:
+            handler = object.__new__(fleet.Handler)
+            handler.server = server
+            handler.client_address = ("192.0.2.3", 12345)
+            handler.respond = Mock()
+            handler.headers = HTTPMessage()
+            handler.headers["Authorization"] = "Basic " + base64.b64encode(b"admin:wrong").decode()
+            for _ in range(fleet.AUTH_FAILURE_BURST):
+                self.assertFalse(handler.basic_dashboard_auth())
+                self.assertEqual(handler.respond.call_args.args[0], 401)
+            self.assertFalse(handler.basic_dashboard_auth())
+            self.assertEqual(handler.respond.call_args.args[0], 429)
+            handler.headers.replace_header("Authorization", "Basic " + base64.b64encode(f"admin:{self.admin}".encode()).decode())
+            self.assertTrue(handler.basic_dashboard_auth())
+            handler.headers["Authorization"] = handler.headers["Authorization"]
+            self.assertFalse(handler.basic_dashboard_auth())
+
+    def test_systemd_credential_paths_are_resolved_by_the_native_coordinator(self):
+        path = self.path / "audit.json"
+        path.write_text(json.dumps({"graylog": {"host": "graylog.example.test", "transport": "tls",
+                                                "ca_file": "credential:graylog-ca",
+                                                "client_cert": "credential:graylog-cert",
+                                                "client_key": "credential:graylog-key"}}))
+        path.chmod(0o600)
+        with patch.dict(sec.os.environ, {"CREDENTIALS_DIRECTORY": "/run/fixture"}):
+            log = sec.fleet_audit_settings(self.state, path)
+            self.assertEqual(log["ca_file"], "/run/fixture/graylog-ca")
+            self.assertEqual(log["client_cert"], "/run/fixture/graylog-cert")
+            self.assertEqual(log["client_key"], "/run/fixture/graylog-key")
+        with patch.dict(sec.os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, "systemd credential"):
+            sec.fleet_audit_settings(self.state, path)
+        path.chmod(0o440)
+        with patch.dict(sec.os.environ, {"CREDENTIALS_DIRECTORY": str(self.path)}):
+            with self.assertRaisesRegex(ValueError, "0600"):
+                sec.fleet_audit_settings(self.state, path)
+            with patch.object(fleet.os, "fstatvfs", return_value=SimpleNamespace(f_flag=sec.os.ST_RDONLY)):
+                self.assertEqual(sec.fleet_audit_settings(self.state, path)["ca_file"], str(self.path / "graylog-ca"))
+                with self.assertRaisesRegex(ValueError, "0600"):
+                    fleet.read_secret(path)
 
 
 if __name__ == "__main__":

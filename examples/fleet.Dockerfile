@@ -22,7 +22,7 @@ RUN apt-get update \
 
 WORKDIR /opt/mojatinysec
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-COPY mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py ./
+COPY mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py ./
 USER 10001:10001
 
 ENTRYPOINT ["python3", "/opt/mojatinysec/mojatinysec.py", "fleet"]

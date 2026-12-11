@@ -1,10 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
-from http.client import HTTPConnection
-from io import StringIO
 import json
-from pathlib import Path
-from queue import Queue
 import secrets
 import shutil
 import socket
@@ -12,12 +6,18 @@ import ssl
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext, redirect_stdout
+from http.client import HTTPConnection
+from io import StringIO
+from pathlib import Path
+from queue import Queue
+from threading import Event, Thread
+from unittest.mock import Mock, patch
 
-from mojatinysec import Audit
 import mojatinysec_fleet as fleet
-
+from mojatinysec import Audit
 
 CLI = Path(__file__).resolve().parents[1] / "mojatinysec.py"
 
@@ -62,7 +62,7 @@ class GraylogTLSTest(unittest.TestCase):
         command = ["-c", str(settings)] if component == "instance" else [
             "fleet", "--state", str(self.directory / "fleet.sqlite")]
         return subprocess.run([sys.executable, str(CLI), *command, "audit-test", "tls-check"],
-                              text=True, capture_output=True, timeout=10)
+                              text=True, capture_output=True, timeout=10, check=False)
 
     def receive(self, listener):
         connection, _ = listener.accept()
@@ -127,6 +127,39 @@ class GraylogTLSTest(unittest.TestCase):
         self.assertEqual(sum(event["event"] == "graylog_tls_unavailable" for event in events), 1)
         self.assertEqual([event["dropped"] for event in events if event["event"] == "graylog_delivery_dropped"], [1, 2])
         self.assertFalse(audit.sent)
+
+    def test_tls_reconnects_after_backoff_and_refreshes_the_remote_address(self):
+        audit = Audit({})
+        audit.graylog = self.settings(12201, "collector.example.test")
+        restored, refreshed = Mock(), Mock()
+        context = Mock()
+        context.wrap_socket.side_effect = [restored, refreshed]
+        clock = Mock()
+        payloads = iter(((10, {"short_message": "offline"}), (11, {"short_message": "backoff"}),
+                         (60, {"short_message": "restored"}), (1000, {"short_message": "refreshed"})))
+
+        def next_payload():
+            item = next(payloads, None)
+            if item is not None:
+                clock.return_value, payload = item
+                return payload
+            return None
+
+        with (patch.object(audit, "next_payload", side_effect=next_payload),
+              patch("mojatinysec.time.monotonic", clock),
+              patch("mojatinysec.ssl.create_default_context", return_value=context),
+              patch("mojatinysec.socket.create_connection",
+                    side_effect=[OSError("offline"), nullcontext(None), nullcontext(None)]) as connect,
+              redirect_stdout(StringIO()) as output):
+            audit.forward_tls()
+        self.assertEqual(connect.call_count, 3)
+        restored.sendall.assert_called_once_with(b'{"short_message": "restored"}\0')
+        refreshed.sendall.assert_called_once_with(b'{"short_message": "refreshed"}\0')
+        restored.close.assert_called_once()
+        refreshed.close.assert_called_once()
+        self.assertTrue(audit.sent)
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(sum(event.get("dropped", 0) for event in events), 2)
 
     def test_full_queue_and_shutdown_report_separate_loss_counts(self):
         with socket.socket(type=socket.SOCK_DGRAM) as receiver, redirect_stdout(StringIO()) as output:

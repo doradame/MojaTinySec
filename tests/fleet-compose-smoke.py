@@ -2,13 +2,9 @@
 """Verify the bundled SSO profile using images already loaded in Docker."""
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
-from email import policy
-from email.parser import Parser
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
@@ -17,6 +13,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from email import policy
+from email.parser import Parser
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

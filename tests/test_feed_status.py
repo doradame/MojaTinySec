@@ -2,19 +2,18 @@ import gzip
 import hashlib
 import json
 import os
-from pathlib import Path
 import shlex
 import signal
 import subprocess
 import sys
 import tempfile
-from threading import Event
 import time
 import unittest
+from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
 
 import mojatinysec as sec
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -81,7 +80,7 @@ class FeedStatusTests(unittest.TestCase):
     def test_snapshot_lists_only_the_managed_chains_to_avoid_loading_set_entries(self):
         replies = []
         expected = []
-        for chain, fixture in zip(sec.CHAINS, self.snapshot(False)[1:]):
+        for chain, fixture in zip(sec.CHAINS, self.snapshot(False)[1:], strict=False):
             rule = {"rule": {"chain": chain, "expr": []}}
             replies.append(subprocess.CompletedProcess([], 0, json.dumps({"nftables": [fixture, rule]}), ""))
             expected.extend([fixture, rule])
@@ -576,9 +575,37 @@ class FeedStatusTests(unittest.TestCase):
         config = self.directory / "config.json"
         config.write_text(json.dumps({"mode": "observe", "reputation": {"file": str(self.directory / "missing.csv")}}))
         result = subprocess.run([sys.executable, str(ROOT / "mojatinysec.py"), "-c", str(config), "doctor"],
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("missing.csv", json.loads(result.stdout)["detail"])
+
+    def test_doctor_reports_writable_archive_and_link_parent(self):
+        published = self.directory / "public"
+        published.mkdir(mode=0o777)
+        published.chmod(0o777)
+        archive = self.directory / "archive.csv"
+        archive.write_text("ip,score,expires_at\n")
+        archive.chmod(0o666)
+        link = published / "current.csv"
+        link.symlink_to(archive)
+        config = sec.Config(raw={"reputation": {"file": str(link)}})
+        audit = Mock()
+        self.assertEqual(sec.doctor(config, sec.Data(config), audit), 0)
+        findings = {call.kwargs["entry"]: call.kwargs["kind"] for call in audit.emit.call_args_list
+                    if call.args[0] == "feed_permissions_review"}
+        self.assertEqual(findings[str(archive)], "file")
+        self.assertEqual(findings[str(published)], "directory")
+
+    def test_concurrent_feed_publication_keeps_the_current_policy(self):
+        config = sec.Config(raw={"mode": "observe"})
+        audit = Mock()
+        runtime = sec.Runtime(config, audit)
+        baseline = runtime.data
+        with patch.object(sec, "signature", side_effect=[("before",), ("after",)]):
+            runtime.refresh()
+        self.assertIs(runtime.data, baseline)
+        self.assertEqual(runtime.versions, ())
+        self.assertEqual(audit.emit.call_args.args[0], "data_reload_failed")
 
     def test_dbip_rejects_input_over_the_decompressed_budget(self):
         archive = self.directory / "fixture.csv.gz"
@@ -626,7 +653,7 @@ class FeedStatusTests(unittest.TestCase):
                                       "refresh_limits": {"reputation_changes": 2}}))
         command = [sys.executable, str(ROOT / "mojatinysec.py"), "-c", str(config), "check-feed",
                    "local-csv", str(candidate), "--report"]
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 1, result.stdout)
         report = json.loads(result.stdout)
         self.assertFalse(report["allowed"])
@@ -706,10 +733,11 @@ class FeedStatusTests(unittest.TestCase):
             "directory=/etc/mojatinysec", "directory=" + shlex.quote(str(self.directory)))
         command = shlex.join([sys.executable, str(ROOT / "mojatinysec.py")])
         script = script.replace("/usr/local/sbin/mojatinysec", command)
+        script = script.replace('"/usr/local/sbin"', repr(str(ROOT)))
         environment = {**os.environ, "PATH": str(self.directory) + ":" + os.environ["PATH"],
                        "TEST_ARCHIVE": str(archive), "COUNT_FILE": str(counter)}
         for _ in range(2):
-            result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=environment)
+            result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=environment, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(counter.read_text(), "request\n")
         self.assertEqual(current.read_bytes(), archive.read_bytes())
@@ -723,11 +751,12 @@ class FeedStatusTests(unittest.TestCase):
         with gzip.open(archive, "wt") as file:
             file.write("192.0.2.0,192.0.3.255,IT\n")
         command = ["sh", "-c", script, "updater"]
-        result = subprocess.run(command, capture_output=True, text=True, env=environment)
+        result = subprocess.run(command, capture_output=True, text=True, env=environment, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("coverage change limit", result.stdout)
         self.assertEqual(current.readlink(), Path(baseline.name))
-        result = subprocess.run([*command, "--approve-large-change"], capture_output=True, text=True, env=environment)
+        result = subprocess.run([*command, "--approve-large-change"], capture_output=True, text=True, env=environment,
+                                check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(current.read_bytes(), archive.read_bytes())
 
@@ -737,11 +766,12 @@ class FeedStatusTests(unittest.TestCase):
         config.write_text(json.dumps(settings))
         current.unlink()
         current.symlink_to(baseline.name)
-        result = subprocess.run(command, capture_output=True, text=True, env=environment)
+        result = subprocess.run(command, capture_output=True, text=True, env=environment, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("geo (imaps) IPv4 update", result.stdout)
         self.assertEqual(current.readlink(), Path(baseline.name))
-        result = subprocess.run([*command, "--approve-large-change"], capture_output=True, text=True, env=environment)
+        result = subprocess.run([*command, "--approve-large-change"], capture_output=True, text=True, env=environment,
+                                check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(current.read_bytes(), archive.read_bytes())
 
@@ -780,7 +810,7 @@ raise AssertionError("the download exceeded its disk budget")
         script = script.replace("download_limit=134217728", "download_limit=8192")
         environment = {**os.environ, "PATH": str(self.directory) + ":" + os.environ["PATH"]}
         result = subprocess.run(["sh", "-c", script, "updater", "--approve-large-change"],
-                                capture_output=True, text=True, env=environment)
+                                capture_output=True, text=True, env=environment, check=False)
         self.assertEqual(result.returncode, 63, result.stderr)
         self.assertEqual(current.readlink(), Path(previous.name))
         self.assertEqual(current.read_bytes(), b"previous archive")

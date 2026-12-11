@@ -3,16 +3,17 @@
 
 import json
 import os
-from pathlib import Path
 import socket
 import struct
 import time
-
+from pathlib import Path
 
 SOCKET_PATH = Path("/run/mojatinysec/engine.sock")
 MAX_MESSAGE = 16 * 1024 * 1024
 PEER = struct.Struct("3i")
 LENGTH = struct.Struct("!I")
+POLL_BATCH = 16
+POLL_BUDGET = 0.05
 
 
 def peer_uid(connection):
@@ -83,7 +84,7 @@ class FirewallSocket:
             self.listener.bind(str(path))
             os.chown(path, -1, gid)
             path.chmod(0o660)
-            self.listener.listen(4)
+            self.listener.listen(POLL_BATCH)
             self.listener.setblocking(False)
         except OSError:
             self.close()
@@ -94,19 +95,27 @@ class FirewallSocket:
         self.path.unlink(missing_ok=True)
 
     def poll(self, dispatch):
+        deadline = time.monotonic() + POLL_BUDGET
+        for index in range(POLL_BATCH):
+            try:
+                connection, _ = self.listener.accept()
+            except BlockingIOError:
+                return index > 0
+            with connection:
+                self.respond(connection, dispatch)
+            if time.monotonic() >= deadline:
+                break
+        return True
+
+    def respond(self, connection, dispatch):
         try:
-            connection, _ = self.listener.accept()
-        except BlockingIOError:
-            return
-        with connection:
-            try:
-                if peer_uid(connection) != self.uid:
-                    return
-                request = receive(connection, time.monotonic() + 1)
-                response = {"ok": True, **dispatch(request)}
-            except (OSError, ValueError, TypeError, RecursionError) as error:
-                response = {"ok": False, "detail": str(error)[:300]}
-            try:
-                send(connection, response, time.monotonic() + 1)
-            except (OSError, ValueError):
-                pass
+            if peer_uid(connection) != self.uid:
+                return
+            request = receive(connection, time.monotonic() + 1)
+            response = {"ok": True, **dispatch(request)}
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            response = {"ok": False, "detail": str(error)[:300]}
+        try:
+            send(connection, response, time.monotonic() + 1)
+        except (OSError, ValueError):
+            pass

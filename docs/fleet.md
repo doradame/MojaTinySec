@@ -87,13 +87,28 @@ mojatinysec fleet --state "$state" init --url https://fleet.example.com:8443 --o
 mojatinysec fleet --state "$state" serve --bind 127.0.0.1 --port 8878 --reportedip
 ```
 
+Signed host installs supply `mojatinysec-fleet.service` for this topology. For a fresh native deployment, initialize it from a root shell. Store the bootstrap password in a root-private directory outside the service's state.
+
+```sh
+bootstrap_dir=$(mktemp -d /root/mojatinysec-fleet.XXXXXX)
+mojatinysec fleet --state /var/lib/mojatinysec-fleet/fleet.sqlite3 init \
+  --url https://fleet.example.com:8443 --output-file "$bootstrap_dir/dashboard-password"
+systemctl enable --now mojatinysec-fleet
+```
+
+Import the password into your password manager and remove the bootstrap copy after import. If an earlier setup put the password under `/var/lib/mojatinysec-fleet`, move it to root-private storage before starting the unit. The unit runs with a dynamic unprivileged user, an empty capability set, and a private state directory. Use a systemd drop-in to change its port or disable the ReportedIP refresh.
+
 For a persistent deployment, use a fixed private state directory and supervise the command as an unprivileged service. Forward `/`, `/v1/join` and `/v1/sync` to the loopback listener. Preserve `Authorization`, cap request bodies at 32 KiB, and avoid logging Authorization headers or request bodies. Let the proxy handle the certificate and TLS policy. The CLI accepts `--tls-cert` and `--tls-key` for a direct TLS listener on any selected IP and port.
+
+The [Nginx example](../examples/fleet-nginx.conf) bounds dashboard request rate per client and across the gateway, and limits concurrent dashboard requests to four. Enrollments and probe syncs use separate locations and skip the dashboard rate budget. Adapt the sample hostname, port and certificate paths, then run `nginx -t` before reloading. The client key uses Nginx's actual connection address. If you have an upstream load balancer, configure real-IP handling exclusively for that trusted upstream. Tune the dashboard limits for operators sharing an address. [Nginx request limits](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html) · [Nginx connection limits](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html)
 
 `--output-file` takes an absolute path in an existing private directory and refuses to replace an existing file or symlink. With it, `fleet init` in Basic authentication mode writes the password alone, and `fleet invite` writes the complete invitation. Authelia manages its own login credentials. If you omit the option, the commands retain their existing terminal output. Use a private, unrecorded operator terminal for that workflow.
 
 ## Forward coordinator audit to Graylog
 
-The coordinator writes JSON audit events to its local service log. To enable direct GELF forwarding, place an `audit.json` file next to the SQLite state database. Both Compose profiles mount this directory at `/var/lib/mojatinysec-fleet`. On the host, use the active `FLEET_STATE_DIR` and make the file readable by the coordinator with owner and group `10001:10001` and mode `0600`. A native coordinator can select a different file with `mojatinysec fleet --audit-config /etc/mojatinysec/fleet-audit.json serve ...`.
+The coordinator writes JSON audit events to its local service log. It reports `fleet_auth_denied` for rejected probe requests and `fleet_dashboard_auth_failed` for failed dashboard sign-ins. On a direct TLS listener, repeated failed Basic credentials from a single IPv4 address or IPv6 /64 receive HTTP 429 and are counted in `fleet_admission_limited`. Valid credentials continue through normal authentication. Behind a Basic reverse proxy the backend reports the first failure and aggregates further failures in the `count` field. Apply per-client limits at the gateway using the client address the gateway has verified. The bundled SSO profile handles dashboard authentication through Authelia.
+
+To enable direct GELF forwarding in Compose, place an `audit.json` file next to the SQLite state database. Both Compose profiles mount this directory at `/var/lib/mojatinysec-fleet`. On the host, use the active `FLEET_STATE_DIR` and make the file readable by the coordinator with owner and group `10001:10001` and mode `0600`.
 
 ```json
 {
@@ -122,9 +137,28 @@ services:
           create_host_path: false
 ```
 
-With the deployed Compose profile and its usual options, including the override if used, run `docker compose -f fleet.sso.compose.yml run --rm --no-deps coordinator audit-test fleet-prod-check`. The SSO gateway must already be running. For a native coordinator, use `mojatinysec fleet --state /path/to/fleet.sqlite3 audit-test fleet-prod-check`. If the service uses a custom config, insert its `--audit-config /path/to/audit.json` before `audit-test`. Confirm `event:graylog_test AND verification_id:"fleet-prod-check"` in Graylog.
+With the deployed Compose profile and its usual options, including the override if used, run `docker compose -f fleet.sso.compose.yml run --rm --no-deps coordinator audit-test fleet-prod-check`. The SSO gateway must already be running. Confirm `event:graylog_test AND verification_id:"fleet-prod-check"` in Graylog.
 
 Recreate the coordinator with `docker compose -f PROFILE up -d --no-deps coordinator` and your deployment options if you added or changed a mount. Restart it if you only updated a file in an existing mount or on a native deployment. Verify `fleet_coordinator_started` in Graylog and a fresh probe sync. Coordinator messages include `component:fleet_coordinator` and report enrollments, quarantines and witness names, administrative changes, and refresh activity.
+
+### Graylog on the native systemd coordinator
+
+Save the native audit JSON in a root-owned private directory such as `/etc/mojatinysec/fleet-audit/`. Keep its mode and any client key at `0600`. Use `sudo systemctl edit mojatinysec-fleet.service` to pass the files to the service's dynamic account.
+
+```ini
+[Service]
+LoadCredential=fleet-audit.json:/etc/mojatinysec/fleet-audit/audit.json
+# Add these entries for a private CA or mutual TLS when the input requires them.
+# LoadCredential=graylog-ca:/etc/mojatinysec/fleet-audit/ca.pem
+# LoadCredential=graylog-cert:/etc/mojatinysec/fleet-audit/client.pem
+# LoadCredential=graylog-key:/etc/mojatinysec/fleet-audit/client.key
+ExecStart=
+ExecStart=/usr/local/sbin/mojatinysec fleet --state /var/lib/mojatinysec-fleet/fleet.sqlite3 --audit-config %d/fleet-audit.json serve --bind 127.0.0.1 --port 8878 --reportedip
+```
+
+Preserve the deployed state path, port and flags if they differ from the stock unit. In the native JSON, set `ca_file` to `"credential:graylog-ca"` for a private CA. For mutual TLS set `client_cert` and `client_key` to `"credential:graylog-cert"` and `"credential:graylog-key"`. systemd supplies the selected files at startup. Existing absolute paths remain supported when the service can read them. [systemd credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec#LoadCredential=)
+
+Restart the coordinator and confirm a fresh `fleet_coordinator_started` event from this service in Graylog, and a fresh probe sync. Check its journal for `fleet_audit_config_invalid`, `graylog_tls_unavailable` and delivery losses. Running `audit-test` from the host shell checks the caller's access. The service's startup event checks delivery from the actual unit and its credential mounts. Keep administrative passwords and invitation files outside the service state directory. Use a private, trusted state directory for the SQLite database and its sidecars.
 
 ## Enroll one probe
 
@@ -162,7 +196,7 @@ Upgraded probes limit the remote policy they accept, including when a legacy coo
 
 The TTL limit uses the earlier of the probe's clock and the coordinator timestamp. If a snapshot exceeds a limit, review the `fleet_snapshot_rejected` audit event. The previous accepted entries keep their original expiries, and the other remote snapshot can still be accepted. Local policy and trusted exemptions continue to apply. Tune limits using the existing fleet's size and turnover before rolling out to enforcing probes.
 
-The systemd profiles retain quarantine renewal history under their existing state directories. The rolling-minute budget survives a service restart within the same boot. A still-valid lease keeps its original continuous coverage limit after a restart. The stored budget is used to validate fresh snapshots, and new enforcement starts with a valid sync. Foreground probes without a systemd state directory keep the budget in memory. An invalid budget file emits `fleet_budget_state_unavailable` and pauses Fleet updates for that component while local policy continues.
+The systemd profiles retain quarantine renewal history under their existing state directories. The rolling-minute budget survives a service restart within the same boot. A still-valid lease keeps its original continuous coverage limit after a restart. The firewall service also records the last applied Fleet snapshot under `/run/mojatinysec`. During a service restart or trial rollback within the same boot, it can restore unexpired entries with their remaining lifetimes when the enrollment file and Fleet acceptance settings match. A build upgrade first needs to apply a snapshot before that snapshot can be recovered. Fresh syncs still pass the local budget checks. An invalid budget file emits `fleet_budget_state_unavailable` and pauses Fleet updates for that component while local policy continues.
 
 Use `fleet revoke vps-staging` on the coordinator to invalidate a probe's token and retract its active quarantines. Use `fleet release IP` to end a specific quarantine and clear its recorded votes. Connected probes reconcile with the coordinator on their next sync. Keep abandoned local probe credentials protected until removed.
 
@@ -212,7 +246,7 @@ Run `mojatinysec -c /etc/mojatinysec/proposed.json check` and `mojatinysec previ
 
 ## Reputation data
 
-`FLEET_REPORTEDIP=1` checks for the public ReportedIP snapshot once per day and shares validated data with opted-in probes. `fleet refresh-reportedip` refreshes it manually. The CSV retains attribution and its original expiries. Remove a probe's local `reputation.reportedip_file` and disable its ReportedIP timer when switching that probe to the central feed. Other provider connectors remain local. [ReportedIP attribution and provider terms](../THIRD_PARTY.md#ip-geolocation-and-reputation-data)
+`FLEET_REPORTEDIP=1` checks for the public ReportedIP snapshot once per day and shares validated data with opted-in probes. `fleet refresh-reportedip` refreshes it manually. The CSV retains attribution and its original expiries. If a snapshot is temporarily unreadable, the coordinator logs `fleet_reportedip_unavailable` and continues syncing quarantine decisions. Probes keep their previously accepted ReportedIP entries until each entry expires. Remove a probe's local `reputation.reportedip_file` and disable its ReportedIP timer when switching that probe to the central feed. Other provider connectors remain local. [ReportedIP attribution and provider terms](../THIRD_PARTY.md#ip-geolocation-and-reputation-data)
 
 ## Coexist with Wazuh
 

@@ -18,6 +18,10 @@ import time
 import urllib.error
 import urllib.request
 
+if Path(__file__).parent.name == "examples":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mojatinysec_files import replace_feed
+
 
 ENDPOINT = "https://api.abuseipdb.com/api/v2/blacklist"
 OUTPUT = Path("/etc/mojatinysec/abuseipdb-reputation.csv")
@@ -66,7 +70,12 @@ def feed_rows(payload, now):
         score = entry["abuseConfidenceScore"]
         if getattr(ip, "scope_id", None) or type(score) is not int or not 0 <= score <= 100:
             raise ValueError("invalid AbuseIPDB blacklist entry")
-        rows[ip] = max(score, rows.get(ip, 0))
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if ip.is_global and not ip.is_multicast and not ip.is_reserved:
+            rows[ip] = max(score, rows.get(ip, 0))
+    if not rows:
+        raise ValueError("AbuseIPDB blacklist has no public unicast hosts")
     return [(str(ip), score, expires_at) for ip, score in rows.items()]
 
 
@@ -79,7 +88,7 @@ def publish(rows, policy, approve):
             writer.writerows(rows)
         candidate.chmod(0o640)
         if policy is None:
-            candidate.replace(OUTPUT)
+            replace_feed(candidate, OUTPUT)
             return
         lock_path = OUTPUT.parent / ".abuseipdb-update.lock"
         with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "wb") as lock:
@@ -90,7 +99,7 @@ def publish(rows, policy, approve):
             if approve:
                 check.append("--approve-large-change")
             subprocess.run(check, check=True)
-            candidate.replace(OUTPUT)
+            replace_feed(candidate, OUTPUT)
 
 
 def main():

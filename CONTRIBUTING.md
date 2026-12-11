@@ -13,6 +13,14 @@ sh -n install.sh
 sh -n tests/firewall-smoke.sh
 ```
 
+CI also lints and type-checks every change. To run the same checks locally, `pip install ruff mypy coverage` and run:
+
+```sh
+python3 -m ruff check .
+python3 -m mypy mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py
+python3 -m coverage run -m unittest discover -s tests && python3 -m coverage report --include='mojatinysec*'
+```
+
 Python 3.10 or newer is required. Install `python3-cryptography` for the optional signed Fleet quorum tests, `git` and `openssh-client` for the signed release tests, and `openssl` for the GELF/TLS test. Tests use documentation IP ranges and model nftables calls where kernel privileges are unavailable.
 
 When changing policy or log parsing, include a sample that shows what should match, what should pass, and how a decision appears in the audit output. Test changes to the trial lifecycle against confirmation, expiry, explicit rollback, and service interruption.

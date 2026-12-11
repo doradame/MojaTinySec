@@ -28,7 +28,7 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 
 Run `sudo mojatinysec setup` from a terminal. It displays TCP and UDP listeners and the host port bindings of running containers. For a mapping like `8443:443`, select the row for host port 8443. Type the displayed numbers, a manual entry such as `tcp:9443`, `web` to select the suggested web candidates, or `none`. Web suggestions use common web ports and recognized HTTP process names. Review them against your applications. Loopback-only and recognized SSH listeners are excluded from suggestions.
 
-Choose the ingress interfaces and destination IPs, then keep or add a log source. A selected protocol and port applies across the chosen interface and destination scope. Review all bindings in a row when multiple services share the same port. Existing policy rules, allow lists, feeds, and Graylog settings are preserved. Repeating the same setup leaves the file untouched.
+Choose the ingress interfaces and destination IPs, then review the log sources. Enter `remove NAME` to remove a source, for example `remove edge` on an IMAPS-only host. Setup updates lists of explicitly selected sources, removes any rule that loses all its selected sources, and updates the Fleet voting list. Review the changes before saving. A selected protocol and port applies across the chosen interface and destination scope. Review all bindings in a row when multiple services share the same port. Repeating the same setup leaves the file untouched.
 
 ```sh
 sudo mojatinysec setup --inventory

@@ -5,10 +5,9 @@ import base64
 import binascii
 import hmac
 import os
-from pathlib import Path
 import socket
 import ssl
-
+from pathlib import Path
 
 ROOT = Path("/smtp")
 SENDER = b"fleet-verify@example.test"

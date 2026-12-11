@@ -113,6 +113,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Contributing and testing](CONTRIBUTING.md) | Local tests and the VPS verification checklist |
 | [Release verification](docs/releases.md) | Verify a signed version before installing or upgrading |
 | [Security reporting](SECURITY.md) | How to report a vulnerability privately |
+| [Changelog](CHANGELOG.md) | Notable changes per release |
 
 ## License
 

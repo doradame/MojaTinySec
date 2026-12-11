@@ -1,13 +1,13 @@
 import contextlib
 import io
 import json
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
@@ -86,8 +86,8 @@ class MojaTinySecTests(unittest.TestCase):
 
     @staticmethod
     def line(**fields):
-        event = dict(ts=time.time(), ip="192.0.2.10", peer_ip="192.0.2.10",
-                     path="/.git/config", method="GET", host="edge.example", status=404)
+        event = {"ts": time.time(), "ip": "192.0.2.10", "peer_ip": "192.0.2.10",
+                 "path": "/.git/config", "method": "GET", "host": "edge.example", "status": 404}
         return json.dumps(event | fields).encode() + b"\n"
 
     def test_proxy_spoofing_and_encoded_paths(self):
@@ -112,6 +112,18 @@ class MojaTinySecTests(unittest.TestCase):
             line = self.line(ts=stamp, method="POST", status=401, path="/login")
             rule = policy.match(source, mojatinysec.parse_line(source, line))
             self.assertEqual(rule.name if rule else None, expected)
+
+    def test_logged_absolute_urls_use_the_same_rule_paths(self):
+        config = self.config(rules=[{"name": "exact", "paths": ["/news"]},
+                                    {"name": "prefix", "prefixes": ["/assets/"]}])
+        source = config.sources[0]
+        for path, target, name in (("https://edge.example/news?lang=en", "/news", "exact"),
+                                   ("http://[2001:db8::1]:8080/assets/banner", "/assets/banner", "prefix")):
+            with self.subTest(path=path):
+                event = mojatinysec.parse_line(source, self.line(path=path))
+                self.assertEqual(event.path, target)
+                self.assertEqual(mojatinysec.Policy(config).match(source, event).name, name)
+        self.assertEqual(mojatinysec.normalized_path("https://edge.example?lang=en"), "/")
 
     def test_optional_probe_rules_require_distinct_denied_paths_in_window(self):
         pack = Path(__file__).resolve().parents[1] / "examples/fleet-probe-rules.json"

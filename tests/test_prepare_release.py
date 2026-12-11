@@ -1,7 +1,6 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import runpy
 import shlex
 import stat
@@ -9,8 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
-
 
 PREPARE = Path(__file__).resolve().parents[1] / "examples/prepare-release"
 
@@ -62,7 +61,7 @@ class PrepareReleaseTests(unittest.TestCase):
         if commit:
             args.extend(["--commit", commit])
         return subprocess.run(args, cwd=self.root, env={**self.env, **(extra_env or {})},
-                              text=True, capture_output=True, umask=0o077)
+                              text=True, capture_output=True, umask=0o077, check=False)
 
     def test_prepares_only_the_verified_source_with_installable_modes(self):
         (self.repo / "private.txt").write_text("untracked fixture")

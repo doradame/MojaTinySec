@@ -2,21 +2,14 @@
 """Fleet Guard coordinator, enrollment, and probe transport."""
 
 import base64
-from collections import Counter, OrderedDict, deque
-from contextlib import closing, contextmanager
 import csv
-from datetime import datetime, timezone
-from functools import lru_cache
 import hashlib
 import hmac
 import html
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import ipaddress
 import json
 import os
-from pathlib import Path
-from queue import Empty, Queue
 import re
 import secrets
 import signal
@@ -26,12 +19,18 @@ import ssl
 import stat
 import subprocess
 import sys
-from threading import BoundedSemaphore, Event, Lock, Thread
 import time
+from collections import Counter, OrderedDict, deque
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import Empty, Queue
+from threading import BoundedSemaphore, Event, Lock, Thread
 from urllib.parse import urlsplit
 
 import mojatinysec_http as http_guard
-
 
 STATE = Path("/var/lib/mojatinysec-fleet/fleet.sqlite3")
 REPORTEDIP_NAME = "reportedip-reputation.csv"
@@ -59,6 +58,8 @@ MAX_GATEWAY_PEER_CONNECTIONS = 12
 PEER_REQUEST_RATE = 40
 PEER_REQUEST_BURST = 80
 MAX_PEER_BUDGETS = 2048
+AUTH_FAILURE_BURST = 5
+AUTH_FAILURE_RATE = 1 / 60
 ADMISSION_LOG_INTERVAL = 30
 MAX_RESPONSE = 2 * 1024 * 1024
 SIGNAL_LIFETIME = 3600
@@ -105,9 +106,10 @@ def build_version():
     if not entry.is_file():
         entry = folder / "mojatinysec"
     build = hashlib.sha256()
-    for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py"):
+    for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
+                 folder / "mojatinysec_files.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
-    return "0.2.0+" + build.hexdigest()[:12]
+    return "0.2.1-rc.1+" + build.hexdigest()[:12]
 
 
 VERSION = build_version()
@@ -200,10 +202,15 @@ def public_ip(value):
     return str(ip)
 
 
-def read_secret(path, limit=8192):
+def read_secret(path, limit=8192, *, systemd_credential=False):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-        mode = os.fstat(file.fileno()).st_mode
-        if not stat.S_ISREG(mode) or mode & 0o077:
+        info = os.fstat(file.fileno())
+        mode = info.st_mode
+        # With DynamicUser, systemd may use a read ACL for the service and a 0440 mode.
+        credential = (systemd_credential and stat.S_IMODE(mode) == 0o440
+                      and info.st_uid in (0, os.geteuid())
+                      and os.fstatvfs(file.fileno()).f_flag & os.ST_RDONLY)
+        if not stat.S_ISREG(mode) or (mode & 0o077 and not credential):
             raise ValueError("Fleet Guard secrets require a regular file with mode 0600 or stricter")
         data = file.read(limit + 1)
     if len(data) > limit:
@@ -617,8 +624,8 @@ def validated_sync(payload, now):
         if not isinstance(event, dict) or set(event) != {"ip", "rule", "stamp"} or type(event["stamp"]) is not int:
             raise ValueError("invalid Fleet Guard signal")
         ip, rule, stamp = public_ip(event["ip"]), name(event["rule"]), event["stamp"]
-        if now - SIGNAL_LIFETIME <= stamp <= now + 30:
-            events.append((ip, rule, min(now, stamp), signatures[index] if signatures and stamp <= now else None))
+        if now - SIGNAL_LIFETIME <= stamp <= now + 30 and (not signatures or stamp <= now):
+            events.append((ip, rule, min(now, stamp), signatures[index] if signatures else None))
     info = probe_info(payload["probe_info"]) if "probe_info" in payload else None
     return events, http_guard.validate_report(payload.get("http_guards", [])), info
 
@@ -946,12 +953,14 @@ def peer_network(value):
 
 
 class PeerRate:
-    def __init__(self):
+    def __init__(self, burst=PEER_REQUEST_BURST, rate=PEER_REQUEST_RATE):
+        self.burst = burst
+        self.rate = rate
         self.budgets = OrderedDict()
 
     def accept(self, peer, now):
-        credit, previous = self.budgets.pop(peer, (PEER_REQUEST_BURST, now))
-        credit = min(PEER_REQUEST_BURST, credit + (now - previous) * PEER_REQUEST_RATE)
+        credit, previous = self.budgets.pop(peer, (self.burst, now))
+        credit = min(self.burst, credit + (now - previous) * self.rate)
         allowed = credit >= 1
         self.budgets[peer] = (credit - 1 if allowed else credit, now)
         if len(self.budgets) > MAX_PEER_BUDGETS:
@@ -985,8 +994,12 @@ class Coordinator(ThreadingHTTPServer):
         self.peer_lock = Lock()
         self.peers = Counter()
         self.rate = PeerRate()
+        self.auth_backoff = PeerRate(AUTH_FAILURE_BURST, AUTH_FAILURE_RATE) if tls else None
         self.admission_limited = Counter()
         self.admission_log_at = 0
+        self.proxy_auth_failures = 0
+        self.proxy_auth_log_at = 0
+        self.reportedip_warning_at = 0
         super().__init__((bind, port), Handler)
 
     def report_admission_limits(self, reason=None):
@@ -1003,6 +1016,18 @@ class Coordinator(ThreadingHTTPServer):
 
     def service_actions(self):
         self.report_admission_limits()
+        self.report_proxy_auth_failures()
+
+    def report_proxy_auth_failures(self, failed=False):
+        now = time.monotonic()
+        with self.peer_lock:
+            if failed:
+                self.proxy_auth_failures += 1
+            if not self.proxy_auth_failures or now < self.proxy_auth_log_at:
+                return
+            count, self.proxy_auth_failures = self.proxy_auth_failures, 0
+            self.proxy_auth_log_at = now + ADMISSION_LOG_INTERVAL
+        self.emit("fleet_dashboard_auth_failed", gateway=True, count=count)
 
     def admit_peer(self, peer, max_connections):
         with self.peer_lock:
@@ -1062,12 +1087,22 @@ class Coordinator(ThreadingHTTPServer):
         try:
             with path.open("rb") as file:
                 content = file.read(MAX_RESPONSE // 2 + 1)
+            if len(content) > MAX_RESPONSE // 2:
+                raise ValueError("Fleet Guard ReportedIP snapshot is too large")
+            digest = hashlib.sha256(content).hexdigest()
+            return {"feed_version": digest, "reportedip": content.decode("utf-8") if digest != version else None}
         except FileNotFoundError:
             return {"feed_version": "", "reportedip": None}
-        if len(content) > MAX_RESPONSE // 2:
-            raise ValueError("Fleet Guard ReportedIP snapshot is too large")
-        digest = hashlib.sha256(content).hexdigest()
-        return {"feed_version": digest, "reportedip": content.decode("utf-8") if digest != version else None}
+        except (OSError, ValueError) as error:
+            now = time.monotonic()
+            with self.peer_lock:
+                warn = now >= self.reportedip_warning_at
+                if warn:
+                    self.reportedip_warning_at = now + 60
+            if warn:
+                self.emit("fleet_reportedip_unavailable", level=4, detail=str(error)[:180])
+            # Keep the probe's last accepted feed and its original expiries.
+            return {"feed_version": version, "reportedip": None}
 
 
 class DeadlineInput(io.RawIOBase):
@@ -1143,19 +1178,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, status, body, mime="application/json", headers=()):
         content = (json.dumps(body, ensure_ascii=True) if mime == "application/json" else body).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Strict-Transport-Security", "max-age=31536000")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-        for key, value in headers:
-            self.send_header(key, value)
-        self.end_headers()
-        self.write_timeout()
-        self.wfile.write(content)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            for key, value in headers:
+                self.send_header(key, value)
+            self.end_headers()
+            self.write_timeout()
+            self.wfile.write(content)
+        except (ConnectionError, ssl.SSLError):
+            self.close_connection = True
 
     def do_GET(self):
         if self.path not in ("/", "/?range=7d"):
@@ -1165,6 +1203,7 @@ class Handler(BaseHTTPRequestHandler):
             identities = self.headers.get_all(ADMIN_PROXY_HEADER) or []
             if (not ipaddress.ip_address(self.client_address[0]).is_loopback
                     or len(identities) != 1 or not ADMIN_IDENTITY.fullmatch(identities[0])):
+                self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0], gateway=True)
                 self.respond(403, {"error": "dashboard requires the authenticated gateway"})
                 return
         elif not self.basic_dashboard_auth():
@@ -1178,24 +1217,42 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, content, "text/html; charset=utf-8")
 
     def basic_dashboard_auth(self):
+        headers = self.headers.get_all("Authorization") or []
+        auth = headers[0] if len(headers) == 1 else ""
         try:
-            auth = self.headers.get("Authorization", "")
             if not auth.startswith("Basic ") or len(auth) > 256:
                 raise ValueError
             user, sep, password = base64.b64decode(auth[6:], validate=True).decode("ascii").partition(":")
             supplied = hash_token(token(password))
             if not sep or user != "admin":
                 raise ValueError
-            with database(self.server.path) as db:
-                expected = db.execute("SELECT admin FROM metadata").fetchone()[0]
-            if not hmac.compare_digest(expected, supplied):
+            try:
+                with database(self.server.path) as db:
+                    row = db.execute("SELECT admin FROM metadata").fetchone()
+                if row is None or not isinstance(row[0], str) or not re.fullmatch(r"[a-f0-9]{64}", row[0]):
+                    raise ValueError("invalid Fleet dashboard verifier")
+            except (OSError, sqlite3.Error, ValueError):
+                self.respond(503, {"error": "coordinator unavailable"})
+                return False
+            if not hmac.compare_digest(row[0], supplied):
                 raise ValueError
         except ValueError:
+            if headers:
+                # Direct TLS sees the connection source. A loopback HTTP proxy shares its address.
+                if self.server.auth_backoff is not None:
+                    peer = peer_network(self.client_address[0])
+                    with self.server.peer_lock:
+                        allowed = self.server.auth_backoff.accept(peer, time.monotonic())
+                    if not allowed:
+                        self.server.report_admission_limits("dashboard_auth")
+                        self.respond(429, {"error": "too many failed sign-in attempts"},
+                                     headers=(("Retry-After", "60"),))
+                        return False
+                    self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0])
+                else:
+                    self.server.report_proxy_auth_failures(failed=True)
             self.respond(401, "Fleet Guard authentication required", "text/plain; charset=utf-8",
                          (("WWW-Authenticate", 'Basic realm="MojaTinySec Fleet Guard"'),))
-            return False
-        except sqlite3.Error:
-            self.respond(503, {"error": "coordinator unavailable"})
             return False
         return True
 
@@ -1241,10 +1298,11 @@ class Handler(BaseHTTPRequestHandler):
                           **self.server.reportedip(payload["feed_version"])}
                 if payload.get("quorum_proof"):
                     answer["quorum_proof"] = True
-                if "vote_signatures" in payload:
+                # The existing receipt protocol lets signing probes retry until the clocks agree.
+                if "vote_signatures" in payload and all(event["stamp"] <= now for event in payload["signals"]):
                     answer["vote_signatures_ack"] = signal_receipt(payload["vote_signatures"])
-            self.respond(200, answer)
-        except Denied:
+        except Denied as error:
+            self.server.emit("fleet_auth_denied", path=self.path, peer=self.client_address[0], detail=str(error))
             self.respond(403, {"error": "Fleet Guard authorization denied"})
         except (ValueError, KeyError, RecursionError):
             self.respond(400, {"error": "invalid Fleet Guard request"})
@@ -1252,6 +1310,8 @@ class Handler(BaseHTTPRequestHandler):
             raise
         except (sqlite3.Error, OSError):
             self.respond(503, {"error": "coordinator unavailable"})
+        else:
+            self.respond(200, answer)
 
 
 def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None, trusted_edge_peer=False):
@@ -1327,7 +1387,7 @@ def request(url, path, payload, secret=None):
     message = json.dumps(request_data, separators=(",", ":")).encode()
     timeout_detail = "Fleet Guard request exceeded the overall deadline"
     try:
-        result = subprocess.run(command, input=message, capture_output=True, timeout=PROBE_REQUEST_TIMEOUT)
+        result = subprocess.run(command, input=message, capture_output=True, timeout=PROBE_REQUEST_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         raise TimeoutError(timeout_detail) from None
     if result.returncode == -signal.SIGALRM:

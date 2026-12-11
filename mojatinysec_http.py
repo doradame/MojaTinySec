@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: MIT
 """Temporary, exact HTTP request guards for local reverse proxies."""
 
-from dataclasses import asdict, dataclass
-from datetime import datetime
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import stat
-
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
 
 PROXIES = ("caddy", "nginx", "apache2")
 MAX_GUARDS = 8

@@ -1,9 +1,13 @@
+import contextlib
 import json
-from pathlib import Path
-from subprocess import CalledProcessError
+import os
+import socket
+import stat
 import tempfile
 import time
 import unittest
+from pathlib import Path
+from subprocess import CalledProcessError
 from unittest.mock import Mock, patch
 
 import mojatinysec
@@ -39,8 +43,8 @@ class OperatorTests(unittest.TestCase):
 
     def test_preview_replays_one_snapshot_for_both_configs(self):
         now = time.time()
-        base = dict(ts=now - 1, ip="192.0.2.4", peer_ip="192.0.2.4",
-                    host="demo.example", path="/probe", status=404)
+        base = {"ts": now - 1, "ip": "192.0.2.4", "peer_ip": "192.0.2.4",
+                "host": "demo.example", "path": "/probe", "status": 404}
         self.log.write_text("\n".join(json.dumps(row) for row in
                             (base, base | {"ts": now - 4000}, base | {"ip": "192.0.2.5"})) + "\n")
         with patch("mojatinysec.nft") as nft:
@@ -201,6 +205,36 @@ class OperatorTests(unittest.TestCase):
         probe.set_vote_policy.assert_called_with(False, {"probe"})
         self.assertFalse(probe.inventory["trial"])
 
+    def test_stopped_trial_replays_only_unexpired_leases_for_the_installed_coordinator(self):
+        credentials = self.root / "node.json"
+        credentials.write_text('{"url":"https://fleet.example.test","token":"fixture"}')
+        credentials.chmod(0o600)
+        settings = {"credentials": str(credentials), "mode": "enforce", "reportedip": True}
+        base = dict(self.proposed, fleet=settings)
+        self.installed.write_text(json.dumps(base))
+        runtime = self.runtime()
+        candidate = mojatinysec.Config(raw=dict(base, fleet=dict(settings, mode="observe")))
+        with patch.object(mojatinysec.time, "time", return_value=1000), patch.object(
+            mojatinysec, "nft"
+        ) as nft, patch.object(mojatinysec, "firewall_snapshot", return_value=None), patch.object(
+            runtime, "start_fleet"
+        ), patch.object(runtime, "trial_check", return_value=0):
+            runtime.update_fleet(({"8.8.8.8": 1060, "9.9.9.9": 1001}, {"1.1.1.1": 1020}), 0)
+            runtime.begin_trial(candidate, 60)
+            self.assertTrue((self.root / "trial.json").is_file())
+            with patch.object(mojatinysec.time, "time", return_value=1005):
+                mojatinysec.recover_trial(runtime.audit)
+                script = nft.call_args.kwargs["script"]
+                self.assertIn("8.8.8.8 timeout 55s", script)
+                self.assertIn("1.1.1.1 timeout 15s", script)
+                self.assertNotIn("9.9.9.9", script)
+                self.assertEqual(mojatinysec.saved_fleet_leases(runtime.trial.fleet_scope, runtime.audit),
+                                 ({"8.8.8.8": 1060}, {"1.1.1.1": 1020}))
+        self.assertFalse((self.root / "trial.json").exists())
+        credentials.write_text('{"url":"https://replacement.example.test","token":"fixture"}')
+        scope = mojatinysec.fleet_lease_scope(mojatinysec.Config(self.installed))
+        self.assertIsNone(mojatinysec.saved_fleet_leases(scope, runtime.audit))
+
     def test_trial_rejects_an_over_budget_update_to_a_shared_feed(self):
         feed = self.root / "reputation.csv"
         expiry = int(time.time()) + 600
@@ -298,3 +332,55 @@ class OperatorTests(unittest.TestCase):
         state = json.loads((self.root / "active.json").read_text())
         self.assertIsNone(state["trial_expires_at"])
         self.assertEqual(state["mode"], "enforce")
+
+    def test_control_socket_binds_privately_and_rejects_foreign_peers(self):
+        with patch.object(mojatinysec, "RUN_DIR", self.root):
+            control = mojatinysec.Control()
+            self.addCleanup(control.close)
+            self.assertEqual(stat.S_IMODE(os.stat(control.path).st_mode), 0o600)
+            runtime = Mock()
+            runtime.command.return_value = {}
+            with patch.object(mojatinysec.engine, "peer_uid", return_value=os.getuid() + 1):
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(control.path))
+                    client.sendall(b'{"action": "status"}\n')
+                    control.poll(runtime)
+                    client.settimeout(1)
+                    with contextlib.suppress(ConnectionResetError):
+                        self.assertEqual(client.recv(16), b"")
+            runtime.command.assert_not_called()
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(control.path))
+                client.sendall(b'{"action": "status"}\n')
+                control.poll(runtime)
+                client.settimeout(1)
+                self.assertEqual(json.loads(client.recv(4096)), {"ok": True})
+            runtime.command.assert_called_once()
+
+    def test_control_rejects_invalid_frames_without_dispatching(self):
+        control = mojatinysec.Control()
+        self.addCleanup(control.close)
+        runtime = Mock()
+        frames = (b'{"action":"status"}', b'[]\n', b'{"action":1}\n', b'{"action":"status"}\n{}\n',
+                  b'[' * 1200 + b'0' + b']' * 1200 + b'\n')
+        for message in frames:
+            with self.subTest(message=message[:40]), socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(control.path))
+                client.sendall(message)
+                client.shutdown(socket.SHUT_WR)
+                control.poll(runtime)
+                self.assertIs(json.loads(client.recv(4096))["ok"], False)
+        runtime.command.assert_not_called()
+        server, client = socket.socketpair()
+        with server, client, patch.object(mojatinysec, "MAX_CONTROL", 8):
+            client.sendall(b'{"action":"status"}\n')
+            with self.assertRaisesRegex(ValueError, "message limit"):
+                mojatinysec.read_control(server, time.monotonic() + 1)
+
+    def test_control_applies_one_deadline_to_partial_reads(self):
+        connection = Mock()
+        connection.recv.return_value = b" "
+        with patch.object(mojatinysec.time, "monotonic", side_effect=[10, 10.5, 11]):
+            with self.assertRaises(TimeoutError):
+                mojatinysec.read_control(connection, 11)
+        self.assertEqual(connection.recv.call_count, 2)
