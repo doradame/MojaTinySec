@@ -579,6 +579,34 @@ class FeedStatusTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("missing.csv", json.loads(result.stdout)["detail"])
 
+    def test_doctor_reports_writable_archive_and_link_parent(self):
+        published = self.directory / "public"
+        published.mkdir(mode=0o777)
+        published.chmod(0o777)
+        archive = self.directory / "archive.csv"
+        archive.write_text("ip,score,expires_at\n")
+        archive.chmod(0o666)
+        link = published / "current.csv"
+        link.symlink_to(archive)
+        config = sec.Config(raw={"reputation": {"file": str(link)}})
+        audit = Mock()
+        self.assertEqual(sec.doctor(config, sec.Data(config), audit), 0)
+        findings = {call.kwargs["entry"]: call.kwargs["kind"] for call in audit.emit.call_args_list
+                    if call.args[0] == "feed_permissions_review"}
+        self.assertEqual(findings[str(archive)], "file")
+        self.assertEqual(findings[str(published)], "directory")
+
+    def test_concurrent_feed_publication_keeps_the_current_policy(self):
+        config = sec.Config(raw={"mode": "observe"})
+        audit = Mock()
+        runtime = sec.Runtime(config, audit)
+        baseline = runtime.data
+        with patch.object(sec, "signature", side_effect=[("before",), ("after",)]):
+            runtime.refresh()
+        self.assertIs(runtime.data, baseline)
+        self.assertEqual(runtime.versions, ())
+        self.assertEqual(audit.emit.call_args.args[0], "data_reload_failed")
+
     def test_dbip_rejects_input_over_the_decompressed_budget(self):
         archive = self.directory / "fixture.csv.gz"
         with gzip.open(archive, "wt") as file:

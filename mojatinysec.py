@@ -47,7 +47,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
-from mojatinysec_files import feed_file, inherit_feed_access, set_owner
+from mojatinysec_files import feed_file, feed_permission_findings, inherit_feed_access, set_owner
 
 TABLE = "inet mojatinysec"
 CHAINS = {"ingress": ("prerouting", -110), "publish_lock": ("forward", -10)}
@@ -73,6 +73,7 @@ MAX_GEO_LOCATIONS = 200000
 RUN_DIR = Path("/run/mojatinysec")
 MAX_LINE = 65536
 MAX_CONTROL = 1048576
+CONTROL_TIMEOUT = 2
 MAX_TRACKED = 50000
 POLL = 0.25
 FOLLOW_CHUNK = 256 * 1024
@@ -1987,8 +1988,17 @@ def signature(config):
     for path in (*config.geo_paths, *config.reputation_paths):
         if path:
             info = path.stat()
-            versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+            versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
     return tuple(versions)
+
+
+def load_policy_data(config, versions=None):
+    if versions is None:
+        versions = signature(config)
+    data = Data(config)
+    if signature(config) != versions:
+        raise ValueError("policy data changed while being read; retry with a stable snapshot")
+    return data, versions
 
 
 def ban_statements(rows, now):
@@ -2589,26 +2599,52 @@ class Control:
         self.listener.close()
         self.path.unlink(missing_ok=True)
 
-    def poll(self, runtime):
+    def poll(self, runtime, trial_deadline=None):
         try:
             connection, _ = self.listener.accept()
         except BlockingIOError:
             return
         with connection:
-            connection.settimeout(2)
             try:
-                if engine.peer_uid(connection) != os.getuid():
+                if engine.peer_uid(connection) != os.geteuid():
                     return
-                with connection.makefile("rb") as request:
-                    result = runtime.command(json.loads(request.readline(MAX_CONTROL + 1)))
+                deadline = time.monotonic() + CONTROL_TIMEOUT
+                if trial_deadline is not None:
+                    deadline = min(deadline, trial_deadline)
+                try:
+                    request = read_control(connection, deadline)
+                except TimeoutError:
+                    # Release the loop promptly when a policy trial is due to expire.
+                    return
+                result = runtime.command(request)
                 result = {"ok": True, **result}
-            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile,
+            except (OSError, ValueError, KeyError, TypeError, RecursionError, zipfile.BadZipFile,
                     csv.Error, sqlite3.Error, subprocess.SubprocessError) as error:
                 result = {"ok": False, "detail": error_text(error)}
             try:
+                connection.settimeout(CONTROL_TIMEOUT)
                 connection.sendall(json.dumps(result).encode() + b"\n")
             except OSError:
                 pass
+
+
+def read_control(connection, deadline):
+    message = bytearray()
+    while len(message) < MAX_CONTROL:
+        connection.settimeout(engine.remaining(deadline))
+        chunk = connection.recv(min(65536, MAX_CONTROL - len(message)))
+        if not chunk:
+            raise ValueError("incomplete control request")
+        line, newline, extra = chunk.partition(b"\n")
+        message.extend(line)
+        if newline:
+            if extra:
+                raise ValueError("expected one control request per connection")
+            request = json.loads(message)
+            if not isinstance(request, dict) or not isinstance(request.get("action"), str):
+                raise ValueError("expected a control request object with an action")
+            return request
+    raise ValueError("control request exceeds the message limit")
 
 
 def exchange_control(request, *, timeout=75):
@@ -2676,8 +2712,7 @@ class Runtime:
         self.full_attempts = Counter()
         self.store = None
         self.local_peers = set()
-        self.versions = signature(config)
-        self.data = Data(config)
+        self.data, self.versions = load_policy_data(config)
         self.running = True
         self.trial = None
         self.retry_rollback_at = 0
@@ -3011,14 +3046,21 @@ class Runtime:
     def command(self, request):
         action = request["action"]
         if action == "verification-status":
+            settings(request, "action log_sources")
+            if "log_sources" in request and type(request["log_sources"]) is not bool:
+                raise ValueError("log_sources must be a boolean")
             result = {"verification_revision": self.verification_revision if self.running else None}
             if self.running and request.get("log_sources") is True:
                 result["log_sources"] = self.log_source_status(time.monotonic())
             return result
         if action in ("trial", "ssh-trial"):
+            settings(request, "action candidate seconds")
+            if not isinstance(request["candidate"], dict):
+                raise ValueError("trial candidate must be a JSON object")
             return self.begin_trial(Config(raw=request["candidate"]), integer(request["seconds"], 10, 3600),
                                     guarded=action == "ssh-trial")
         if action == "unban":
+            settings(request, "action ip trial")
             ip = address(request["ip"])
             trial = request["trial"]
             if type(trial) is not bool:
@@ -3032,6 +3074,7 @@ class Runtime:
             return {"event": "unban", "ban_target": ban_label(target)}
         if action not in ("confirm", "rollback"):
             raise ValueError("unknown control action")
+        settings(request, "action trial_id" if action == "confirm" else "action")
         if not self.trial:
             raise ValueError("no active trial")
         if action == "confirm":
@@ -3054,8 +3097,7 @@ class Runtime:
             raise ValueError("candidate is identical to the installed policy")
         if not self.enforce and firewall_exists():
             raise ValueError("an existing MojaTinySec table is active in observe mode; clear it before a trial")
-        versions = signature(candidate)
-        data = Data(candidate)
+        data, versions = load_policy_data(candidate)
         validate_data_update(candidate, self.data, data, time.time(), previous_config=baseline)
         if self.trial_check(candidate, data):
             raise ValueError("candidate failed preflight")
@@ -3172,7 +3214,7 @@ class Runtime:
         try:
             versions = signature(config)
             if versions != self.versions:
-                candidate = Data(config)
+                candidate, versions = load_policy_data(config, versions)
                 validate_data_update(config, self.data, candidate, time.time())
                 self.install_refreshed_policy(config, candidate)
                 self.data = candidate
@@ -3411,7 +3453,7 @@ class Runtime:
                     watchdog_at = start + watchdog_seconds
                 self.expire_trial(start)
                 if self.control:
-                    self.control.poll(self)
+                    self.control.poll(self, max(self.trial.deadline, self.retry_rollback_at) if self.trial else None)
                 if start >= firewall_at:
                     self.check_firewall()
                     firewall_at = start + FIREWALL_CHECK
@@ -3740,8 +3782,7 @@ class RemoteRuntime(Runtime):
             self.fleet_probe.set_vote_policy(True)
         candidate = Config(raw=message["config"])
         try:
-            data = Data(candidate)
-            versions = signature(candidate)
+            data, versions = load_policy_data(candidate)
             self.check_trial_sources(candidate, message, data)
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error):
             if message["trial"]:
@@ -4103,6 +4144,13 @@ def error_text(error):
 
 def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
     errors = 0
+    for path in dict.fromkeys(path for path in (*config.geo_paths, *config.reputation_paths) if path):
+        try:
+            for entry, info, kind in feed_permission_findings(path):
+                audit.emit("feed_permissions_review", 4, path=str(path), entry=str(entry), kind=kind,
+                           uid=info.st_uid, gid=info.st_gid, mode=f"{stat.S_IMODE(info.st_mode):04o}")
+        except (OSError, ValueError) as error:
+            audit.emit("feed_permissions_unverified", 4, path=str(path), detail=error_text(error))
     if inspect_sources and config.fleet_credentials:
         try:
             fleet.credentials(config.fleet_credentials)
@@ -4700,13 +4748,24 @@ def fleet_feed_worker(path, audit):
 def fleet_audit_settings(state, path=None):
     if path is None and state.name == "audit.json":
         return {}
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    systemd_credential = bool(directory and path is not None and path.parent == Path(directory))
     try:
-        raw = json.loads(fleet.read_secret(path or state.with_name("audit.json")))
+        raw = json.loads(fleet.read_secret(path or state.with_name("audit.json"), systemd_credential=systemd_credential))
     except FileNotFoundError:
         if path is not None:
             raise
         return {}
-    return graylog_settings(settings(raw, "graylog").get("graylog", {}))
+    log = settings(raw, "graylog").get("graylog", {})
+    if isinstance(log, dict):
+        for field in ("ca_file", "client_cert", "client_key"):
+            value = log.get(field)
+            if isinstance(value, str) and value.startswith("credential:"):
+                name = value.removeprefix("credential:")
+                if not directory or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+                    raise ValueError("Graylog requires a valid systemd credential name and directory")
+                log[field] = str(absolute(directory) / name)
+    return graylog_settings(log)
 
 
 def fleet_audit(args):

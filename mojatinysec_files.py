@@ -42,6 +42,22 @@ def feed_file(path, limit):
         yield file
 
 
+def feed_permission_findings(path):
+    """Report inputs whose write permissions need operator review."""
+    with feed_file(path, None) as file:
+        opened = Path(os.readlink(f"/proc/self/fd/{file.fileno()}"))
+        info = os.fstat(file.fileno())
+    owners = {0, os.geteuid()}
+    if info.st_uid not in owners or info.st_mode & 0o022:
+        yield opened, info, "file"
+    # Inspect the configured link's location as well as the actual archive's parents.
+    configured = Path(path)
+    for parent in dict.fromkeys((*configured.parents, *opened.parents)):
+        info = parent.stat()
+        if info.st_uid not in owners or info.st_mode & 0o022:
+            yield parent, info, "directory"
+
+
 def set_owner(descriptor, uid, gid):
     info = os.fstat(descriptor)
     if uid not in (-1, info.st_uid) or gid not in (-1, info.st_gid):

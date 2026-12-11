@@ -12,6 +12,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ReadOnlyPaths=-/etc/mojatinysec/config.json
 # Feed output directories come from the installed policy.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes

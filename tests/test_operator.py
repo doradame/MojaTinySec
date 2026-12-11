@@ -356,3 +356,31 @@ class OperatorTests(unittest.TestCase):
                 client.settimeout(1)
                 self.assertEqual(json.loads(client.recv(4096)), {"ok": True})
             runtime.command.assert_called_once()
+
+    def test_control_rejects_invalid_frames_without_dispatching(self):
+        control = mojatinysec.Control()
+        self.addCleanup(control.close)
+        runtime = Mock()
+        frames = (b'{"action":"status"}', b'[]\n', b'{"action":1}\n', b'{"action":"status"}\n{}\n',
+                  b'[' * 1200 + b'0' + b']' * 1200 + b'\n')
+        for message in frames:
+            with self.subTest(message=message[:40]), socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(control.path))
+                client.sendall(message)
+                client.shutdown(socket.SHUT_WR)
+                control.poll(runtime)
+                self.assertIs(json.loads(client.recv(4096))["ok"], False)
+        runtime.command.assert_not_called()
+        server, client = socket.socketpair()
+        with server, client, patch.object(mojatinysec, "MAX_CONTROL", 8):
+            client.sendall(b'{"action":"status"}\n')
+            with self.assertRaisesRegex(ValueError, "message limit"):
+                mojatinysec.read_control(server, time.monotonic() + 1)
+
+    def test_control_applies_one_deadline_to_partial_reads(self):
+        connection = Mock()
+        connection.recv.return_value = b" "
+        with patch.object(mojatinysec.time, "monotonic", side_effect=[10, 10.5, 11]):
+            with self.assertRaises(TimeoutError):
+                mojatinysec.read_control(connection, 11)
+        self.assertEqual(connection.recv.call_count, 2)

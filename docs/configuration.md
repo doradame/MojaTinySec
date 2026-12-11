@@ -138,13 +138,15 @@ For DB-IP on a systemd host, the optional updater and its units check daily for 
 
 Upgrade the updater script along with the CLI. The updater validates all DB-IP policies that use its managed database before publishing it. For a manually staged feed, run `mojatinysec check-feed geo /path/to/candidate.csv.gz --port-policy imaps --report` for the dedicated policy.
 
-The bundled DB-IP unit runs without Linux capabilities. It keeps `config.json` read-only and allows publication in `/etc/mojatinysec`. Keep the stock configuration and archive readable by the updater through their normal file ownership and mode. For an existing custom unit, check its effective paths and permissions before adopting the bundled sandbox. [DB-IP service](../examples/systemd/mojatinysec-dbip-update.service)
+The bundled DB-IP unit retains `CAP_CHOWN` to preserve an archive's configured group. It keeps `config.json` read-only and allows publication in `/etc/mojatinysec`. Keep the stock configuration and archive readable by the updater through their normal file ownership and mode. For an existing custom unit, check its effective paths and permissions before adopting the bundled sandbox. [DB-IP service](../examples/systemd/mojatinysec-dbip-update.service)
 
 ### Reputation
 
 Local GeoIP CSV readers cap each decompressed input at 128 MiB and limit the number of selected ranges. Local reputation snapshots have a 32 MiB file limit, in addition to entry and expiry checks. Regular files are required for these inputs.
 
 A configured feed path may be a relative or absolute symlink to a regular file, including an archive in a different directory. The symlink must be owned by root, the MojaTinySec reader, or the owner of the directory containing the link. Point the link directly at the archive and keep both directories under the control of trusted operators or publishers. Verify feed permissions with the firewall service and policy engine when using process isolation.
+
+`doctor` emits `feed_permissions_review` when the selected feed or one of its parent directories has a different owner from root or the reader, or grants group or other write access. Review the reported UID, GID, mode and path against the publishing account and its groups. This is a diagnostic for existing deployments, including intentional custom publishers. Inspect named ACLs as well. A trusted publisher needs control of the file and of the directories where the feed or archive link is replaced.
 
 Set `refresh_limits.reputation_changes` to an address change budget for each active CSV feed. Set `refresh_limits.cidr_coverage_percent` to limit the address-space change in each address family for GeoIP and Spamhaus DROP. The coverage comparison measures the address space added or removed as a percentage of the previous coverage. For example, two adjacent IPv4 prefixes that cover exactly the same range as one larger prefix have zero coverage change. An empty or expired previous feed establishes a new baseline.
 
@@ -158,11 +160,22 @@ sudo mojatinysec check-feed local-csv /path/to/candidate.csv --report
 
 The JSON shows the previous and proposed counts, additions, removals, configured limit and candidate overlap with the local `allow` networks. CSV comparisons count active hosts. GeoIP and DROP comparisons count distinct addresses for IPv4 and IPv6 separately, and the limit applies to the sum of additions and removals as a percentage of previous coverage. The local allowlist takes precedence in enforcement. The report still exits with code 1 when the configured budget rejects the candidate. Keep a checksum of the exact candidate when reviewing a manual exception.
 
-A rejected live reload keeps the last accepted in-memory policy. Startup validates the files and establishes its baseline from disk. For feed publishers outside the bundled updaters, use `check-feed` before an atomic replacement so the same limits apply across restarts. After reviewing an exceptional change, use the updater's `--approve-large-change` option or validate the specific candidate with that option before publishing it. Restart the service through the normal rollout workflow to use the approved file as the new live baseline. CrowdSec's download interval still applies.
+A rejected live reload keeps the last accepted in-memory policy. If a feed changes while the service is loading a policy, the load is rejected and the next refresh can read the completed publication. Startup validates the files and establishes its baseline from disk. For feed publishers outside the bundled updaters, use `check-feed` before an atomic replacement so the same limits apply across restarts. After reviewing an exceptional change, use the updater's `--approve-large-change` option or validate the specific candidate with that option before publishing it. Restart the service through the normal rollout workflow to use the approved file as the new live baseline. CrowdSec's download interval still applies.
 
 `mojatinysec setup` accepts multiple feed names. Use `keep` to retain the current choices or `none` to remove reputation from the configuration. Each feed is optional. The fields below take absolute paths.
 
-The ReportedIP, Spamhaus DROP and CrowdSec systemd updaters use the configured output directories, including directories outside `/etc/mojatinysec`. If you add a local filesystem sandbox to those units, allow writes to the specific output directories so the updaters can create temporary files, locks and update stamps beside the feed. Keep the existing paths when upgrading.
+The ReportedIP, Spamhaus DROP and CrowdSec systemd updaters use the configured output directories and mount the installed policy and managed credentials read-only. For feeds stored under `/etc/mojatinysec`, enable the bundled filesystem sandbox for each configured stock unit. For example, for ReportedIP:
+
+```sh
+unit=mojatinysec-reputation-update@reportedip.service
+sudo install -d "/etc/systemd/system/$unit.d"
+sudo install -m 0644 /usr/local/share/mojatinysec/mojatinysec-feed-sandbox.conf \
+  "/etc/systemd/system/$unit.d/80-mojatinysec-feed-sandbox.conf"
+sudo systemctl daemon-reload
+sudo systemctl cat "$unit"
+```
+
+Use the corresponding Spamhaus DROP instance or `mojatinysec-crowdsec-update.service` when configured. For an output elsewhere, write a local version of the drop-in with `ReadWritePaths` for the actual output directory, which holds the temporary files, locks and update stamps. `ProtectHome` and `PrivateTmp` change the service's view of home and temporary directories. Review those settings for feeds using such paths, then verify the next update in the unit journal and check the isolated engine's access if applicable. Remove the added drop-in and reload systemd to return to the previous sandbox. [systemd filesystem settings](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec#ProtectSystem=)
 
 | Setup choice | Configuration field | Credentials |
 | --- | --- | --- |

@@ -202,10 +202,15 @@ def public_ip(value):
     return str(ip)
 
 
-def read_secret(path, limit=8192):
+def read_secret(path, limit=8192, *, systemd_credential=False):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-        mode = os.fstat(file.fileno()).st_mode
-        if not stat.S_ISREG(mode) or mode & 0o077:
+        info = os.fstat(file.fileno())
+        mode = info.st_mode
+        # With DynamicUser, systemd may use a read ACL for the service and a 0440 mode.
+        credential = (systemd_credential and stat.S_IMODE(mode) == 0o440
+                      and info.st_uid in (0, os.geteuid())
+                      and os.fstatvfs(file.fileno()).f_flag & os.ST_RDONLY)
+        if not stat.S_ISREG(mode) or (mode & 0o077 and not credential):
             raise ValueError("Fleet Guard secrets require a regular file with mode 0600 or stricter")
         data = file.read(limit + 1)
     if len(data) > limit:
@@ -992,6 +997,8 @@ class Coordinator(ThreadingHTTPServer):
         self.auth_backoff = PeerRate(AUTH_FAILURE_BURST, AUTH_FAILURE_RATE) if tls else None
         self.admission_limited = Counter()
         self.admission_log_at = 0
+        self.proxy_auth_failures = 0
+        self.proxy_auth_log_at = 0
         self.reportedip_warning_at = 0
         super().__init__((bind, port), Handler)
 
@@ -1009,6 +1016,18 @@ class Coordinator(ThreadingHTTPServer):
 
     def service_actions(self):
         self.report_admission_limits()
+        self.report_proxy_auth_failures()
+
+    def report_proxy_auth_failures(self, failed=False):
+        now = time.monotonic()
+        with self.peer_lock:
+            if failed:
+                self.proxy_auth_failures += 1
+            if not self.proxy_auth_failures or now < self.proxy_auth_log_at:
+                return
+            count, self.proxy_auth_failures = self.proxy_auth_failures, 0
+            self.proxy_auth_log_at = now + ADMISSION_LOG_INTERVAL
+        self.emit("fleet_dashboard_auth_failed", gateway=True, count=count)
 
     def admit_peer(self, peer, max_connections):
         with self.peer_lock:
@@ -1198,7 +1217,8 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, content, "text/html; charset=utf-8")
 
     def basic_dashboard_auth(self):
-        auth = self.headers.get("Authorization", "")
+        headers = self.headers.get_all("Authorization") or []
+        auth = headers[0] if len(headers) == 1 else ""
         try:
             if not auth.startswith("Basic ") or len(auth) > 256:
                 raise ValueError
@@ -1206,12 +1226,18 @@ class Handler(BaseHTTPRequestHandler):
             supplied = hash_token(token(password))
             if not sep or user != "admin":
                 raise ValueError
-            with database(self.server.path) as db:
-                expected = db.execute("SELECT admin FROM metadata").fetchone()[0]
-            if not hmac.compare_digest(expected, supplied):
+            try:
+                with database(self.server.path) as db:
+                    row = db.execute("SELECT admin FROM metadata").fetchone()
+                if row is None or not isinstance(row[0], str) or not re.fullmatch(r"[a-f0-9]{64}", row[0]):
+                    raise ValueError("invalid Fleet dashboard verifier")
+            except (OSError, sqlite3.Error, ValueError):
+                self.respond(503, {"error": "coordinator unavailable"})
+                return False
+            if not hmac.compare_digest(row[0], supplied):
                 raise ValueError
         except ValueError:
-            if auth:
+            if headers:
                 # Direct TLS sees the connection source. A loopback HTTP proxy shares its address.
                 if self.server.auth_backoff is not None:
                     peer = peer_network(self.client_address[0])
@@ -1222,12 +1248,11 @@ class Handler(BaseHTTPRequestHandler):
                         self.respond(429, {"error": "too many failed sign-in attempts"},
                                      headers=(("Retry-After", "60"),))
                         return False
-                self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0])
+                    self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0])
+                else:
+                    self.server.report_proxy_auth_failures(failed=True)
             self.respond(401, "Fleet Guard authentication required", "text/plain; charset=utf-8",
                          (("WWW-Authenticate", 'Basic realm="MojaTinySec Fleet Guard"'),))
-            return False
-        except sqlite3.Error:
-            self.respond(503, {"error": "coordinator unavailable"})
             return False
         return True
 

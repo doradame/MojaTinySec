@@ -17,6 +17,7 @@ ProtectHome=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths=/etc/mojatinysec
+ReadOnlyPaths=-/etc/mojatinysec/config.json -/etc/mojatinysec/abuseipdb.key
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
 RestrictSUIDSGID=yes

@@ -19,6 +19,7 @@
 0644 examples/nginx.conf /usr/local/share/mojatinysec/nginx.conf
 0644 examples/apache2.conf /usr/local/share/mojatinysec/apache2.conf
 0644 examples/systemd/mojatinysec-isolation.conf /usr/local/share/mojatinysec/mojatinysec-isolation.conf
+0644 examples/systemd/mojatinysec-feed-sandbox.conf /usr/local/share/mojatinysec/mojatinysec-feed-sandbox.conf
 0644 examples/systemd/mojatinysec-engine.sysusers /usr/local/share/mojatinysec/mojatinysec-engine.sysusers
 0644 LICENSE /usr/local/share/mojatinysec/LICENSE
 0644 THIRD_PARTY.md /usr/local/share/mojatinysec/THIRD_PARTY.md

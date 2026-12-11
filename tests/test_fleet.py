@@ -1044,10 +1044,14 @@ class FleetTests(unittest.TestCase):
             for _ in range(fleet.AUTH_FAILURE_BURST):
                 self.assertEqual(request(wrong), 401)
             failures = [call for call in audit.call_args_list if call.args[0] == "fleet_dashboard_auth_failed"]
-            self.assertEqual(len(failures), fleet.AUTH_FAILURE_BURST)
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0].kwargs["count"], 1)
             self.assertEqual(request(wrong), 401)
             good = {"Authorization": "Basic " + base64.b64encode(f"admin:{self.admin}".encode()).decode()}
             self.assertEqual(request(good), 200)
+            with patch.object(fleet.time, "monotonic", return_value=server.proxy_auth_log_at):
+                server.service_actions()
+            audit.assert_called_with("fleet_dashboard_auth_failed", gateway=True, count=fleet.AUTH_FAILURE_BURST)
 
     def test_direct_tls_backoff_limits_only_failed_credentials(self):
         audit = Mock()
@@ -1056,14 +1060,40 @@ class FleetTests(unittest.TestCase):
             handler.server = server
             handler.client_address = ("192.0.2.3", 12345)
             handler.respond = Mock()
-            handler.headers = {"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode()}
+            handler.headers = HTTPMessage()
+            handler.headers["Authorization"] = "Basic " + base64.b64encode(b"admin:wrong").decode()
             for _ in range(fleet.AUTH_FAILURE_BURST):
                 self.assertFalse(handler.basic_dashboard_auth())
                 self.assertEqual(handler.respond.call_args.args[0], 401)
             self.assertFalse(handler.basic_dashboard_auth())
             self.assertEqual(handler.respond.call_args.args[0], 429)
-            handler.headers = {"Authorization": "Basic " + base64.b64encode(f"admin:{self.admin}".encode()).decode()}
+            handler.headers.replace_header("Authorization", "Basic " + base64.b64encode(f"admin:{self.admin}".encode()).decode())
             self.assertTrue(handler.basic_dashboard_auth())
+            handler.headers["Authorization"] = handler.headers["Authorization"]
+            self.assertFalse(handler.basic_dashboard_auth())
+
+    def test_systemd_credential_paths_are_resolved_by_the_native_coordinator(self):
+        path = self.path / "audit.json"
+        path.write_text(json.dumps({"graylog": {"host": "graylog.example.test", "transport": "tls",
+                                                "ca_file": "credential:graylog-ca",
+                                                "client_cert": "credential:graylog-cert",
+                                                "client_key": "credential:graylog-key"}}))
+        path.chmod(0o600)
+        with patch.dict(sec.os.environ, {"CREDENTIALS_DIRECTORY": "/run/fixture"}):
+            log = sec.fleet_audit_settings(self.state, path)
+            self.assertEqual(log["ca_file"], "/run/fixture/graylog-ca")
+            self.assertEqual(log["client_cert"], "/run/fixture/graylog-cert")
+            self.assertEqual(log["client_key"], "/run/fixture/graylog-key")
+        with patch.dict(sec.os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, "systemd credential"):
+            sec.fleet_audit_settings(self.state, path)
+        path.chmod(0o440)
+        with patch.dict(sec.os.environ, {"CREDENTIALS_DIRECTORY": str(self.path)}):
+            with self.assertRaisesRegex(ValueError, "0600"):
+                sec.fleet_audit_settings(self.state, path)
+            with patch.object(fleet.os, "fstatvfs", return_value=SimpleNamespace(f_flag=sec.os.ST_RDONLY)):
+                self.assertEqual(sec.fleet_audit_settings(self.state, path)["ca_file"], str(self.path / "graylog-ca"))
+                with self.assertRaisesRegex(ValueError, "0600"):
+                    fleet.read_secret(path)
 
 
 if __name__ == "__main__":
