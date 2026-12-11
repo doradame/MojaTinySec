@@ -2,7 +2,7 @@
 
 Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 0.2.1-rc.1 — 2026-12-11
 
 ### Security
 - Bound control-socket reads by a single deadline and validate complete requests before dispatch.
