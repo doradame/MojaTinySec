@@ -5,6 +5,7 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## 0.2.1-rc.1 — 2026-12-11
 
 ### Security
+- Build the Fleet SSO Caddy and Authelia images with `github.com/klauspost/compress` v1.20.2 for CVE-2026-116591.
 - Bound control-socket reads by a single deadline and validate complete requests before dispatch.
 - Add feed permission diagnostics and an optional filesystem sandbox for managed updater directories.
 - Reject duplicate Fleet dashboard authorization headers and aggregate repeated Basic authentication failures behind a gateway. Add a native Nginx gateway example.

@@ -43,13 +43,14 @@ RUN version_package=github.com/authelia/authelia/v4/internal/utils \
     && mkdir -p internal/server/public_html/api \
     && cp -r api/. internal/server/public_html/api/ \
     && go mod edit -dropreplace=golang.org/x/net \
-    && go get ./cmd/authelia golang.org/x/net@v0.62.0 \
+    && go get ./cmd/authelia golang.org/x/net@v0.62.0 github.com/klauspost/compress@v1.20.2 \
     && CGO_ENABLED=1 CGO_CPPFLAGS='-D_FORTIFY_SOURCE=2 -fstack-protector-strong' CGO_LDFLAGS='-Wl,-z,relro,-z,now' \
         go build -mod=readonly -trimpath -buildmode=pie \
         -ldflags "-linkmode=external -s -w $version_flags" \
         -o /out/authelia ./cmd/authelia \
     && go mod verify \
-    && go version -m /out/authelia | grep -Eq '^[[:space:]]+dep[[:space:]]+golang\.org/x/net[[:space:]]+v0\.62\.0[[:space:]]+h1:'
+    && go version -m /out/authelia | grep -Eq '^[[:space:]]+dep[[:space:]]+golang\.org/x/net[[:space:]]+v0\.62\.0[[:space:]]+h1:' \
+    && go version -m /out/authelia | grep -Eq '^[[:space:]]+dep[[:space:]]+github\.com/klauspost/compress[[:space:]]+v1\.20\.2[[:space:]]+h1:'
 
 FROM authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54 AS upstream
 
