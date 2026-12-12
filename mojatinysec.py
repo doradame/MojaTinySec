@@ -49,6 +49,7 @@ import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
 import mojatinysec_mcp as mcp
+import mojatinysec_response as watchdog_response
 import mojatinysec_shadow as shadow
 import mojatinysec_watchdog as watchdog
 from mojatinysec_files import feed_file, feed_permission_findings, inherit_feed_access, set_owner
@@ -293,7 +294,8 @@ class Config:
         if path is not None:
             with open(path, encoding="utf-8") as file:
                 raw = json.load(file)
-        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits port_policies")
+        config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits "
+                          "port_policies watchdog_response")
         self.raw = config
         refresh = settings(config.get("refresh_limits", {}), "reputation_changes cidr_coverage_percent")
         self.refresh_limits = {name: integer(value, 1, 200000 if name == "reputation_changes" else 1000)
@@ -339,6 +341,11 @@ class Config:
                 and (not self.interfaces or not (any(self.ports.values()) or self.port_policies))):
             raise ValueError("enforce requires interfaces and TCP or UDP ports")
         self.allow = tuple(network(block) for block in strings(config.get("allow", [])))
+        self.watchdog_response = (
+            watchdog_response.Policy(config["watchdog_response"], self.interfaces, self.destinations,
+                                     self.allow, self.port_policies.values())
+            if "watchdog_response" in config else None
+        )
         self.sources = []
         for item in items(config.get("sources", [])):
             source = settings(item, "name path format ingress allow_private_clients silent_seconds writer_uid writer_gid rotation_fallback")
@@ -2101,9 +2108,10 @@ def may_use_direct_peer(source, problem):
     return problem == "direct_private_peer" and source.allow_private_clients
 
 
-def local_addresses():
+def local_addresses(interface=None):
     try:
-        interfaces = json.loads(local_command("ip", "-j", "address", "show"))
+        scope = ("dev", interface) if interface is not None else ()
+        interfaces = json.loads(local_command("ip", "-j", "address", "show", *scope))
         return {address(info["local"]) for iface in interfaces for info in iface.get("addr_info", [])
                 if "local" in info}
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -2488,6 +2496,11 @@ def scope_report(config):
     if config.publish_lock:
         report["publish_lock"] = {"enabled": True, "bridges": config.publish_bridges}
     return report
+
+
+def local_watchdog_gate():
+    directory = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/mojatinysec"))
+    return watchdog_response.LocalGate(directory / "watchdog-response.json", nft, local_addresses)
 
 
 def active_report(config, expiry=None, fingerprint=None):
@@ -3096,6 +3109,8 @@ class Runtime:
             if self.running and request.get("log_sources") is True:
                 result["log_sources"] = self.log_source_status(time.monotonic())
             return result
+        if action in ("watchdog-status", "watchdog-hold", "watchdog-cancel"):
+            return self.watchdog_command(action, request)
         if action in ("trial", "ssh-trial"):
             settings(request, "action candidate seconds")
             if not isinstance(request["candidate"], dict):
@@ -3127,10 +3142,30 @@ class Runtime:
                 raise ValueError("confirmation does not match the active trial. Use the original ssh-trial command session")
         return self.finish_trial(action == "confirm", "operator")
 
+    def watchdog_command(self, action, request):
+        gate = local_watchdog_gate()
+        if action == "watchdog-status":
+            settings(request, "action")
+            return gate.status()
+        if action == "watchdog-cancel":
+            settings(request, "action id")
+            result = gate.cancel(request["id"])
+        else:
+            settings(request, "action id target revision seconds")
+            if Config(CONFIG_PATH).raw != self.config.raw:
+                raise ValueError("the installed policy changed; restart before requesting a hold")
+            result = gate.hold(self.config.watchdog_response, request["target"], request["revision"],
+                               request["seconds"], request["id"], mode=self.config.mode, trial=bool(self.trial))
+        self.audit.emit("watchdog_response", action=action, **result)
+        return result
+
     def begin_trial(self, candidate, seconds, *, guarded=False):
         marker = RUN_DIR / "trial.json"
         if self.trial or marker.exists():
             raise ValueError("a trial is already active")
+        gate = local_watchdog_gate()
+        if (self.config.watchdog_response is not None or gate.path.is_file()) and gate.active(gate.load()):
+            raise ValueError("cancel the active watchdog hold before starting a policy trial")
         baseline = self.config
         if Config(CONFIG_PATH).raw != baseline.raw:
             raise ValueError("installed configuration changed; restart MojaTinySec before starting a trial")
@@ -5459,6 +5494,18 @@ def main():
     shadow_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by Fleet")
     shadow_cmd.add_argument("--state", type=absolute, required=True, help="private state file for review receipts")
     shadow_cmd.add_argument("--model-socket", type=absolute, help="optional local model backend socket")
+    response_cmd = commands.add_parser("watchdog-preview", help="preview a named temporary response against local policy")
+    response_cmd.add_argument("target", help="one target approved in watchdog_response")
+    response_cmd.add_argument("--seconds", type=int, default=60, help="preview duration in seconds")
+    response_cmd.add_argument("--kernel-check", action="store_true", help="ask nftables to validate without applying")
+    hold_cmd = commands.add_parser("watchdog-hold", help="request an approved temporary local ingress hold")
+    hold_cmd.add_argument("target", help="one target approved in watchdog_response")
+    hold_cmd.add_argument("--revision", required=True, help="response policy revision returned by preview")
+    hold_cmd.add_argument("--seconds", type=int, default=60, help="requested duration in seconds")
+    hold_cmd.add_argument("--id", default=None, help="optional retry ID for the same hold")
+    cancel_hold = commands.add_parser("watchdog-cancel", help="remove one locally tracked watchdog hold")
+    cancel_hold.add_argument("id", help="the request ID returned with the hold")
+    commands.add_parser("watchdog-status", help="report the last local hold and its verified status")
     watchdog_cmd = commands.add_parser("watchdog", help="compare local exposure with an operator-approved baseline")
     watchdog_cmd.add_argument("--desired", type=absolute, default=CONFIG_PATH.with_name("watchdog.json"),
                              help="operator-approved desired exposure JSON")
@@ -5491,6 +5538,25 @@ def main():
             return mcp.serve(args.view, sys.stdin.buffer, sys.stdout, fleet.VERSION)
         if args.command == "watchdog-shadow":
             print(json.dumps(shadow.assess(args.view, args.state, args.model_socket, int(time.time()))))
+            return 0
+        if args.command in ("watchdog-status", "watchdog-hold", "watchdog-cancel"):
+            if Path(args.config) != CONFIG_PATH:
+                raise ValueError("watchdog response commands use the installed MojaTinySec service")
+            request = {"action": args.command}
+            if args.command == "watchdog-hold":
+                request.update(id=args.id or fleet.secrets.token_hex(16), target=args.target,
+                               revision=args.revision, seconds=args.seconds)
+            elif args.command == "watchdog-cancel":
+                request["id"] = args.id
+            try:
+                control_request(**request)
+            except (FileNotFoundError, ConnectionRefusedError):
+                if args.command == "watchdog-hold":
+                    raise
+                with service_lock():
+                    gate = local_watchdog_gate()
+                    result = gate.cancel(args.id) if args.command == "watchdog-cancel" else gate.status()
+                print(json.dumps(result, indent=2))
             return 0
         if args.command == "status":
             if args.full:
@@ -5541,6 +5607,16 @@ def main():
         if args.command == "engine":
             return run_policy_engine(args.check)
         config = Config(args.config)
+        if args.command == "watchdog-preview":
+            decision = watchdog_response.preview(config.watchdog_response, args.target, args.seconds,
+                                                 mode=config.mode, trial=(RUN_DIR / "trial.json").exists())
+            if args.kernel_check:
+                target = config.watchdog_response.targets[args.target]
+                exemptions = config.watchdog_response.exemptions[args.target]
+                nft("-c", "-f", "-", script=watchdog_response.hold_rules(target, args.seconds, exemptions), timeout=5)
+                decision["kernel_effect"] = "transaction_validated"
+            print(json.dumps(decision, indent=2))
+            return 0
         if args.command == "check-feed":
             if args.dbip_target:
                 if args.provider != "geo" or args.report or args.port_policy is not None:

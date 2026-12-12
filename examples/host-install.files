@@ -5,6 +5,7 @@
 0644 mojatinysec_watchdog.py /usr/local/sbin/mojatinysec_watchdog.py
 0644 mojatinysec_mcp.py /usr/local/sbin/mojatinysec_mcp.py
 0644 mojatinysec_shadow.py /usr/local/sbin/mojatinysec_shadow.py
+0644 mojatinysec_response.py /usr/local/sbin/mojatinysec_response.py
 0755 mojatinysec.py /usr/local/sbin/mojatinysec
 0755 examples/update-abuseipdb /usr/local/sbin/mojatinysec-update-abuseipdb
 0755 examples/prepare-release /usr/local/sbin/mojatinysec-prepare-release

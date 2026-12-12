@@ -1,0 +1,127 @@
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import mojatinysec as sec
+import mojatinysec_response as response
+
+
+class ResponsePolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.target = {"name": "dev-app", "ingress": "host", "interface": "eth0", "address": "192.0.2.10",
+                       "protocol": "tcp", "port": 5173}
+        self.config = {"mode": "enforce", "scope": {"interfaces": ["eth0"], "destinations": ["192.0.2.10"], "tcp": [443]},
+                       "watchdog_response": {"protected": {"tcp": [2022], "udp": [51820]}, "targets": [self.target]}}
+
+    def test_exact_authorization_and_revision(self):
+        policy = sec.Config(raw=self.config).watchdog_response
+        preview = response.preview(policy, "dev-app", 60, mode="enforce", trial=False)
+        self.assertEqual(preview["target"], self.target)
+        self.assertEqual(preview["kernel_effect"], "not_checked")
+        with self.assertRaisesRegex(ValueError, "revision"):
+            policy.authorize("dev-app", "a" * 64, 60)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            policy.authorize("another-port", policy.revision, 60)
+        with self.assertRaisesRegex(ValueError, "duration"):
+            policy.authorize("dev-app", policy.revision, 301)
+        with self.assertRaisesRegex(ValueError, "trial"):
+            response.preview(policy, "dev-app", 60, mode="enforce", trial=True)
+        with self.assertRaisesRegex(ValueError, "local enforcement"):
+            response.preview(policy, "dev-app", 60, mode="observe", trial=False)
+
+    def test_explicit_management_ports_and_scope_cannot_be_overridden(self):
+        for changed in ({"port": 2022}, {"port": 22}, {"interface": "eth1"}, {"address": "0.0.0.0"},
+                        {"address": "192.0.2.11"}, {"ingress": "docker", "bridge": "br-*"}):
+            with self.subTest(changed=changed):
+                policy = dict(self.config["watchdog_response"], targets=[dict(self.target, **changed)])
+                with self.assertRaises(ValueError):
+                    sec.Config(raw=dict(self.config, watchdog_response=policy))
+
+    def test_hold_transaction_limits_one_exact_path_and_expires_in_kernel(self):
+        target = sec.Config(raw=self.config).watchdog_response.targets["dev-app"]
+        script = response.hold_rules(target, 60)
+        self.assertIn('ct state new iifname "eth0" ip daddr 192.0.2.10 meta l4proto tcp th dport @held', script)
+        self.assertIn("{ 5173 timeout 60s }", script)
+        self.assertNotIn("flush ruleset", script)
+        docker = response.parse_target(dict(self.target, ingress="docker", bridge="docker0", address="2001:db8::1"),
+                                       ("eth0",), ())
+        script = response.hold_rules(docker, 60)
+        self.assertIn("hook forward", script)
+        self.assertIn('oifname "docker0" ct direction original ct status dnat', script)
+        self.assertIn("ct original ip6 daddr 2001:db8::1 meta l4proto tcp ct original proto-dst @held", script)
+
+    def test_existing_allowlists_return_before_the_hold(self):
+        config = dict(self.config, allow=["192.0.2.0/25", "2001:db8::/32"], port_policies=[
+            {"name": "dev", "tcp": [5173], "allow": ["198.51.100.3"],
+             "geo": {"mode": "deny", "countries": ["US"], "database": "/var/lib/mojatinysec/geo.csv"}},
+        ])
+        policy = sec.Config(raw=config).watchdog_response
+        self.assertNotEqual(policy.revision, sec.Config(raw=self.config).watchdog_response.revision)
+        target = policy.targets["dev-app"]
+        script = response.hold_rules(target, 60, policy.exemptions["dev-app"])
+        self.assertIn("ip saddr { 192.0.2.0/25, 198.51.100.3/32 } return", script)
+        self.assertLess(script.index("return"), script.index("counter drop"))
+
+    def test_cli_preview_performs_no_firewall_writes(self):
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work) / "config.json"
+            config.write_text(json.dumps(self.config))
+            argv = ["mojatinysec", "-c", str(config), "watchdog-preview", "dev-app"]
+            with (patch.object(sys, "argv", argv), patch.object(sec, "RUN_DIR", Path(work)),
+                  patch.object(sec, "nft") as nft, contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(sec.main(), 0)
+                nft.assert_not_called()
+            self.assertEqual(json.loads(output.getvalue())["decision"], "permitted_by_policy")
+
+    def evidence(self, directory, *, current=True):
+        snapshot = directory / "snapshot.json"
+        snapshot.write_text(json.dumps({
+            "observed_at": int(time.time()), "desired_revision": "a" * 64, "state": "drift", "confirmed": 1,
+            "tracking_partial": False, "sources": {"host_ipv4": "complete", "host_ipv6": "partial", "docker": "disabled"},
+            "findings": [{"finding": "unexpected", "current": current, "kind": "host", "protocol": "tcp",
+                          "port": 5173, "bind": "0.0.0.0"}],
+        }))
+        policy = dict(self.config["watchdog_response"], snapshot=str(snapshot))
+        return sec.Config(raw=dict(self.config, watchdog_response=policy)).watchdog_response
+
+    def test_local_hold_is_idempotent_and_cancellation_removes_only_its_table(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            policy = self.evidence(directory)
+            nft = Mock()
+            gate = response.LocalGate(directory / "receipt.json", nft,
+                                      lambda interface: {sec.address("192.0.2.10")} if interface == "eth0" else set())
+            request_id = "1" * 32
+            decision = gate.hold(policy, "dev-app", policy.revision, 60, request_id, mode="enforce", trial=False)
+            self.assertEqual(decision["state"], "applied")
+            self.assertEqual(gate.hold(policy, "dev-app", policy.revision, 60, request_id,
+                                       mode="enforce", trial=False), decision)
+            transactions = [call for call in nft.call_args_list if call.args[:2] == ("-f", "-")]
+            self.assertEqual(len(transactions), 1)
+            self.assertIn("ct state new", transactions[0].kwargs["script"])
+            with self.assertRaisesRegex(ValueError, "budget"):
+                gate.hold(policy, "dev-app", policy.revision, 60, "2" * 32, mode="enforce", trial=False)
+            with self.assertRaisesRegex(ValueError, "unknown"):
+                gate.cancel("3" * 32)
+            nft.return_value.stdout = '{"nftables":[{"table":{"family":"inet","name":"mojatinysec_watchdog"}}]}'
+            self.assertEqual(gate.cancel(request_id)["state"], "cancelled")
+            nft.assert_called_with("delete", "table", "inet", "mojatinysec_watchdog", timeout=5)
+
+    def test_local_hold_rejects_last_known_only_or_wrong_interface(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            policy = self.evidence(directory, current=False)
+            nft = Mock()
+            gate = response.LocalGate(directory / "receipt.json", nft, lambda _: set())
+            with self.assertRaisesRegex(ValueError, "current confirmed"):
+                gate.hold(policy, "dev-app", policy.revision, 60, "1" * 32, mode="enforce", trial=False)
+            policy = self.evidence(directory)
+            with self.assertRaisesRegex(ValueError, "no longer on"):
+                gate.hold(policy, "dev-app", policy.revision, 60, "1" * 32, mode="enforce", trial=False)
+            nft.assert_not_called()

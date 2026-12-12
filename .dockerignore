@@ -7,6 +7,7 @@
 !mojatinysec_watchdog.py
 !mojatinysec_mcp.py
 !mojatinysec_shadow.py
+!mojatinysec_response.py
 !examples/
 !examples/fleet.Dockerfile
 !examples/fleet-sso/

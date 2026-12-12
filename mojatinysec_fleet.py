@@ -118,9 +118,9 @@ def build_version():
     build = hashlib.sha256()
     for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
                  folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py",
-                 folder / "mojatinysec_shadow.py"):
+                 folder / "mojatinysec_shadow.py", folder / "mojatinysec_response.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
-    return "0.2.1-rc.1+" + build.hexdigest()[:12]
+    return "0.3.0-dev+" + build.hexdigest()[:12]
 
 
 VERSION = build_version()
