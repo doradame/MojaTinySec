@@ -341,13 +341,15 @@ def validate_summary(raw):
 
 
 def validate_core_health(raw):
-    if (not isinstance(raw, dict) or raw.keys() != set(HEALTH_STATES) | {"feed_file_age_seconds"}
+    if (not isinstance(raw, dict) or raw.keys() - {"drop_packets"} != set(HEALTH_STATES) | {"feed_file_age_seconds"}
             or any(raw[name] not in allowed for name, allowed in HEALTH_STATES.items())):
         raise ValueError("invalid watchdog core health")
     feeds = raw["feed_file_age_seconds"]
     if (not isinstance(feeds, dict) or feeds.keys() - set(FEED_NAMES)
             or any(value is not None and (type(value) is not int or not 0 <= value < 2**53) for value in feeds.values())):
         raise ValueError("invalid watchdog feed file ages")
+    if "drop_packets" in raw and (type(raw["drop_packets"]) is not int or not 0 <= raw["drop_packets"] < 2**64):
+        raise ValueError("invalid watchdog firewall counter")
 
 
 def confirmed_exposures(summary):

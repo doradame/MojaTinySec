@@ -99,7 +99,7 @@ class WatchdogTests(unittest.TestCase):
 
     def test_core_health_changes_are_separate_from_exposure_and_feed_age(self):
         snapshot = self.directory / "snapshot.json"
-        health = {"firewall": "unknown", "logs": "degraded", "engine": "connected",
+        health = {"firewall": "unknown", "logs": "degraded", "engine": "connected", "drop_packets": 1000,
                   "publish_lock": "unknown", "feed_file_age_seconds": {"reportedip": 10, "crowdsec": None}}
         for sample in (40, 70):
             report = dict(watch.compare(set(), set(), self.health, 1000 + sample), health=health)
@@ -108,6 +108,7 @@ class WatchdogTests(unittest.TestCase):
             self.assertEqual(report["core_health_changed"], sample == 40)
             self.assertEqual(watch.read_summary(snapshot)["health"], health)
             health["feed_file_age_seconds"]["reportedip"] += 30
+            health["drop_packets"] = 0
         summary = watch.read_summary(snapshot)
         summary["health"]["feed_file_age_seconds"]["reportedip"] = "/private/path"
         with self.assertRaisesRegex(ValueError, "feed file ages"):

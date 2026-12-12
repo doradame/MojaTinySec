@@ -4645,8 +4645,11 @@ def watchdog_core_health(config, lock, now):
                 feeds[name] = now - int(info.st_mtime) if valid else None
             except OSError:
                 feeds[name] = None
-    return {"firewall": kernel, "logs": logs, "engine": observed.get("policy_engine", {}).get("state", "unknown"),
-            "publish_lock": lock, "feed_file_age_seconds": feeds}
+    health = {"firewall": kernel, "logs": logs, "engine": observed.get("policy_engine", {}).get("state", "unknown"),
+              "publish_lock": lock, "feed_file_age_seconds": feeds}
+    if observed["table_present"] is True:
+        health["drop_packets"] = min(2**64 - 1, sum(row["packets"] for row in observed["counters"] if row["action"] == "drop"))
+    return health
 
 
 def watchdog_auto_sign(args):
