@@ -592,12 +592,16 @@ def drop_networks(records, family, now):
     return tuple(ipaddress.collapse_addresses(blocks)) if expiry > now else (), expiry
 
 
-def spamhaus_entries(path, now):
+def read_spamhaus_snapshot(path):
     with feed_file(path, MAX_LOCAL_FEED_BYTES) as file:
         payload = file.read(MAX_LOCAL_FEED_BYTES + 1)
     if len(payload) > MAX_LOCAL_FEED_BYTES:
         raise ValueError("Spamhaus snapshot exceeds the local feed size limit")
-    snapshot = settings(json.loads(payload), "ipv4 ipv6")
+    return settings(json.loads(payload), "ipv4 ipv6")
+
+
+def spamhaus_entries(path, now):
+    snapshot = read_spamhaus_snapshot(path)
     return {family: drop_networks(snapshot[f"ipv{family}"], family, now) for family in (4, 6)}
 
 
@@ -2418,21 +2422,40 @@ def update_reputation(config, provider, audit, if_configured=False, credentials_
                    source_date=metadata["generatedAt"], source_sha256=metadata["checksums"]["blacklist-all.csv"],
                    large_change_approved=approve)
     else:
-        now = time.time()
-        snapshot = {}
+        downloads = {family: fetch_feed(SPAMHAUS_DROP_URL.format(family)) for family in (4, 6)}
         details = {}
-        for family in (4, 6):
-            content = fetch_feed(SPAMHAUS_DROP_URL.format(family))
-            key = f"ipv{family}"
-            snapshot[key] = [json.loads(line) for line in content.splitlines() if line.strip()]
-            blocks, expiry = drop_networks(snapshot[key], family, now)
-            if expiry <= now:
-                raise ValueError(f"expired Spamhaus DROP IPv{family} snapshot")
-            details.update({f"{key}_prefixes": len(blocks), f"{key}_source_sha256": hashlib.sha256(content).hexdigest(),
-                            f"{key}_source_timestamp": snapshot[key][-1]["timestamp"]})
+        skipped = {}
         with publish_reputation(config, output, provider, approve) as file:
+            now = time.time()
+            try:
+                previous = read_spamhaus_snapshot(output)
+            except FileNotFoundError:
+                previous = {}
+            snapshot = {}
+            for family, content in downloads.items():
+                key = f"ipv{family}"
+                records = [json.loads(line) for line in content.splitlines() if line.strip()]
+                blocks, expiry = drop_networks(records, family, now)
+                timestamp = records[-1]["timestamp"]
+                if expiry <= now:
+                    skipped[key] = f"expired Spamhaus DROP IPv{family} snapshot"
+                elif key in previous and timestamp < previous[key][-1]["timestamp"]:
+                    skipped[key] = f"older Spamhaus DROP IPv{family} snapshot"
+                if key in skipped:
+                    if key not in previous:
+                        raise ValueError(skipped[key])
+                    snapshot[key] = previous[key]
+                    continue
+                snapshot[key] = records
+                details.update({f"{key}_prefixes": len(blocks),
+                                f"{key}_source_sha256": hashlib.sha256(content).hexdigest(),
+                                f"{key}_source_timestamp": timestamp})
+            if not details:
+                raise ValueError("; ".join(skipped.values()))
             json.dump(snapshot, file, indent=2)
             file.write("\n")
+        if skipped:
+            audit.emit("reputation_update_partial", 4, provider=provider, skipped=skipped)
         audit.emit("reputation_updated", provider=provider, path=str(output), large_change_approved=approve, **details)
 
 
