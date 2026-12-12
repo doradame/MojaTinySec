@@ -954,6 +954,55 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(nft.call_count, 2)  # Initial empty sets, then the lease.
         self.assertEqual(probe.applied, 1)
 
+    def test_local_bans_survive_vote_expiry_without_creating_votes(self):
+        _, node = self.enroll("alpha")
+        report = {"ip": "8.8.8.8", "stamp": self.now, "source": "edge", "rule": "login"}
+        payload = {"mode": "enforce", "signals": [], "applied": 0, "feed_version": None, "local_bans": [report]}
+        for offset in (0, 3):
+            fleet.sync(self.state, node, payload, self.now + offset)
+        data = fleet.dashboard_data(self.state, self.now + 86401, days=7)
+        self.assertEqual(data["local_bans"], [{"probe": "alpha", "seen": self.now, "ip": "8.8.8.8",
+                                                    "source": "edge", "rule": "login"}])
+        self.assertEqual(data["signals"], [])
+        self.assertEqual(data["leases"], [])
+        self.assertIn("8.8.8.8", fleet.dashboard(data, self.now + 86401))
+        self.assertFalse(fleet.dashboard_data(self.state, self.now + 86401)["local_bans"])
+        self.send(node, offset=fleet.HISTORY_SECONDS + 1)
+        with fleet.database(self.state) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM local_ban_history").fetchone()[0], 0)
+
+    def test_local_ban_migration_capacity_and_invalid_batch(self):
+        _, node = self.enroll("alpha")
+        with fleet.database(self.state) as db:
+            db.execute("DROP TABLE local_ban_history")
+            fleet.ensure_history(db)
+            fleet.ensure_history(db)
+        entries = [{"ip": "8.8.8.8", "rule": "login", "source": "edge", "stamp": self.now - age}
+                   for age in (2, 1, 0)]
+        payload = {"mode": "enforce", "signals": [], "applied": 0, "feed_version": None}
+        with self.assertRaises(ValueError):
+            fleet.sync(self.state, node, payload | {"local_bans": entries + [{}]}, self.now)
+        self.assertFalse(fleet.dashboard_data(self.state, self.now)["local_bans"])
+        with patch.object(fleet, "MAX_LOCAL_BAN_HISTORY", 2):
+            fleet.sync(self.state, node, payload | {"local_bans": entries}, self.now)
+        rows = fleet.dashboard_data(self.state, self.now)["local_bans"]
+        self.assertEqual([row["seen"] for row in rows], [self.now, self.now - 1])
+
+    def test_local_ban_negotiation_and_receipt(self):
+        probe = fleet.Probe(self.url, "secret", "observe", False, None, sec.Audit({}))
+        self.assertTrue(probe.local_ban("8.8.8.8", "web", "login", self.now))
+        base = {"mode": "observe", "signals": [], "feed_version": None, "applied": 0}
+        with patch.object(fleet, "request", return_value={"coordinator": fleet.identity()}) as request:
+            probe.exchange(base, None)
+            self.assertNotIn("local_bans", request.call_args.args[2])
+            probe.exchange(base, None)
+            batch = request.call_args.args[2]["local_bans"]
+            self.assertEqual(len(probe.local_bans), 1)
+            request.return_value = {"coordinator": fleet.identity(), "local_bans_ack": fleet.signal_receipt(batch)}
+            probe.exchange(base, None)
+            self.assertEqual(request.call_args.args[2]["local_bans"], batch)
+            self.assertFalse(probe.local_bans)
+
     def test_dashboard_escapes_labels_and_public_http_bind_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "native TLS"):
             fleet.Coordinator(0, self.state, "0.0.0.0")

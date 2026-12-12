@@ -407,10 +407,13 @@ class Config:
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
-        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof")
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof report_local_bans")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
+        self.fleet_report_local_bans = options.get("report_local_bans", False)
+        if type(self.fleet_report_local_bans) is not bool:
+            raise ValueError("fleet.report_local_bans must be boolean")
         self.fleet_reportedip = options.get("reportedip", False)
         limits = settings(options.get("limits", {}), " ".join(fleet.LIMITS))
         self.fleet_limits = {name: integer(value, *fleet.LIMITS[name][1:]) for name, value in limits.items()}
@@ -3033,6 +3036,8 @@ class Runtime:
 
     def switch(self, config, data, versions):
         fleet_changed = config.fleet_snapshot_settings != self.config.fleet_snapshot_settings
+        if self.fleet_probe and self.config.fleet_report_local_bans and not config.fleet_report_local_bans:
+            self.fleet_probe.clear_local_bans()
         if fleet_changed:
             if self.fleet_probe:
                 self.fleet_probe.close(reason="configuration_changed")
@@ -3392,7 +3397,7 @@ class Runtime:
                     batch.append((trial, target, expiry))
         for group, rows in batches.items():
             try:
-                self.install_bans(rows, now)
+                installed = self.install_bans(rows, now)
             except (OSError, subprocess.SubprocessError) as error:
                 self.retry_bans[group] = monotonic + FIREWALL_CHECK
                 self.batch_sizes[group] = max(1, len(rows) // 2)
@@ -3411,8 +3416,14 @@ class Runtime:
             self.batch_sizes.pop(group, None)
             for trial, target, expiry in rows:
                 source, event, rule, _ = self.pop_pending((trial, target))
+                if installed is not None and str(target) not in installed:
+                    self.counts[(source.name, "pending_ban_expired")] += 1
+                    continue
                 emit_decision(self.audit, "ban", source, event, rule, ingress=source.ingress,
                               expires_at=expiry, trial=trial)
+                if (installed is not None and not trial and self.fleet_probe and self.config.fleet_report_local_bans
+                        and not self.fleet_probe.local_ban(event.client, source.name, rule.name, int(now))):
+                    self.counts[(source.name, "local_ban_history_queue_full")] += 1
                 self.remember(("direct", target), monotonic + max(0, expiry - now))
 
     def install_bans(self, rows, now):
@@ -3425,6 +3436,7 @@ class Runtime:
                 self.store.save(rows)
             except sqlite3.Error as error:
                 self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
+        return {str(target) for _, target, _ in rows}
 
     def pop_pending(self, key):
         self.pending_count[key[1].version] -= 1
@@ -3657,8 +3669,7 @@ class FirewallRuntime(Runtime):
             settings(request, "action generation rows")
             if not self.enforce:
                 raise ValueError("local enforcement is disabled")
-            self.install_engine_bans(request.get("rows"))
-            return {}
+            return {"applied_bans": self.install_engine_bans(request.get("rows"))}
         if action == "fleet":
             settings(request, "action generation leases reportedip")
             if not self.config.fleet_kernel:
@@ -3695,6 +3706,7 @@ class FirewallRuntime(Runtime):
             except subprocess.SubprocessError as error:
                 raise OSError(error_text(error)) from None
             self.audit.emit("policy_engine_bans_applied", count=len(rows), trial=bool(self.trial))
+        return [str(ip) for ip in rows]
 
     def engine_addresses(self, raw, now, label, count_limit, lifetime):
         if not isinstance(raw, dict) or len(raw) > count_limit:
@@ -3772,7 +3784,9 @@ class RemoteRuntime(Runtime):
         for trial, target, expiry in rows:
             source, event, rule, _ = self.pending[(trial, target)]
             messages.append([str(event.client), source.name, rule.name, expiry])
-        self.firewall.request("bans", generation=self.generation, rows=messages)
+        reply = self.firewall.request("bans", generation=self.generation, rows=messages)
+        # Older firewall workers acknowledged the operation without listing the installed targets.
+        return set(reply["applied_bans"]) if "applied_bans" in reply else None
 
     def install_fleet(self, snapshot, now):
         self.firewall.request("fleet", generation=self.generation, leases=snapshot[0], reportedip=snapshot[1])

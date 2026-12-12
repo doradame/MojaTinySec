@@ -72,6 +72,28 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(privileged.followers, [])
         self.assertEqual(client.request.call_args.args, ("bans",))
 
+    def test_split_ban_history_only_reports_firewall_confirmed_targets(self):
+        self.config["fleet"] = {"credentials": str(self.root / "probe.json"), "report_local_bans": True}
+        privileged = self.local_dispatch()
+        client = Mock()
+        client.request.side_effect = lambda action, **fields: privileged.engine_command({"action": action, **fields})
+        worker = sec.RemoteRuntime(client.request("policy"), client)
+        worker.fleet_probe = Mock()
+        source, rule = worker.config.sources[0], worker.config.rules[0]
+        for ip, expiry in (("8.8.8.8", 1001), ("9.9.9.9", 1030)):
+            record = {"ts": 1000, "ip": ip, "peer_ip": ip, "host": "web.example",
+                      "method": "GET", "path": "/health-test", "status": 404}
+            event = sec.parse_line(source, json.dumps(record).encode())
+            worker.pending[False, event.client] = (source, event, rule, expiry)
+            worker.pending_count[4] += 1
+        with (patch.object(sec.time, "time", side_effect=[1000, 1002, 1002]),
+              patch.object(sec, "nft") as nft, patch.object(worker.audit, "emit")):
+            worker.apply_pending()
+        self.assertIn("9.9.9.9", nft.call_args.kwargs["script"])
+        self.assertNotIn("8.8.8.8", nft.call_args.kwargs["script"])
+        worker.fleet_probe.local_ban.assert_called_once_with(sec.address("9.9.9.9"), "edge", "probe", 1000)
+        self.assertEqual(worker.counts["edge", "pending_ban_expired"], 1)
+
     def test_unauthorized_firewall_operations_leave_kernel_untouched(self):
         runtime = self.local_dispatch()
         message = {"action": "bans", "generation": runtime.engine_generation}

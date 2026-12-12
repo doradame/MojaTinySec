@@ -85,6 +85,21 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(events, ["ban_batch_failed", "ban"])
         self.assertFalse(runtime.pending)
 
+    def test_report_local_ban_only_after_successful_firewall_retry(self):
+        runtime = self.runtime()
+        runtime.config.fleet_report_local_bans = True
+        runtime.fleet_probe = Mock()
+        runtime.fleet_probe.outbox.get_nowait.side_effect = sec.Empty
+        with patch.object(sec, "nft", side_effect=[subprocess.TimeoutExpired("nft", 5), None]):
+            runtime.process()
+            self.write("8.8.8.8")
+            runtime.process()
+            runtime.fleet_probe.local_ban.assert_not_called()
+            runtime.retry_bans.clear()
+            runtime.process()
+        ip, source, rule, _ = runtime.fleet_probe.local_ban.call_args.args
+        self.assertEqual((str(ip), source, rule), ("8.8.8.8", "edge", "probe"))
+
     def test_capacity_retries_continue_between_rate_limited_audit_events(self):
         runtime = self.runtime()
         full = subprocess.CalledProcessError(1, "nft", stderr="No space left on device")
