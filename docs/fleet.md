@@ -10,7 +10,7 @@ Heartbeat history keeps one sample per probe per five-minute interval, with the 
 
 ## Local ban history
 
-Set `"report_local_bans": true` in the probe's `fleet` configuration to report successful direct-ingress rule bans on public client addresses. Upgrade the coordinator and each reporting probe. In **Local ban history**, select **24 hours** or **7 days** to see when each reporting probe applied a ban, its log source, rule and client IP. Reporting is independent of voting permission, the vote rule list and quarantine quorum. Trial bans, observe-mode decisions and feed matches are excluded.
+Set `"report_local_bans": true` in the probe's `fleet` configuration to report successful direct-ingress rule bans on public client addresses. Upgrade the coordinator and each reporting probe, including both services on probes that use process isolation. In **Local ban history**, select **24 hours** or **7 days** to see when each reporting probe applied a ban, its log source, rule and client IP. Reporting is independent of voting permission, the vote rule list and quarantine quorum. Trial bans, observe-mode decisions and feed matches are excluded.
 
 The coordinator stores up to 8,192 events for seven days and displays the newest 100 in the selected range. Collection starts when enabled. Each probe buffers up to 512 entries in memory, sends batches after capability negotiation and retries until the coordinator acknowledges the batch. Restarting the probe loses unsent events. A full buffer drops new reports and increments the source's `local_ban_history_queue_full` counter.
 

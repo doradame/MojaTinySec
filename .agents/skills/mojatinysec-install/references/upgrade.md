@@ -26,6 +26,8 @@ Before upgrading enforcing probes to a build with local Fleet snapshot limits, c
 
 Keep `fleet-budget-*.json` in the existing systemd state directories when upgrading or restarting a probe. These private files contain renewal and rate metadata. If `fleet_budget_state_unavailable` appears, inspect the state file and its ownership before resuming Fleet enforcement. Check lease behavior after rolling back to a build that predates persistent budgets. [Fleet snapshot limits](../../../../docs/fleet.md#local-snapshot-limits)
 
+Enable `fleet.report_local_bans` only after upgrading the coordinator and the reporting probe. With process isolation, upgrade both local services before enabling it. Check a confirmed local ban in the dashboard independently of votes and quarantines. Remove the setting before rolling back a probe to a build that predates it. [Local ban history](../../../../docs/fleet.md#local-ban-history)
+
 Treat signed quorum verification as an explicit opt-in after the mixed-version rollout. Preserve existing signing keys and receiver trust settings on subsequent upgrades. During a rollback, keep verifiers on a build that requires valid signatures and verify coordinator support before relying on Fleet enforcement. [Signed quorum rollout](../../../../docs/fleet.md#require-independently-verified-quarantines)
 
 For a host already using the isolated systemd profile, preserve the drop-in, worker account and selected file access grants. Verify both units, the worker's `engine --check`, a new audit event and, for enrolled probes, a fresh Fleet heartbeat. Follow the profile rollback procedure if restoring a build that predates it. [Process isolation](../../../../docs/privilege-separation.md)
