@@ -22,7 +22,7 @@ class WatchdogMCPTests(unittest.TestCase):
         self.snapshot = {
             "observed_at": self.now - 4, "desired_revision": "a" * 64, "state": "drift", "confirmed": 1,
             "tracking_partial": False, "sources": {"host_ipv4": "complete", "host_ipv6": "partial", "docker": "disabled"},
-            "findings": [{"finding": "unexpected", "kind": "host", "protocol": "tcp", "port": 5173, "bind": "0.0.0.0"}],
+            "findings": [{"finding": "unexpected", "current": True, "kind": "host", "protocol": "tcp", "port": 5173, "bind": "0.0.0.0"}],
         }
 
     def test_external_stdio_only_exposes_typed_reads(self):

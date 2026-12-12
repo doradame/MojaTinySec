@@ -49,6 +49,7 @@ import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
 import mojatinysec_mcp as mcp
+import mojatinysec_shadow as shadow
 import mojatinysec_watchdog as watchdog
 from mojatinysec_files import feed_file, feed_permission_findings, inherit_feed_access, set_owner
 
@@ -5454,6 +5455,10 @@ def main():
                                   help="local Docker Unix socket")
     mcp_cmd = commands.add_parser("watchdog-mcp", help="serve a read-only Fleet exposure view over MCP stdio")
     mcp_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by fleet watchdog-export")
+    shadow_cmd = commands.add_parser("watchdog-shadow", help="review changed Fleet exposure evidence in Shadow")
+    shadow_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by Fleet")
+    shadow_cmd.add_argument("--state", type=absolute, required=True, help="private state file for review receipts")
+    shadow_cmd.add_argument("--model-socket", type=absolute, help="optional local model backend socket")
     watchdog_cmd = commands.add_parser("watchdog", help="compare local exposure with an operator-approved baseline")
     watchdog_cmd.add_argument("--desired", type=absolute, default=CONFIG_PATH.with_name("watchdog.json"),
                              help="operator-approved desired exposure JSON")
@@ -5484,6 +5489,9 @@ def main():
             return watchdog_report(args)
         if args.command == "watchdog-mcp":
             return mcp.serve(args.view, sys.stdin.buffer, sys.stdout, fleet.VERSION)
+        if args.command == "watchdog-shadow":
+            print(json.dumps(shadow.assess(args.view, args.state, args.model_socket, int(time.time()))))
+            return 0
         if args.command == "status":
             if args.full:
                 if firewall_exists():

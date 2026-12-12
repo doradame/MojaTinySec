@@ -957,7 +957,7 @@ class FleetTests(unittest.TestCase):
     def exposure_summary(self):
         return {"observed_at": self.now, "desired_revision": "a" * 64, "state": "drift", "confirmed": 1,
                 "tracking_partial": False, "sources": {"host_ipv4": "complete", "host_ipv6": "partial", "docker": "disabled"},
-                "findings": [{"finding": "unexpected", "kind": "host", "protocol": "tcp", "port": 5173, "bind": "0.0.0.0"}]}
+                "findings": [{"finding": "unexpected", "current": True, "kind": "host", "protocol": "tcp", "port": 5173, "bind": "0.0.0.0"}]}
 
     def test_watchdog_snapshot_is_acknowledged_and_never_used_for_voting(self):
         _, node = self.enroll("alpha")

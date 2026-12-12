@@ -11,6 +11,7 @@ import selectors
 import stat
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -212,9 +213,8 @@ def reconcile(previous, recent, desired, observed, health):
     return tracks, events, saturated
 
 
-def record(path, desired, observed, report, *, snapshot=None):
-    sampled_ns = time.monotonic_ns()
-    boot = BOOT_ID.read_text(encoding="ascii").strip()
+@contextmanager
+def state_lock(path):
     parent = path.parent.stat()
     if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
         raise ValueError("watchdog state directory must be private and owned by the operator")
@@ -225,6 +225,13 @@ def record(path, desired, observed, report, *, snapshot=None):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("watchdog requires a private regular lock file")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def record(path, desired, observed, report, *, snapshot=None):
+    sampled_ns = time.monotonic_ns()
+    boot = BOOT_ID.read_text(encoding="ascii").strip()
+    with state_lock(path):
         revision_id = report["desired_revision"]
         sampled_at, previous_boot, previous, health = load_tracks(path, revision_id)
         gap = sampled_ns - sampled_at if sampled_at is not None and previous_boot == boot else None
@@ -248,7 +255,12 @@ def record(path, desired, observed, report, *, snapshot=None):
                 "observed_at": report["observed_at"], "desired_revision": revision_id,
                 "sources": report["sources"], "state": report["state"],
                 "confirmed": len(active), "tracking_partial": saturated,
-                "findings": [{"finding": label, **item.report()} for label, item in active[:MAX_SUMMARY_FINDINGS]],
+                "findings": [
+                    {"finding": label, "current": (item in observed if label == "unexpected"
+                                                   else item not in observed and report["sources"][item.source] == "complete"),
+                     **item.report()}
+                    for label, item in active[:MAX_SUMMARY_FINDINGS]
+                ],
             })
     if saturated:
         report["tracking"] = "partial"
@@ -297,16 +309,16 @@ def validate_summary(raw):
         if not isinstance(entry, dict):
             raise ValueError("invalid exposure finding")
         label = entry.get("finding")
-        fields = {"finding", "kind", "protocol", "port", "bind"}
+        fields = {"finding", "current", "kind", "protocol", "port", "bind"}
         if entry.get("kind") == "docker":
             fields.add("target_port")
-        if label not in ("unexpected", "missing") or entry.keys() != fields:
+        if label not in ("unexpected", "missing") or entry.keys() != fields or type(entry["current"]) is not bool:
             raise ValueError("invalid exposure finding")
-        item = endpoint(**{key: value for key, value in entry.items() if key != "finding"})
+        item = endpoint(**{key: value for key, value in entry.items() if key not in ("finding", "current")})
         if item is None or (label, item) in seen:
             raise ValueError("invalid or duplicate exposure finding")
         seen.add((label, item))
-        normalized.append({"finding": label, **item.report()})
+        normalized.append({"finding": label, "current": entry["current"], **item.report()})
     return {**raw, "findings": normalized}
 
 

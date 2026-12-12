@@ -117,7 +117,8 @@ def build_version():
         entry = folder / "mojatinysec"
     build = hashlib.sha256()
     for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
-                 folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py"):
+                 folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py",
+                 folder / "mojatinysec_shadow.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
     return "0.2.1-rc.1+" + build.hexdigest()[:12]
 
@@ -959,8 +960,9 @@ def dashboard(data, now):
         findings = []
         for item in summary["findings"]:
             mapping = f' → {item["target_port"]}' if item["kind"] == "docker" else ""
+            freshness = "" if item["current"] else " (last confirmed)"
             findings.append(f'{item["finding"]} {item["kind"]} {item["protocol"]}/{item["port"]} '
-                            f'({item["bind"]}){mapping}')
+                            f'({item["bind"]}){mapping}{freshness}')
         text = f'{summary["confirmed"]} confirmed'
         if len(findings) < summary["confirmed"] or summary["tracking_partial"]:
             text += f', showing {len(findings)} (limited)'

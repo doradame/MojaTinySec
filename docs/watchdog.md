@@ -69,3 +69,15 @@ mojatinysec watchdog-mcp --view /path/to/views/exposure.json
 Set the second command and its arguments in the client's local MCP configuration. The server uses stdio and reads only the redacted view. Its tools list probes and retrieve one probe's exposure findings. The view carries the Fleet heartbeat separately from exposure freshness. If the view export itself becomes stale, the tools report unknown connectivity and exposure. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 
 For automatic refresh, add `--watchdog-view /path/to/views/exposure.json` after `fleet serve` in the coordinator's command. Give the coordinator write access to the view directory only, and the MCP client read access to that directory. A service sandbox or Compose profile must explicitly mount the selected view directory. The background exporter refreshes roughly every 15 seconds. Check `fleet_watchdog_view_unavailable` in the coordinator journal if this stops. Operators can also schedule the one-shot export with their existing service identity.
+
+## Review changes in Shadow
+
+Run Shadow from the same unprivileged account that can read the MCP view. Use a private state directory for review receipts.
+
+```sh
+mojatinysec watchdog-shadow --view /path/to/views/exposure.json --state /path/to/private/shadow.json
+```
+
+The runner groups up to eight changed, confirmed findings per evaluation. It skips past observations and sources whose view is incomplete. A continued opening keeps the same evidence identifier across fresh snapshots. When complete observation shows the opening has resolved, a later recurrence can be reviewed again. Shadow emits observations and recommendations as JSON.
+
+Optionally pass `--model-socket /path/to/model.sock` to delegate reasoning through a Unix socket you operate. The socket must be owned by root or the Shadow account, and the connected peer must match that owner. The request contains `mode: "shadow"` and an `evidence` object keyed by evidence ID. A reply contains `recommendation` (`observe`, `review_exposure`, `need_evidence`, or `hold_port`), a short printable `reason`, and the selected `evidence` IDs. The socket uses four-byte big-endian length headers followed by UTF-8 JSON. Shadow caps replies at 8 KiB, applies a four-second deadline, and records the one-minute attempt budget before making a call. A `hold_port` recommendation can refer to only one supplied finding. Every recommendation stays in the review output. The endpoint can use a model of the operator's choosing.

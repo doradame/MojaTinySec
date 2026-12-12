@@ -91,7 +91,7 @@ class WatchdogTests(unittest.TestCase):
             result = watch.read_summary(snapshot)
             self.assertEqual(result["observed_at"], 999 + age)
             self.assertEqual(result["confirmed"], int(age == 40))
-        self.assertEqual(result["findings"], [dict(target.report(), finding="unexpected")])
+        self.assertEqual(result["findings"], [dict(target.report(), finding="unexpected", current=True)])
         self.assertNotIn("observed", result)
         snapshot.chmod(0o666)
         with self.assertRaisesRegex(ValueError, "private write"):
