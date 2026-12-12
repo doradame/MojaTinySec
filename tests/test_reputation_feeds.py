@@ -123,6 +123,22 @@ class ReputationFeedTests(unittest.TestCase):
         audit.emit.assert_any_call("reputation_update_partial", 4, provider="spamhaus-drop",
                                    skipped={"ipv6": "expired Spamhaus DROP IPv6 snapshot"})
 
+    def test_drop_publication_is_locked_without_a_refresh_budget(self):
+        with sec.publish_reputation(self.config, self.drop, "spamhaus-drop", False) as first:
+            first.write("{}")
+            with self.assertRaises(BlockingIOError):
+                with sec.publish_reputation(self.config, self.drop, "spamhaus-drop", False):
+                    self.fail("overlapping DROP publication acquired the lock")
+
+    def test_drop_can_replace_malformed_snapshot_with_two_fresh_downloads(self):
+        self.drop.write_text('{"ipv4": [], "ipv6": null}')
+        snapshot = {"ipv4": self.drop_snapshot("11.123.0.0/16"),
+                    "ipv6": self.drop_snapshot("2600:1234:5::/48")}
+        payloads = ["\n".join(map(json.dumps, records)).encode() for records in snapshot.values()]
+        with patch.object(sec, "fetch_feed", side_effect=payloads), patch.object(sec.time, "time", return_value=self.now):
+            sec.update_reputation(self.config, "spamhaus-drop", Mock())
+        self.assertEqual(json.loads(self.drop.read_text()), snapshot)
+
     def test_drop_rejects_overbroad_or_wrong_family_snapshots(self):
         for bad in ("0.0.0.0/0", "2600:1234:5::/48", "10.0.0.0/8", "224.0.0.0/4"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

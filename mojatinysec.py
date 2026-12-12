@@ -2283,7 +2283,7 @@ def crowdsec_hosts(content):
 @contextmanager
 def publish_reputation(config, output, provider, approve, *, owner=None):
     limit = config.refresh_limits.get("cidr_coverage_percent" if provider == "spamhaus-drop" else "reputation_changes")
-    if not limit:
+    if not limit and provider != "spamhaus-drop":
         with atomic_writer(output, 0o640, preserve_access=True, owner=owner) as file:
             yield file
         return
@@ -2295,8 +2295,9 @@ def publish_reputation(config, output, provider, approve, *, owner=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with atomic_writer(output, 0o640, preserve_access=True, owner=owner) as file:
             yield file
-            file.flush()
-            check_feed_replacement(config, provider, Path(file.name), approve)
+            if limit:
+                file.flush()
+                check_feed_replacement(config, provider, Path(file.name), approve)
 
 
 def check_feed_replacement(config, provider, candidate, approve, *, report=False, port_policy=None):
@@ -2429,22 +2430,29 @@ def update_reputation(config, provider, audit, if_configured=False, credentials_
             now = time.time()
             try:
                 previous = read_spamhaus_snapshot(output)
-            except FileNotFoundError:
+            except (FileNotFoundError, ValueError):
                 previous = {}
             snapshot = {}
             for family, content in downloads.items():
                 key = f"ipv{family}"
+                saved = previous.get(key)
+                saved_expiry = 0
+                if saved is not None:
+                    try:
+                        _, saved_expiry = drop_networks(saved, family, now)
+                    except (ValueError, TypeError):
+                        saved = None
                 records = [json.loads(line) for line in content.splitlines() if line.strip()]
                 blocks, expiry = drop_networks(records, family, now)
                 timestamp = records[-1]["timestamp"]
                 if expiry <= now:
                     skipped[key] = f"expired Spamhaus DROP IPv{family} snapshot"
-                elif key in previous and timestamp < previous[key][-1]["timestamp"]:
+                elif expiry < saved_expiry:
                     skipped[key] = f"older Spamhaus DROP IPv{family} snapshot"
                 if key in skipped:
-                    if key not in previous:
+                    if saved is None:
                         raise ValueError(skipped[key])
-                    snapshot[key] = previous[key]
+                    snapshot[key] = saved
                     continue
                 snapshot[key] = records
                 details.update({f"{key}_prefixes": len(blocks),
