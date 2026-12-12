@@ -592,12 +592,16 @@ def drop_networks(records, family, now):
     return tuple(ipaddress.collapse_addresses(blocks)) if expiry > now else (), expiry
 
 
-def spamhaus_entries(path, now):
+def read_spamhaus_snapshot(path):
     with feed_file(path, MAX_LOCAL_FEED_BYTES) as file:
         payload = file.read(MAX_LOCAL_FEED_BYTES + 1)
     if len(payload) > MAX_LOCAL_FEED_BYTES:
         raise ValueError("Spamhaus snapshot exceeds the local feed size limit")
-    snapshot = settings(json.loads(payload), "ipv4 ipv6")
+    return settings(json.loads(payload), "ipv4 ipv6")
+
+
+def spamhaus_entries(path, now):
+    snapshot = read_spamhaus_snapshot(path)
     return {family: drop_networks(snapshot[f"ipv{family}"], family, now) for family in (4, 6)}
 
 
@@ -2279,7 +2283,7 @@ def crowdsec_hosts(content):
 @contextmanager
 def publish_reputation(config, output, provider, approve, *, owner=None):
     limit = config.refresh_limits.get("cidr_coverage_percent" if provider == "spamhaus-drop" else "reputation_changes")
-    if not limit:
+    if not limit and provider != "spamhaus-drop":
         with atomic_writer(output, 0o640, preserve_access=True, owner=owner) as file:
             yield file
         return
@@ -2291,8 +2295,9 @@ def publish_reputation(config, output, provider, approve, *, owner=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with atomic_writer(output, 0o640, preserve_access=True, owner=owner) as file:
             yield file
-            file.flush()
-            check_feed_replacement(config, provider, Path(file.name), approve)
+            if limit:
+                file.flush()
+                check_feed_replacement(config, provider, Path(file.name), approve)
 
 
 def check_feed_replacement(config, provider, candidate, approve, *, report=False, port_policy=None):
@@ -2418,21 +2423,47 @@ def update_reputation(config, provider, audit, if_configured=False, credentials_
                    source_date=metadata["generatedAt"], source_sha256=metadata["checksums"]["blacklist-all.csv"],
                    large_change_approved=approve)
     else:
-        now = time.time()
-        snapshot = {}
+        downloads = {family: fetch_feed(SPAMHAUS_DROP_URL.format(family)) for family in (4, 6)}
         details = {}
-        for family in (4, 6):
-            content = fetch_feed(SPAMHAUS_DROP_URL.format(family))
-            key = f"ipv{family}"
-            snapshot[key] = [json.loads(line) for line in content.splitlines() if line.strip()]
-            blocks, expiry = drop_networks(snapshot[key], family, now)
-            if expiry <= now:
-                raise ValueError(f"expired Spamhaus DROP IPv{family} snapshot")
-            details.update({f"{key}_prefixes": len(blocks), f"{key}_source_sha256": hashlib.sha256(content).hexdigest(),
-                            f"{key}_source_timestamp": snapshot[key][-1]["timestamp"]})
+        skipped = {}
         with publish_reputation(config, output, provider, approve) as file:
+            now = time.time()
+            try:
+                previous = read_spamhaus_snapshot(output)
+            except (FileNotFoundError, ValueError):
+                previous = {}
+            snapshot = {}
+            for family, content in downloads.items():
+                key = f"ipv{family}"
+                saved = previous.get(key)
+                saved_expiry = 0
+                if saved is not None:
+                    try:
+                        _, saved_expiry = drop_networks(saved, family, now)
+                    except (ValueError, TypeError):
+                        saved = None
+                records = [json.loads(line) for line in content.splitlines() if line.strip()]
+                blocks, expiry = drop_networks(records, family, now)
+                timestamp = records[-1]["timestamp"]
+                if expiry <= now:
+                    skipped[key] = f"expired Spamhaus DROP IPv{family} snapshot"
+                elif expiry < saved_expiry:
+                    skipped[key] = f"older Spamhaus DROP IPv{family} snapshot"
+                if key in skipped:
+                    if saved is None:
+                        raise ValueError(skipped[key])
+                    snapshot[key] = saved
+                    continue
+                snapshot[key] = records
+                details.update({f"{key}_prefixes": len(blocks),
+                                f"{key}_source_sha256": hashlib.sha256(content).hexdigest(),
+                                f"{key}_source_timestamp": timestamp})
+            if not details:
+                raise ValueError("; ".join(skipped.values()))
             json.dump(snapshot, file, indent=2)
             file.write("\n")
+        if skipped:
+            audit.emit("reputation_update_partial", 4, provider=provider, skipped=skipped)
         audit.emit("reputation_updated", provider=provider, path=str(output), large_change_approved=approve, **details)
 
 

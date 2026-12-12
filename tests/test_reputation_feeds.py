@@ -108,6 +108,37 @@ class ReputationFeedTests(unittest.TestCase):
         self.assertLess(script.index("saddr @allow4"), script.index("saddr @drop4"))
         self.assertIn("drop4", dict(data.feed_entries(self.config, 4)))
 
+    def test_drop_updates_ipv4_while_retaining_expired_ipv6(self):
+        expired = self.now - sec.SPAMHAUS_DROP_LIFETIME
+        old4 = self.drop_snapshot("11.123.0.0/16", stamp=expired)
+        old6 = self.drop_snapshot("2600:1234:5::/48", stamp=expired)
+        self.drop.write_text(json.dumps({"ipv4": old4, "ipv6": old6}))
+        new4 = self.drop_snapshot("11.124.0.0/16")
+        payloads = ["\n".join(map(json.dumps, records)).encode() for records in (new4, old6)]
+        audit = Mock()
+        with patch.object(sec, "fetch_feed", side_effect=payloads), patch.object(sec.time, "time", return_value=self.now):
+            sec.update_reputation(self.config, "spamhaus-drop", audit)
+        self.assertEqual(json.loads(self.drop.read_text()), {"ipv4": new4, "ipv6": old6})
+        self.assertEqual(sec.spamhaus_entries(self.drop, self.now)[6], ((), self.now))
+        audit.emit.assert_any_call("reputation_update_partial", 4, provider="spamhaus-drop",
+                                   skipped={"ipv6": "expired Spamhaus DROP IPv6 snapshot"})
+
+    def test_drop_publication_is_locked_without_a_refresh_budget(self):
+        with sec.publish_reputation(self.config, self.drop, "spamhaus-drop", False) as first:
+            first.write("{}")
+            with self.assertRaises(BlockingIOError):
+                with sec.publish_reputation(self.config, self.drop, "spamhaus-drop", False):
+                    self.fail("overlapping DROP publication acquired the lock")
+
+    def test_drop_can_replace_malformed_snapshot_with_two_fresh_downloads(self):
+        self.drop.write_text('{"ipv4": [], "ipv6": null}')
+        snapshot = {"ipv4": self.drop_snapshot("11.123.0.0/16"),
+                    "ipv6": self.drop_snapshot("2600:1234:5::/48")}
+        payloads = ["\n".join(map(json.dumps, records)).encode() for records in snapshot.values()]
+        with patch.object(sec, "fetch_feed", side_effect=payloads), patch.object(sec.time, "time", return_value=self.now):
+            sec.update_reputation(self.config, "spamhaus-drop", Mock())
+        self.assertEqual(json.loads(self.drop.read_text()), snapshot)
+
     def test_drop_rejects_overbroad_or_wrong_family_snapshots(self):
         for bad in ("0.0.0.0/0", "2600:1234:5::/48", "10.0.0.0/8", "224.0.0.0/4"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
