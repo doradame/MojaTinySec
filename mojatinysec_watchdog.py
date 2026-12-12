@@ -20,6 +20,11 @@ MAX_DESIRED_BYTES = 65536
 MAX_COMMAND_BYTES = 262144
 MAX_TRACKED = MAX_ENDPOINTS * 4
 MAX_STATE_BYTES = 524288
+MAX_SNAPSHOT_BYTES = 8192
+MAX_SUMMARY_FINDINGS = 24
+SUMMARY_TTL = 180
+SOURCES = ("host_ipv4", "host_ipv6", "docker")
+SOURCE_STATES = ("complete", "partial", "unavailable", "disabled")
 SECOND_NS = 1_000_000_000
 SAMPLE_GAP_NS = 180 * SECOND_NS
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
@@ -207,7 +212,7 @@ def reconcile(previous, recent, desired, observed, health):
     return tracks, events, saturated
 
 
-def record(path, desired, observed, report):
+def record(path, desired, observed, report, *, snapshot=None):
     sampled_ns = time.monotonic_ns()
     boot = BOOT_ID.read_text(encoding="ascii").strip()
     parent = path.parent.stat()
@@ -231,22 +236,90 @@ def record(path, desired, observed, report):
         report["health_changed"] = health != report["sources"]
         payload = {"sampled_ns": sampled_ns, "boot": boot, "revision": revision_id, "sources": report["sources"],
                    "tracks": [[label, item.report(), *track] for (label, item), track in tracks.items()]}
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-            temporary = Path(file.name)
-            try:
-                json.dump(payload, file, separators=(",", ":"))
-                file.flush()
-                os.fsync(file.fileno())
-                os.replace(temporary, path)
-                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-            finally:
-                temporary.unlink(missing_ok=True)
+        write_document(path, payload)
+        if snapshot is not None:
+            active = sorted(key for key, (enabled, _) in tracks.items() if enabled)
+            write_document(snapshot, {
+                "observed_at": report["observed_at"], "desired_revision": revision_id,
+                "sources": report["sources"], "state": report["state"],
+                "confirmed": len(active), "tracking_partial": saturated,
+                "findings": [{"finding": label, **item.report()} for label, item in active[:MAX_SUMMARY_FINDINGS]],
+            })
     if saturated:
         report["tracking"] = "partial"
     return [{"finding": label, "target": item.report(), "transition": transition,
              "event_id": hashlib.sha256(f"{revision_id}:{boot}:{sampled_ns}:{label}:{item!r}:{transition}".encode()).hexdigest()}
             for label, item, transition in changes]
+
+
+def write_document(path, payload):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            json.dump(payload, file, separators=(",", ":"))
+            file.flush()
+            os.fsync(file.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def validate_summary(raw):
+    fields = {"observed_at", "desired_revision", "sources", "state", "confirmed", "tracking_partial", "findings"}
+    if not isinstance(raw, dict) or raw.keys() != fields:
+        raise ValueError("invalid exposure summary")
+    timestamp, revision_id = raw["observed_at"], raw["desired_revision"]
+    if (type(timestamp) is not int or not 1 <= timestamp < 2**53
+            or not isinstance(revision_id, str) or not re.fullmatch(r"[a-f0-9]{64}", revision_id)):
+        raise ValueError("invalid exposure snapshot revision or timestamp")
+    sources = raw["sources"]
+    if (not isinstance(sources, dict) or sources.keys() != set(SOURCES)
+            or any(value not in SOURCE_STATES for value in sources.values())
+            or raw["state"] not in ("matches", "unknown", "drift") or type(raw["tracking_partial"]) is not bool):
+        raise ValueError("invalid exposure source status")
+    count, findings = raw["confirmed"], raw["findings"]
+    if (type(count) is not int or not 0 <= count <= MAX_TRACKED or not isinstance(findings, list)
+            or len(findings) != min(count, MAX_SUMMARY_FINDINGS)):
+        raise ValueError("invalid confirmed exposure findings")
+    normalized, seen = [], set()
+    for entry in findings:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid exposure finding")
+        label = entry.get("finding")
+        fields = {"finding", "kind", "protocol", "port", "bind"}
+        if entry.get("kind") == "docker":
+            fields.add("target_port")
+        if label not in ("unexpected", "missing") or entry.keys() != fields:
+            raise ValueError("invalid exposure finding")
+        item = endpoint(**{key: value for key, value in entry.items() if key != "finding"})
+        if item is None or (label, item) in seen:
+            raise ValueError("invalid or duplicate exposure finding")
+        seen.add((label, item))
+        normalized.append({"finding": label, **item.report()})
+    return {**raw, "findings": normalized}
+
+
+def read_summary(path):
+    directory = os.open(path.parent, os.O_PATH | os.O_DIRECTORY)
+    try:
+        parent = os.fstat(directory)
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        descriptor = os.open(path.name, flags, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(descriptor, "rb") as file:
+        info = os.fstat(file.fileno())
+        trusted = info.st_uid in (0, os.geteuid()) or (
+            os.geteuid() == 0 and parent.st_uid == info.st_uid and not parent.st_mode & 0o077
+        )
+        if not stat.S_ISREG(info.st_mode) or not trusted or info.st_mode & 0o022:
+            raise ValueError("watchdog exposure summary must have a trusted owner and private write access")
+        body = file.read(MAX_SNAPSHOT_BYTES + 1)
+    if len(body) > MAX_SNAPSHOT_BYTES:
+        raise ValueError("watchdog exposure summary exceeds the size limit")
+    return validate_summary(json.loads(body))

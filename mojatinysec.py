@@ -408,7 +408,7 @@ class Config:
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
-        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof report_local_bans")
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof report_local_bans watchdog_snapshot")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
@@ -416,6 +416,7 @@ class Config:
         if type(self.fleet_report_local_bans) is not bool:
             raise ValueError("fleet.report_local_bans must be boolean")
         self.fleet_reportedip = options.get("reportedip", False)
+        self.fleet_watchdog_snapshot = absolute(options["watchdog_snapshot"]) if "watchdog_snapshot" in options else None
         limits = settings(options.get("limits", {}), " ".join(fleet.LIMITS))
         self.fleet_limits = {name: integer(value, *fleet.LIMITS[name][1:]) for name, value in limits.items()}
         self.fleet_quorum = (settings(options["quorum_proof"], "realm signer trusted_keys minimum_votes max_vote_age")
@@ -2957,7 +2958,8 @@ class Runtime:
         self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
                                        fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
                                        inventory=fleet_inventory(self.config, self.trial), quorum_proof=proof,
-                                       budget=budget, vote_guard=self.fleet_vote_guard)
+                                       budget=budget, vote_guard=self.fleet_vote_guard,
+                                       watchdog_snapshot=self.config.fleet_watchdog_snapshot)
         self.fleet_probe.set_vote_policy(bool(self.trial), self.config.fleet_rules)
         self.fleet_probe.start()
 
@@ -3074,6 +3076,7 @@ class Runtime:
             self.fleet_probe.mode = config.fleet_mode
             self.fleet_probe.applied = 0
             self.fleet_probe.http_guards = config.fleet_http_guards
+            self.fleet_probe.watchdog_snapshot = config.fleet_watchdog_snapshot
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
             self.fleet_probe.set_vote_policy(bool(self.trial), config.fleet_rules)
 
@@ -4483,15 +4486,20 @@ def watchdog_inventory(docker_socket):
 
 
 def watchdog_report(args):
-    if args.journal and not args.state:
-        raise ValueError("the watchdog journal requires a persistent state file")
+    if (args.journal or args.snapshot) and not args.state:
+        raise ValueError("watchdog journal and snapshot options require a persistent state file")
+    if args.snapshot and (args.snapshot.parent.resolve() != args.state.parent.resolve()
+                          or args.snapshot.resolve() in (args.state.resolve(), args.desired.resolve(),
+                                                         Path(args.config).resolve())
+                          or args.snapshot.name == args.state.name + ".lock"):
+        raise ValueError("the watchdog snapshot requires a separate file beside the state file")
     desired = watchdog.desired_endpoints(args.desired)
     observed, health = watchdog_inventory(args.docker_socket)
     report = watchdog.compare(desired, observed, health, int(time.time()))
     if args.state:
         if args.state.resolve() == args.desired.resolve() or args.state.resolve() == Path(args.config).resolve():
             raise ValueError("use a separate watchdog state path")
-        report["events"] = watchdog.record(args.state, desired, observed, report)
+        report["events"] = watchdog.record(args.state, desired, observed, report, snapshot=args.snapshot)
     if args.verify_firewall:
         try:
             config = Config(args.config)
@@ -5435,6 +5443,7 @@ def main():
     watchdog_cmd.add_argument("--verify-firewall", action="store_true", help="include live Publish Lock rule verification")
     watchdog_cmd.add_argument("--state", type=absolute, help="optionally record reconciled drift in a private local state file")
     watchdog_cmd.add_argument("--journal", action="store_true", help="emit transitions as audit events instead of a snapshot")
+    watchdog_cmd.add_argument("--snapshot", type=absolute, help="publish a bounded local summary for the Fleet probe")
     boot_cmd = commands.add_parser("publish-lock-rules", help="print or apply the static Publish Lock chain")
     boot_cmd.add_argument("--apply", action="store_true", help="apply the installed static policy before Docker starts")
     args = parser.parse_args()

@@ -80,6 +80,23 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual([(event["finding"], event["transition"]) for event in events], [("unexpected", "resolved")])
         self.assertEqual(sample(190, set()), [])
 
+    def test_fleet_summary_contains_only_confirmed_bounded_data(self):
+        target = watch.endpoint("docker", "tcp", 5173, "0.0.0.0", 80)
+        snapshot = self.directory / "snapshot.json"
+        health = {**self.health, "docker": "complete"}
+        for age in (10, 40):
+            report = watch.compare(set(), {target}, health, 999 + age)
+            with patch.object(watch.time, "monotonic_ns", return_value=age * watch.SECOND_NS):
+                watch.record(self.state, set(), {target}, report, snapshot=snapshot)
+            result = watch.read_summary(snapshot)
+            self.assertEqual(result["observed_at"], 999 + age)
+            self.assertEqual(result["confirmed"], int(age == 40))
+        self.assertEqual(result["findings"], [dict(target.report(), finding="unexpected")])
+        self.assertNotIn("observed", result)
+        snapshot.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "private write"):
+            watch.read_summary(snapshot)
+
     def test_one_shot_cli_treats_permission_failure_as_unknown(self):
         v4 = "tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*\n"
         with (patch.object(sys, "argv", ["mojatinysec", "watchdog", "--desired", str(self.desired)]),

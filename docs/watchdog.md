@@ -48,3 +48,11 @@ The watchdog starts as a separate observer. It consumes local socket data and th
 The operator owns the desired state. The watchdog stores its revision with observations and reconciles transitions locally. It uses monotonic time for debounce and the kernel boot ID to identify a reboot. Scope, configured policy and observed bindings remain separate evidence. Docker inspection stays in the operator path until a narrower inventory source is available.
 
 The observation surface can be extended to Fleet without delegating host privileges. The coordinator and any future MCP client should receive only typed, bounded observations. Any later response path requires its own authorization and local scope.
+
+## Report a summary to Fleet
+
+Upgrade the coordinator first. Install the same build on reporting probes before setting `fleet.watchdog_snapshot` to the absolute path of an observer snapshot. The bundled timer writes `/var/lib/mojatinysec-watchdog/snapshot.json`. This file contains the latest observation time, revision, source coverage and up to 24 confirmed findings. It omits the full listener inventory, process details and log paths.
+
+A probe reads the file using its existing service identity. On a host with process isolation, set a local drop-in for the observer to use the reporting `mojatinysec-engine` account with `DynamicUser=no` and `User=mojatinysec-engine`. Stop the observer before changing its service identity and check its state directory and read access on the first run. For a manually scheduled observer, use `--state` and `--snapshot` with separate files in the same private directory. Keep both paths protected from untrusted writers.
+
+On **Exposure watchdog**, check the observation timestamp and each source independently of the probe heartbeat. Reports older than three minutes appear as stale. Reports are capability-negotiated and acknowledged independently of votes and quarantine decisions. Remove the optional `fleet.watchdog_snapshot` setting before rolling back a probe to a version that predates it.

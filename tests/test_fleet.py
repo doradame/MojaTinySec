@@ -954,6 +954,49 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(nft.call_count, 2)  # Initial empty sets, then the lease.
         self.assertEqual(probe.applied, 1)
 
+    def exposure_summary(self):
+        return {"observed_at": self.now, "desired_revision": "a" * 64, "state": "drift", "confirmed": 1,
+                "tracking_partial": False, "sources": {"host_ipv4": "complete", "host_ipv6": "partial", "docker": "disabled"},
+                "findings": [{"finding": "unexpected", "kind": "host", "protocol": "tcp", "port": 5173, "bind": "0.0.0.0"}]}
+
+    def test_watchdog_snapshot_is_acknowledged_and_never_used_for_voting(self):
+        _, node = self.enroll("alpha")
+        snapshot = self.exposure_summary()
+        payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        with fleet.Coordinator(0, self.state) as server:
+            answer = self.sync_http(server, node, dict(payload, watchdog=snapshot))
+        self.assertEqual(answer["watchdog_ack"], fleet.signal_receipt(snapshot))
+        older = dict(snapshot, observed_at=self.now - 1, findings=[], confirmed=0)
+        fleet.sync(self.state, node, dict(payload, watchdog=older), self.now + 2)
+        fleet.sync(self.state, node, payload, self.now + 3)
+        data = fleet.dashboard_data(self.state, self.now + fleet.watchdog.SUMMARY_TTL + 1)
+        self.assertEqual(data["watchdogs"], [("alpha", snapshot)])
+        self.assertEqual(data["signals"], [])
+        self.assertEqual(data["leases"], [])
+        dashboard = fleet.dashboard(data, self.now + fleet.watchdog.SUMMARY_TTL + 1)
+        self.assertIn("Stale", dashboard)
+        self.assertIn("tcp/5173", dashboard)
+        fleet.revoke(self.state, "alpha", self.now + 200)
+        self.assertEqual(fleet.dashboard_data(self.state, self.now + 200)["watchdogs"], [])
+
+    def test_watchdog_summary_negotiation_and_idempotent_receipt(self):
+        path = self.path / "watchdog.json"
+        snapshot = self.exposure_summary()
+        path.write_text(json.dumps(snapshot))
+        probe = fleet.Probe(self.url, "secret", "observe", False, None, sec.Audit({}), watchdog_snapshot=path)
+        payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        identity = fleet.identity()
+        with patch.object(fleet, "request", return_value={"coordinator": identity}) as request:
+            probe.exchange(payload, None)
+            self.assertNotIn("watchdog", request.call_args.args[2])
+            probe.exchange(payload, None)
+            self.assertEqual(request.call_args.args[2]["watchdog"], snapshot)
+            request.return_value = {"coordinator": identity, "watchdog_ack": fleet.signal_receipt(snapshot)}
+            probe.exchange(payload, None)
+            self.assertEqual(request.call_args.args[2]["watchdog"], snapshot)
+            probe.exchange(payload, None)
+            self.assertNotIn("watchdog", request.call_args.args[2])
+
     def test_local_bans_survive_vote_expiry_without_creating_votes(self):
         _, node = self.enroll("alpha")
         report = {"ip": "8.8.8.8", "stamp": self.now, "source": "edge", "rule": "login"}
