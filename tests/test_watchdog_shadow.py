@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import socket
@@ -5,9 +7,12 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import mojatinysec as sec
 import mojatinysec_engine as engine
 import mojatinysec_shadow as shadow
 
@@ -90,3 +95,34 @@ class ShadowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "supplied evidence"):
                 shadow.model_decision(path, candidates)
             unknown.result(timeout=3)
+
+    @unittest.skipUnless(find_spec("cryptography"), "requires cryptography")
+    def test_autonomous_signer_only_emits_a_signed_bounded_standing_grant_once(self):
+        grants_path = self.directory / "grants.json"
+        key_path = self.directory / "signer"
+        public = sec.fleet.generate_vote_key(key_path)
+        approval_path = self.directory / "approval.json"
+        grants = [{"probe": "pilot", "target": "development", "revision": "b" * 64,
+                   "desired_revision": "a" * 64, "seconds": 60,
+                   "binding": {"kind": "host", "protocol": "tcp", "port": 5173, "bind": "0.0.0.0"}}]
+        grants_path.write_text(json.dumps(grants))
+        grants_path.chmod(0o600)
+        args = SimpleNamespace(view=self.view, state=self.state, grants=grants_path, key=key_path,
+                               output=approval_path, model_socket=None)
+        self.snapshot(self.now, current=False)
+        with patch.object(time, "time", return_value=self.now), contextlib.redirect_stdout(io.StringIO()):
+            sec.watchdog_auto_sign(args)
+        self.assertFalse(approval_path.exists())
+        self.snapshot(self.now + 30)
+        with patch.object(time, "time", return_value=self.now + 30), contextlib.redirect_stdout(io.StringIO()):
+            sec.watchdog_auto_sign(args)
+        request = sec.watchdog_response.read_approval(approval_path)
+        self.assertEqual((request["target"], request["revision"], request["expires_at"]),
+                         ("development", "b" * 64, self.now + 90))
+        grant = SimpleNamespace(remote={"probe": "pilot", "key": public, "targets": ["development"]})
+        self.assertEqual(sec.watchdog_response.verify_action(grant, request, self.now + 30), request)
+        approval_path.unlink()
+        self.snapshot(self.now + 930)
+        with patch.object(time, "time", return_value=self.now + 930), contextlib.redirect_stdout(io.StringIO()):
+            sec.watchdog_auto_sign(args)
+        self.assertFalse(approval_path.exists())

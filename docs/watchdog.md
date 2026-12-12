@@ -143,6 +143,39 @@ Fleet retains the latest signed request and its receipt. It schedules at most on
 
 Use `fleet watchdog-withdraw REQUEST_ID` to stop delivery of a queued approval. If delivery may have happened already, use `sudo mojatinysec watchdog-cancel REQUEST_ID` on the probe. This command works with Fleet offline and removes only the Watchdog hold. Remove `watchdog_response.remote` locally and restart the appropriate probe services to disable future remote holds. The installed policy is also checked immediately before applying an approval.
 
+## Enable a standing approval in an isolated pilot
+
+After confirming the same scenario in Assisted mode, an operator can preapprove a specific observation with a dedicated signer. Create a private JSON file with up to eight grants. Pin the evidence's approved baseline revision as well as the response policy revision.
+
+```json
+[
+  {
+    "probe": "lab-node",
+    "target": "development",
+    "revision": "RESPONSE_POLICY_REVISION",
+    "desired_revision": "DESIRED_BASELINE_REVISION",
+    "binding": {"kind": "host", "protocol": "tcp", "port": 5173, "bind": "192.0.2.10"},
+    "seconds": 60
+  }
+]
+```
+
+Run the signer periodically from its own unprivileged account. Use a private state file dedicated to the signer and a controlled output directory separate from the key and grants. Publish the approval file to a read-only mount for Fleet. An operator-owned setgid directory with mode `2750` gives the Fleet worker group read access when both run on the same host.
+
+```sh
+mojatinysec watchdog-auto-sign --view /path/to/views/exposure.json \
+  --grants /path/to/private/grants.json --state /path/to/private/autonomous.json \
+  --key /path/to/private/action-key --output /path/to/approvals/latest.json
+```
+
+Configure Fleet with `fleet serve --watchdog-approval /path/to/approvals/latest.json` in addition to its normal server flags. The coordinator reads the one signed artifact at its normal sync cadence. The signer skips unchanged findings and waits fifteen minutes between attempts. Changing the observed bind, probe, desired revision or local response revision requires a matching grant before enforcement can proceed. An optional `--model-socket` can require a valid `hold_port` recommendation on one already granted finding. The deterministic path uses the standing grant directly. Shadow remains a separate command with its own state.
+
+Stop the signer and remove the coordinator's `--watchdog-approval` flag to disable automatic submission. To stop signed holds from any sender, revoke the local remote grant and cancel a current hold by ID. Rotate the dedicated signer and update the pin on the few nodes that need it if its key is lost.
+
+## Temporarily block one public client
+
+A root operator can opt into `watchdog-ban-ip` per response target by setting `"allow_ip_ban": true`. Supply a single public address in the target's address family and the revision returned by `watchdog-preview`. The client must be outside any applicable MojaTinySec allowlist. The ingress interface, destination and service port still limit the rule, and the same receipt, budget, cancellation and kernel timeout apply. A signed standing approval can request a port hold. Fleet's signed-quorum path remains the automated source for IP quarantines.
+
 ## Isolated pilot and rollback
 
 Start with Observe and confirm that expected service bindings match before starting Shadow. Use a disposable service for the first hold. Verify reachability from the isolated client namespace, including the management port, an allowlisted client, an established TCP connection and the other address family. Test expiry while Fleet is offline and inspect both journals after reconnecting.

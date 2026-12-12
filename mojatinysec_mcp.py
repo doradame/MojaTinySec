@@ -13,7 +13,8 @@ import mojatinysec_watchdog as watchdog
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 MAX_FRAME = 16384
-MAX_VIEW = 524288
+MAX_PROBES = 128
+MAX_VIEW = MAX_PROBES * (watchdog.MAX_SNAPSHOT_BYTES + 128) + 512
 TOOL_SCHEMAS = [
     {"name": "fleet_status", "description": "List probe connectivity and the freshness of exposure observations.",
      "inputSchema": {"type": "object", "additionalProperties": False}, "annotations": {"readOnlyHint": True}},
@@ -27,7 +28,7 @@ TOOL_SCHEMAS = [
 def validate_view(raw):
     if (not isinstance(raw, dict) or raw.keys() != {"exported_at", "probes"}
             or type(raw["exported_at"]) is not int or not 1 <= raw["exported_at"] < 2**53
-            or not isinstance(raw["probes"], list) or len(raw["probes"]) > 128):
+            or not isinstance(raw["probes"], list) or len(raw["probes"]) > MAX_PROBES):
         raise ValueError("invalid Fleet exposure view")
     probes = []
     labels = set()

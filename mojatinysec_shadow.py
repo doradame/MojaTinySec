@@ -11,6 +11,7 @@ from pathlib import Path
 
 import mojatinysec_engine as engine
 import mojatinysec_mcp as mcp
+import mojatinysec_response as response
 import mojatinysec_watchdog as watchdog
 
 MAX_BATCH = 8
@@ -21,13 +22,15 @@ MODEL_TIMEOUT = 4
 RECOMMENDATIONS = ("observe", "review_exposure", "need_evidence", "hold_port")
 
 
-def eligible(view, now):
+def eligible(view, now, *, require_online=False):
     if not -30 <= now - view["exported_at"] <= watchdog.SUMMARY_TTL:
         return None
     candidates = {}
     observed_probes = set()
     for row in view["probes"]:
         summary = row["summary"]
+        if require_online and not -30 <= now - row["last_sync"] <= 30:
+            continue
         if not summary or not -30 <= now - summary["observed_at"] <= watchdog.SUMMARY_TTL:
             continue
         # A degraded source cannot establish that a previous finding cleared.
@@ -90,11 +93,39 @@ def model_decision(path, evidence):
     return reply
 
 
-def assess(view_path, state_path, model_socket, now):
+def standing_grants(raw):
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_BATCH:
+        raise ValueError(f"configure between one and {MAX_BATCH} autonomous exposure grants")
+    grants = {}
+    for grant in raw:
+        if (not isinstance(grant, dict)
+                or set(grant) != {"probe", "target", "revision", "desired_revision", "binding", "seconds"}
+                or not isinstance(grant["desired_revision"], str)
+                or not response.DIGEST.fullmatch(grant["desired_revision"])
+                or type(grant["seconds"]) is not int or not isinstance(grant["binding"], dict)):
+            raise ValueError("invalid autonomous exposure grant")
+        try:
+            endpoint = watchdog.endpoint(**grant["binding"])
+        except TypeError as error:
+            raise ValueError("autonomous exposure grant requires one exact binding") from error
+        if endpoint is None:
+            raise ValueError("autonomous exposure grant requires one non-loopback binding")
+        reference, _ = watchdog.exposure_evidence(grant["probe"], grant["desired_revision"], endpoint)
+        response.action_fields({"action": "hold_port", "id": "0" * 32, "probe": grant["probe"],
+                                "target": grant["target"], "revision": grant["revision"], "evidence": reference,
+                                "issued_at": 1, "expires_at": 1 + grant["seconds"]}, signed=False)
+        if reference in grants:
+            raise ValueError("autonomous exposure grants must select distinct evidence")
+        grants[reference] = grant
+    return grants
+
+
+def assess(view_path, state_path, model_socket, now, *, grants=None):
     if Path(view_path).resolve() == Path(state_path).resolve():
         raise ValueError("the Shadow state and Fleet view require separate paths")
+    mode = "shadow" if grants is None else "autonomous"
     try:
-        observations = eligible(mcp.read_view(view_path), now)
+        observations = eligible(mcp.read_view(view_path), now, require_online=grants is not None)
     except (OSError, ValueError, RecursionError):
         observations = None
 
@@ -105,25 +136,40 @@ def assess(view_path, state_path, model_socket, now):
             if changed:
                 state["view"] = "unavailable"
                 watchdog.write_document(state_path, state)
-            return {"mode": "shadow", "view": "unavailable", "changed": changed, "reviews": {}}
+            return {"mode": mode, "view": "unavailable", "changed": changed, "reviews": {}}
 
         candidates, complete_probes = observations
         state["seen"] = {key: probe for key, probe in state["seen"].items()
                          if key in candidates or probe not in complete_probes}
-        fresh = {key: candidates[key] for key in sorted(candidates.keys() - state["seen"].keys())[:MAX_BATCH]}
+        new = candidates.keys() - state["seen"].keys()
+        if grants is not None:
+            new.intersection_update(grants)
+        fresh = {key: candidates[key] for key in sorted(new)[:MAX_BATCH]}
         changed = state["view"] != "available"
         state["view"] = "available"
-        result = {"mode": "shadow", "view": "available", "changed": changed, "reviews": {}}
-        if fresh and model_socket is None:
+        result = {"mode": mode, "view": "available", "changed": changed, "reviews": {}}
+        if fresh and model_socket is None and grants is None:
             result["reviews"] = fresh
         elif fresh and now >= state["attempt_after"]:
             # Record the attempt first so a crash cannot reset the inference budget.
-            state["attempt_after"] = now + ATTEMPT_INTERVAL
+            state["attempt_after"] = now + (ATTEMPT_INTERVAL if grants is None else response.LOCAL_COOLDOWN)
             watchdog.write_document(state_path, state)
-            try:
-                result["decision"] = model_decision(model_socket, fresh)
-            except (OSError, ValueError, RecursionError):
-                return {**result, "model": "unavailable"}
+            if model_socket is None:
+                # The exact standing grant is sufficient for deterministic reconciliation.
+                selected = next(iter(fresh))
+            else:
+                try:
+                    decision = model_decision(model_socket, fresh)
+                except (OSError, ValueError, RecursionError):
+                    return {**result, "model": "unavailable"}
+                result["decision"] = decision
+                selected = decision["evidence"][0] if decision["recommendation"] == "hold_port" else None
+            if grants is not None:
+                if selected:
+                    fresh = {selected: fresh[selected]}
+                    result["approval"] = selected
+                elif model_socket:
+                    fresh = {key: fresh[key] for key in decision["evidence"]}
             result["reviews"] = fresh
         for key in result["reviews"]:
             if len(state["seen"]) >= 128 * watchdog.MAX_SUMMARY_FINDINGS:

@@ -129,6 +129,33 @@ class ResponsePolicyTests(unittest.TestCase):
                 gate.hold(policy, "dev-app", policy.revision, 60, "1" * 32, mode="enforce", trial=False)
             nft.assert_not_called()
 
+    def test_operator_ip_ban_is_exact_scoped_and_respects_allowlists(self):
+        config = dict(self.config, allow=["8.8.8.0/24"])
+        policy = sec.Config(raw=config).watchdog_response
+        with tempfile.TemporaryDirectory() as work:
+            nft = Mock()
+            gate = response.LocalGate(Path(work) / "receipt.json", nft, lambda _: {sec.address("192.0.2.10")})
+            request_id = "1" * 32
+            with self.assertRaisesRegex(ValueError, "explicit local approval"):
+                gate.hold(policy, "dev-app", policy.revision, 60, request_id, mode="enforce", trial=False,
+                          source_ip="9.9.9.9")
+            config["watchdog_response"] = dict(config["watchdog_response"], targets=[dict(self.target, allow_ip_ban=True)])
+            policy = sec.Config(raw=config).watchdog_response
+            for value in ("8.8.8.8", "192.168.10.1", "9.9.9.0/24", "2001:4860:4860::8888"):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    gate.hold(policy, "dev-app", policy.revision, 60, request_id, mode="enforce", trial=False,
+                              source_ip=value)
+            nft.assert_not_called()
+            result = gate.hold(policy, "dev-app", policy.revision, 60, request_id, mode="enforce", trial=False,
+                               source_ip="9.9.9.9")
+            self.assertEqual(result["source_ip"], "9.9.9.9")
+            script, = (call.kwargs["script"] for call in nft.call_args_list if call.args[:2] == ("-f", "-"))
+            self.assertIn("type ipv4_addr; flags timeout", script)
+            self.assertIn("th dport 5173 ip saddr @held", script)
+            with self.assertRaisesRegex(ValueError, "another decision"):
+                gate.hold(policy, "dev-app", policy.revision, 60, request_id, mode="enforce", trial=False,
+                          source_ip="9.9.9.10")
+
     @unittest.skipUnless(find_spec("cryptography"), "requires cryptography")
     def test_signed_hold_binds_probe_policy_evidence_and_absolute_deadline(self):
         with tempfile.TemporaryDirectory() as work:

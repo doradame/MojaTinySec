@@ -45,9 +45,10 @@ class Target:
     protocol: str
     port: int
     bridge: str | None = None
+    allow_ip_ban: bool = False
 
     def report(self):
-        return {key: value for key, value in asdict(self).items() if value is not None}
+        return {key: value for key, value in asdict(self).items() if value is not None and value is not False}
 
 
 class Policy:
@@ -135,6 +136,13 @@ def action_message(action):
     return json.dumps([ACTION_CAPABILITY, *(action[key] for key in ACTION_FIELDS)], separators=(",", ":")).encode("ascii")
 
 
+def sign_hold(signer, request_id, probe, target, revision, evidence, issued, seconds):
+    action = action_fields({"action": "hold_port", "id": request_id, "probe": probe, "target": target,
+                            "revision": revision, "evidence": evidence, "issued_at": issued,
+                            "expires_at": issued + seconds}, signed=False)
+    return {**action, "signature": signer.sign(action_message(action)).hex()}
+
+
 def check_action_time(action, now):
     if not action["issued_at"] <= now < action["expires_at"]:
         raise ValueError("watchdog action is expired or ahead of the local clock")
@@ -145,6 +153,26 @@ def transport_receipt(raw):
             or not REQUEST_ID.fullmatch(raw["id"]) or raw["state"] not in RECEIPT_STATES):
         raise ValueError("invalid watchdog action receipt")
     return {"id": raw["id"], "state": raw["state"]}
+
+
+def read_approval(path):
+    directory = os.open(path.parent, os.O_DIRECTORY | os.O_PATH)
+    try:
+        parent = os.fstat(directory)
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        descriptor = os.open(path.name, flags, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(descriptor, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != parent.st_uid or (info.st_mode | parent.st_mode) & 0o022:
+            raise ValueError("approval file requires a trusted owner and private write access")
+        if info.st_mode & 0o037:
+            raise ValueError("approval file requires mode 0640 or more restrictive permissions")
+        content = file.read(2049)
+    if len(content) > 2048:
+        raise ValueError("watchdog approval file exceeds the size limit")
+    return action_fields(json.loads(content))
 
 
 def verify_action(policy, raw, now):
@@ -172,7 +200,7 @@ def parse_target(row, interfaces, destinations):
         raise ValueError("response target must be an object")
     if row.get("ingress") == "docker":
         fields.add("bridge")
-    if row.keys() != fields:
+    if row.keys() - {"allow_ip_ban"} != fields or type(row.get("allow_ip_ban", False)) is not bool:
         raise ValueError("response target requires an exact ingress interface, address, protocol and port")
     name, interface, ingress = row["name"], row["interface"], row["ingress"]
     bridge = row.get("bridge")
@@ -187,7 +215,8 @@ def parse_target(row, interfaces, destinations):
     ip = ipaddress.ip_address(row["address"])
     if ip.is_unspecified or ip.is_loopback or ip.is_multicast or (destinations and ip not in destinations):
         raise ValueError("response address is outside the configured ingress destinations")
-    return Target(name, ingress, interface, str(ip), row["protocol"], port(row["port"]), bridge)
+    return Target(name, ingress, interface, str(ip), row["protocol"], port(row["port"]), bridge,
+                  row.get("allow_ip_ban", False))
 
 
 def preview(policy, name, seconds, *, mode, trial):
@@ -200,7 +229,19 @@ def preview(policy, name, seconds, *, mode, trial):
             "target": target.report(), "seconds": seconds, "connections": "new", "kernel_effect": "not_checked"}
 
 
-def hold_rules(target, seconds, exemptions=()):
+def public_source(value, target, exemptions):
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("the response needs one public source address")
+    ip = ipaddress.ip_address(value)
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved
+            or ip.version != ipaddress.ip_address(target.address).version):
+        raise ValueError("the response needs one public source address in the destination family")
+    if any(ip in ipaddress.ip_network(block) for block in exemptions):
+        raise ValueError("the public source is exempt from local bans")
+    return str(ip)
+
+
+def hold_rules(target, seconds, exemptions=(), source_ip=None):
     """Build the dedicated one-hold transaction used by the local gate."""
     if type(seconds) is not int or not 1 <= seconds <= MAX_DURATION:
         raise ValueError("invalid ingress hold duration")
@@ -209,13 +250,21 @@ def hold_rules(target, seconds, exemptions=()):
     transport = f"meta l4proto {target.protocol}"
     if target.protocol == "tcp":
         transport += " tcp flags & (fin | syn | rst | ack) == syn"
+    if source_ip is None:
+        set_type, element, port_match = "inet_service", target.port, "@held"
+    else:
+        set_type, element, port_match = f"ipv{ipaddress.ip_address(source_ip).version}_addr", source_ip, target.port
     if target.ingress == "docker":
         hook = "forward"
         scope += (f" oifname {json.dumps(target.bridge)} ct direction original ct status dnat"
-                  f" ct original {family} daddr {target.address} {transport} ct original proto-dst @held")
+                  f" ct original {family} daddr {target.address} {transport} ct original proto-dst {port_match}")
+        if source_ip is not None:
+            scope += f" ct original {family} saddr @held"
     else:
         hook = "input"
-        scope += f" {family} daddr {target.address} {transport} th dport @held"
+        scope += f" {family} daddr {target.address} {transport} th dport {port_match}"
+        if source_ip is not None:
+            scope += f" {family} saddr @held"
     table = " ".join(KERNEL_TABLE)
     exempt_rule = ""
     if exemptions:
@@ -226,8 +275,8 @@ def hold_rules(target, seconds, exemptions=()):
         f"delete table {table}\n"
         f"add table {table}\n"
         f"add chain {table} ingress {{ type filter hook {hook} priority -11; policy accept; }}\n"
-        f"add set {table} held {{ type inet_service; flags timeout; size 1; }}\n"
-        f"add element {table} held {{ {target.port} timeout {seconds}s }}\n"
+        f"add set {table} held {{ type {set_type}; flags timeout; size 1; }}\n"
+        f"add element {table} held {{ {element} timeout {seconds}s }}\n"
         f"{exempt_rule}"
         f"add rule {table} ingress {scope} counter drop\n"
     )
@@ -279,7 +328,7 @@ class LocalGate:
             receipt = json.loads(body)
             if (not isinstance(receipt, dict) or receipt.keys() != {
                     "id", "target", "port", "policy_revision", "seconds", "cooldown_until",
-                    "expires_at", "deadline_ns", "boot", "state", "cooldown_ns", "authority", "remote_issued"}
+                    "expires_at", "deadline_ns", "boot", "state", "cooldown_ns", "authority", "remote_issued", "source_ip"}
                     or not isinstance(receipt["id"], str) or not REQUEST_ID.fullmatch(receipt["id"])
                     or not isinstance(receipt["target"], str) or not isinstance(receipt["boot"], str)
                     or not isinstance(receipt["policy_revision"], str)
@@ -290,6 +339,9 @@ class LocalGate:
                     or receipt["state"] not in ("pending", "applied", "cancelled")):
                 raise ValueError
             port(receipt["port"])
+            source = receipt["source_ip"]
+            if source is not None and (not isinstance(source, str) or str(ipaddress.ip_address(source)) != source):
+                raise ValueError
         except (ValueError, KeyError, TypeError, RecursionError) as error:
             raise ValueError("invalid watchdog response receipt") from error
         return receipt
@@ -299,34 +351,40 @@ class LocalGate:
                 and receipt["boot"] == watchdog.BOOT_ID.read_text("ascii").strip()
                 and receipt["deadline_ns"] > time.monotonic_ns())
 
-    def status(self, receipt=None):
+    def status(self, receipt=None, *, verify_kernel=True):
         receipt = self.load() if receipt is None else receipt
         if receipt is None:
             return {"state": "idle"}
         result = {key: receipt[key] for key in ("id", "target", "state", "expires_at", "policy_revision", "authority")}
+        if receipt["source_ip"] is not None:
+            result["source_ip"] = receipt["source_ip"]
         if receipt["state"] != "cancelled" and not self.active(receipt):
             result["state"] = "expired"
-        elif receipt["state"] == "applied":
+        elif receipt["state"] == "applied" and verify_kernel:
             try:
-                self.kernel_element(receipt["port"])
+                self.kernel_element(receipt["source_ip"] or receipt["port"])
             except (OSError, subprocess.SubprocessError):
                 result["state"] = "unverified"
         return result
 
-    def kernel_element(self, target_port):
-        return self.nft("get", "element", *KERNEL_TABLE, "held", "{", str(target_port), "}", timeout=5)
+    def kernel_element(self, value):
+        return self.nft("get", "element", *KERNEL_TABLE, "held", "{", str(value), "}", timeout=5)
 
     def hold_remote(self, policy, request, *, mode, trial):
         approval = verify_action(policy, request, int(time.time()))
         return self.hold(policy, approval["target"], approval["revision"], approval["expires_at"] - approval["issued_at"],
                          approval["id"], mode=mode, trial=trial, approval=approval)
 
-    def hold(self, policy, name, revision, seconds, request_id, *, mode, trial, approval=None):
+    def hold(self, policy, name, revision, seconds, request_id, *, mode, trial, approval=None, source_ip=None):
         if mode != "enforce" or policy is None or trial:
             raise ValueError("temporary response requires local enforcement outside a trial")
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise ValueError("invalid watchdog response request ID")
         target = policy.authorize(name, revision, seconds)
+        if source_ip is not None:
+            if approval is not None or not target.allow_ip_ban:
+                raise ValueError("an address ban requires explicit local approval for this target")
+            source_ip = public_source(source_ip, target, policy.exemptions[name])
         parent = self.path.parent.stat()
         if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
             raise ValueError("watchdog response state must use a private operator directory")
@@ -335,8 +393,8 @@ class LocalGate:
         authority = "fleet" if approval is not None else "local"
         if previous is not None:
             if previous["id"] == request_id:
-                if ((previous["target"], previous["policy_revision"], previous["seconds"], previous["authority"])
-                        != (name, revision, seconds, authority)
+                if ((previous["target"], previous["policy_revision"], previous["seconds"], previous["authority"],
+                     previous["source_ip"]) != (name, revision, seconds, authority, source_ip)
                         or approval is not None and previous["expires_at"] != approval["expires_at"]):
                     raise ValueError("watchdog response request ID is bound to another decision")
                 return self.status(previous)
@@ -347,7 +405,8 @@ class LocalGate:
                 raise ValueError("local watchdog response budget is in effect")
             if approval is not None and approval["issued_at"] <= previous["remote_issued"]:
                 raise ValueError("watchdog action is older than a processed approval")
-        positive_evidence(policy, target, now, approval)
+        if source_ip is None:
+            positive_evidence(policy, target, now, approval)
         if ipaddress.ip_address(target.address) not in self.destinations(target.interface):
             raise ValueError("watchdog response destination is no longer on the approved ingress interface")
         if self.covered is not None and self.covered(target):
@@ -363,12 +422,12 @@ class LocalGate:
                    "cooldown_ns": start + LOCAL_COOLDOWN * watchdog.SECOND_NS,
                    "boot": watchdog.BOOT_ID.read_text("ascii").strip(),
                    "deadline_ns": start + int(usable * watchdog.SECOND_NS), "state": "pending",
-                   "authority": authority,
+                   "authority": authority, "source_ip": source_ip,
                    "remote_issued": approval["issued_at"] if approval is not None else previous["remote_issued"] if previous else 0}
         watchdog.write_document(self.path, receipt)
         remaining = (receipt["deadline_ns"] - time.monotonic_ns()) // watchdog.SECOND_NS
-        self.nft("-f", "-", script=hold_rules(target, remaining, policy.exemptions[name]), timeout=5)
-        self.kernel_element(target.port)
+        self.nft("-f", "-", script=hold_rules(target, remaining, policy.exemptions[name], source_ip), timeout=5)
+        self.kernel_element(source_ip or target.port)
         receipt["state"] = "applied"
         watchdog.write_document(self.path, receipt)
         return self.status(receipt)

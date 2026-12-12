@@ -2786,6 +2786,8 @@ class Runtime:
         self.fleet_retry_at = 0
         self.watchdog_action_after = 0
         self.watchdog_warn_at = 0
+        self.watchdog_expiry_after = 0
+        self.watchdog_expired_id = None
         self.rule_fingerprint = None
         self.rule_verification_retry_at = 0
         self.rule_check_error = None
@@ -3174,7 +3176,7 @@ class Runtime:
             if self.running and request.get("log_sources") is True:
                 result["log_sources"] = self.log_source_status(time.monotonic())
             return result
-        if action in ("watchdog-status", "watchdog-hold", "watchdog-cancel"):
+        if action in ("watchdog-status", "watchdog-hold", "watchdog-ban-ip", "watchdog-cancel"):
             return self.watchdog_command(action, request)
         if action in ("trial", "ssh-trial"):
             settings(request, "action candidate seconds")
@@ -3216,13 +3218,33 @@ class Runtime:
             settings(request, "action id")
             result = gate.cancel(request["id"])
         else:
-            settings(request, "action id target revision seconds")
+            fields = "action id target revision seconds"
+            source_ip = None
+            if action == "watchdog-ban-ip":
+                fields += " source_ip"
+                source_ip = request.get("source_ip")
+                if not isinstance(source_ip, str):
+                    raise ValueError("the response needs one public source address")
+            settings(request, fields)
             if Config(CONFIG_PATH).raw != self.config.raw:
                 raise ValueError("the installed policy changed; restart before requesting a hold")
             result = gate.hold(self.config.watchdog_response, request["target"], request["revision"],
-                               request["seconds"], request["id"], mode=self.config.mode, trial=bool(self.trial))
+                               request["seconds"], request["id"], mode=self.config.mode, trial=bool(self.trial),
+                               source_ip=source_ip)
         self.audit.emit("watchdog_response", action=action, **result)
         return result
+
+    def report_watchdog_expiry(self, monotonic):
+        if self.config.watchdog_response is None or monotonic < self.watchdog_expiry_after:
+            return
+        self.watchdog_expiry_after = monotonic + fleet.SYNC_INTERVAL
+        try:
+            status = local_watchdog_gate().status(verify_kernel=False)
+        except (OSError, ValueError):
+            return
+        if status["state"] == "expired" and status["id"] != self.watchdog_expired_id:
+            self.watchdog_expired_id = status["id"]
+            self.audit.emit("watchdog_response_deadline_elapsed", **status)
 
     def begin_trial(self, candidate, seconds, *, guarded=False):
         marker = RUN_DIR / "trial.json"
@@ -3603,6 +3625,7 @@ class Runtime:
                     notify_systemd(b"WATCHDOG=1")
                     watchdog_at = start + watchdog_seconds
                 self.expire_trial(start)
+                self.report_watchdog_expiry(start)
                 if self.control:
                     self.control.poll(self, max(self.trial.deadline, self.retry_rollback_at) if self.trial else None)
                 if start >= firewall_at:
@@ -4626,6 +4649,29 @@ def watchdog_core_health(config, lock, now):
             "publish_lock": lock, "feed_file_age_seconds": feeds}
 
 
+def watchdog_auto_sign(args):
+    paths = (args.view, args.state, args.grants, args.key, args.output)
+    if len({path.resolve() for path in paths}) != len(paths):
+        raise ValueError("autonomous approval needs separate input and output files")
+    for path in (args.grants, args.key, args.output):
+        parent = path.parent.stat()
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+            raise ValueError("autonomous approvals need operator-owned directories without shared write access")
+    grants = shadow.standing_grants(json.loads(fleet.read_secret(args.grants)))
+    key = fleet.ed25519()[0].from_private_bytes(fleet.read_secret(args.key, limit=32))
+    result = shadow.assess(args.view, args.state, args.model_socket, int(time.time()), grants=grants)
+    if evidence := result.pop("approval", None):
+        grant = grants[evidence]
+        action = watchdog_response.sign_hold(key, fleet.secrets.token_hex(16), grant["probe"], grant["target"],
+                                             grant["revision"], evidence, int(time.time()), grant["seconds"])
+        watchdog.write_document(args.output, action, mode=0o640)
+        result["approval_id"] = action["id"]
+        result["expires_at"] = action["expires_at"]
+    if result["reviews"] or result["changed"] or result.get("model"):
+        print(json.dumps(result, indent=2))
+    return 0
+
+
 def watchdog_report(args):
     if (args.journal or args.snapshot) and not args.state:
         raise ValueError("watchdog journal and snapshot options require a persistent state file")
@@ -5097,13 +5143,34 @@ def audit_test_argument(commands):
     command.add_argument("verification_id", type=lambda value: strings([value], IDENTIFIER)[0])
 
 
+def watchdog_approval_worker(state, path, audit, stopped):
+    queued = None
+    warning_at = 0
+    while not stopped.is_set():
+        try:
+            action = watchdog_response.read_approval(path)
+            now = int(time.time())
+            if action["id"] != queued and action["issued_at"] <= now < action["expires_at"]:
+                outcome = fleet.schedule_watchdog_action(state, action, now)
+                queued = action["id"]
+                audit.emit("fleet_watchdog_scheduled", state=outcome, **{key: action[key] for key in
+                           ("id", "probe", "target", "revision", "evidence", "expires_at")})
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, RecursionError, sqlite3.Error) as error:
+            if time.monotonic() >= warning_at:
+                warning_at = time.monotonic() + 60
+                audit.emit("fleet_watchdog_approval_unavailable", 4, detail=error_text(error))
+        stopped.wait(fleet.SYNC_INTERVAL)
+
+
 def fleet_command(args, audit):
     state = args.state
     if args.fleet_action == "watchdog-export":
         fleet.export_exposure_view(state, args.output)
         return 0
     if args.fleet_action == "watchdog-schedule":
-        action = watchdog_response.action_fields(json.loads(fleet.read_secret(args.file, limit=2048)))
+        action = watchdog_response.read_approval(args.file)
         outcome = fleet.schedule_watchdog_action(state, action, int(time.time()))
         audit.emit("fleet_watchdog_scheduled", state=outcome, **{key: action[key] for key in
                    ("id", "probe", "target", "revision", "evidence", "expires_at")})
@@ -5144,11 +5211,14 @@ def fleet_command(args, audit):
             if args.watchdog_view:
                 Thread(target=fleet.exposure_view_worker, args=(state, args.watchdog_view, audit, export_stop),
                        name="fleet-watchdog-view", daemon=True).start()
+            if args.watchdog_approval:
+                Thread(target=watchdog_approval_worker, args=(state, args.watchdog_approval, audit, export_stop),
+                       name="fleet-watchdog-approval", daemon=True).start()
 
         def terminate(_signum, _frame):
             raise SystemExit(0)
 
-        on_ready = ready if reportedip or args.watchdog_view else None
+        on_ready = ready if reportedip or args.watchdog_view or args.watchdog_approval else None
         previous_handler = signal.signal(signal.SIGTERM, terminate)
         try:
             fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
@@ -5211,6 +5281,7 @@ def fleet_arguments(commands):
     serve.add_argument("--tls-key", type=absolute, help="certificate private key in PEM format")
     serve.add_argument("--reportedip", action="store_true", help="refresh the public ReportedIP snapshot daily")
     serve.add_argument("--watchdog-view", type=absolute, help="optionally refresh a redacted local MCP view")
+    serve.add_argument("--watchdog-approval", type=absolute, help="optionally ingest a signed approval from a local file")
     serve.add_argument("--trusted-edge-peer", action="store_true",
                        help="use the source address overwritten by the trusted loopback Authelia gateway")
     for command in (initialize, serve):
@@ -5626,10 +5697,13 @@ def main():
     response_cmd.add_argument("--seconds", type=int, default=60, help="preview duration in seconds")
     response_cmd.add_argument("--kernel-check", action="store_true", help="ask nftables to validate without applying")
     hold_cmd = commands.add_parser("watchdog-hold", help="request an approved temporary local ingress hold")
-    hold_cmd.add_argument("target", help="one target approved in watchdog_response")
-    hold_cmd.add_argument("--revision", required=True, help="response policy revision returned by preview")
-    hold_cmd.add_argument("--seconds", type=int, default=60, help="requested duration in seconds")
-    hold_cmd.add_argument("--id", default=None, help="optional retry ID for the same hold")
+    ban_ip_cmd = commands.add_parser("watchdog-ban-ip", help="temporarily block one public source for an approved ingress")
+    for action_command in (hold_cmd, ban_ip_cmd):
+        action_command.add_argument("target", help="one target approved in watchdog_response")
+        action_command.add_argument("--revision", required=True, help="response policy revision returned by preview")
+        action_command.add_argument("--seconds", type=int, default=60, help="requested duration in seconds")
+        action_command.add_argument("--id", default=None, help="optional retry ID for the same response")
+    ban_ip_cmd.add_argument("source_ip", help="single public IPv4 or IPv6 source")
     cancel_hold = commands.add_parser("watchdog-cancel", help="remove one locally tracked watchdog hold")
     cancel_hold.add_argument("id", help="the request ID returned with the hold")
     commands.add_parser("watchdog-status", help="report the last local hold and its verified status")
@@ -5643,6 +5717,13 @@ def main():
     sign_action.add_argument("--evidence", required=True, help="confirmed exposure reference from Shadow")
     sign_action.add_argument("--seconds", type=int, default=60, help="absolute lifetime from the time of signing")
     sign_action.add_argument("--output", type=absolute, required=True, help="new private file for the signed action")
+    auto_sign = commands.add_parser("watchdog-auto-sign", help="sign one hold within an explicit local standing grant")
+    auto_sign.add_argument("--view", type=absolute, required=True, help="redacted view produced by Fleet")
+    auto_sign.add_argument("--state", type=absolute, required=True, help="dedicated private autonomous signer state")
+    auto_sign.add_argument("--grants", type=absolute, required=True, help="operator-owned private grants JSON")
+    auto_sign.add_argument("--key", type=absolute, required=True, help="dedicated private action signer key")
+    auto_sign.add_argument("--output", type=absolute, required=True, help="local file for signed approvals only")
+    auto_sign.add_argument("--model-socket", type=absolute, help="optionally require a typed model recommendation")
     watchdog_cmd = commands.add_parser("watchdog", help="compare local exposure with an operator-approved baseline")
     watchdog_cmd.add_argument("--desired", type=absolute, default=CONFIG_PATH.with_name("watchdog.json"),
                              help="operator-approved desired exposure JSON")
@@ -5679,31 +5760,31 @@ def main():
         if args.command == "watchdog-keygen":
             print(fleet.generate_vote_key(args.key_file))
             return 0
+        if args.command == "watchdog-auto-sign":
+            return watchdog_auto_sign(args)
         if args.command == "watchdog-sign":
-            now = int(time.time())
-            request = watchdog_response.action_fields({
-                "action": "hold_port", "id": fleet.secrets.token_hex(16), "probe": args.probe, "target": args.target,
-                "revision": args.revision, "evidence": args.evidence, "issued_at": now, "expires_at": now + args.seconds,
-            }, signed=False)
             key = fleet.ed25519()[0].from_private_bytes(fleet.read_secret(args.key, limit=32))
-            request["signature"] = key.sign(watchdog_response.action_message(request)).hex()
+            request = watchdog_response.sign_hold(key, fleet.secrets.token_hex(16), args.probe, args.target,
+                                                 args.revision, args.evidence, int(time.time()), args.seconds)
             with fleet.new_secret_output(args.output) as save:
                 save(json.dumps(request, separators=(",", ":")))
             print(request["id"])
             return 0
-        if args.command in ("watchdog-status", "watchdog-hold", "watchdog-cancel"):
+        if args.command in ("watchdog-status", "watchdog-hold", "watchdog-ban-ip", "watchdog-cancel"):
             if Path(args.config) != CONFIG_PATH:
                 raise ValueError("watchdog response commands use the installed MojaTinySec service")
             request = {"action": args.command}
-            if args.command == "watchdog-hold":
+            if args.command in ("watchdog-hold", "watchdog-ban-ip"):
                 request.update(id=args.id or fleet.secrets.token_hex(16), target=args.target,
                                revision=args.revision, seconds=args.seconds)
+                if args.command == "watchdog-ban-ip":
+                    request["source_ip"] = args.source_ip
             elif args.command == "watchdog-cancel":
                 request["id"] = args.id
             try:
                 control_request(**request)
             except (FileNotFoundError, ConnectionRefusedError):
-                if args.command == "watchdog-hold":
+                if args.command in ("watchdog-hold", "watchdog-ban-ip"):
                     raise
                 with service_lock():
                     gate = local_watchdog_gate()

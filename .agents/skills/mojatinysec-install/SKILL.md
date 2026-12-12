@@ -14,6 +14,8 @@ When the operator provides Graylog input details, follow [Configure Graylog for 
 
 For geographic access control on Plesk with Dovecot, follow [Protect IMAP without changing mail delivery](references/plesk-imap.md).
 
+For exposure drift or Fleet MCP, follow the [Exposure Watchdog guide](../../../docs/watchdog.md). Start with an approved baseline and read-only observation. Use the Assisted and standing-grant procedures only for the explicitly authorized host and test scope.
+
 ## Inspect the target
 
 - Establish which machine will run the service. Inspect the target host through the available shell or an already authorized SSH session. Findings from a local laptop, build container, or another host cannot establish the production ingress scope. When the target is unavailable, prepare the config or commands and identify which facts still need checking there.
