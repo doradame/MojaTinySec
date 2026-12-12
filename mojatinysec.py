@@ -1324,7 +1324,7 @@ def runtime_status(record):
     return "unverified", None
 
 
-def firewall_status():
+def firewall_status(*, deadline=None):
     try:
         active = json.loads((RUN_DIR / "active.json").read_text())
         active = active if isinstance(active, dict) else {}
@@ -1344,7 +1344,7 @@ def firewall_status():
     if isinstance(sources, dict):
         context["log_sources"] = sources
     try:
-        snapshot = firewall_snapshot()
+        snapshot = firewall_snapshot() if deadline is None else firewall_snapshot(deadline=deadline)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         return {"state": "degraded", "active": False, "table_present": None, "rules_loaded": None,
                 "rule_verification": "unverified", "set_checks": {},
@@ -4595,6 +4595,37 @@ def watchdog_inventory(docker_socket):
     return observed, health
 
 
+def watchdog_core_health(config, lock, now):
+    observed = firewall_status(deadline=time.monotonic() + 2)
+    state = observed["state"]
+    kernel = "unknown"
+    if config.mode == "observe" and state == "absent":
+        kernel = "observing"
+    elif config.mode == "enforce" and state == "active":
+        kernel = "enforcing"
+    elif observed["table_present"] is not None and state in ("absent", "degraded"):
+        kernel = "degraded"
+    sources = observed.get("log_sources")
+    logs = "disabled" if not config.sources else "unknown"
+    if config.sources and isinstance(sources, dict) and sources.keys() == {source.name for source in config.sources}:
+        states = {source["state"] for source in sources.values()}
+        if states.intersection(("unavailable", "rotation_stalled", "silent")):
+            logs = "degraded"
+        elif states == {"reading"}:
+            logs = "healthy"
+    feeds = {}
+    for name, path in zip(watchdog.FEED_NAMES, config.reputation_paths, strict=True):
+        if path is not None:
+            try:
+                info = path.lstat()
+                valid = stat.S_ISREG(info.st_mode) and info.st_size and 0 <= now - int(info.st_mtime) < 2**53
+                feeds[name] = now - int(info.st_mtime) if valid else None
+            except OSError:
+                feeds[name] = None
+    return {"firewall": kernel, "logs": logs, "engine": observed.get("policy_engine", {}).get("state", "unknown"),
+            "publish_lock": lock, "feed_file_age_seconds": feeds}
+
+
 def watchdog_report(args):
     if (args.journal or args.snapshot) and not args.state:
         raise ValueError("watchdog journal and snapshot options require a persistent state file")
@@ -4606,10 +4637,6 @@ def watchdog_report(args):
     desired = watchdog.desired_endpoints(args.desired)
     observed, health = watchdog_inventory(args.docker_socket)
     report = watchdog.compare(desired, observed, health, int(time.time()))
-    if args.state:
-        if args.state.resolve() == args.desired.resolve() or args.state.resolve() == Path(args.config).resolve():
-            raise ValueError("use a separate watchdog state path")
-        report["events"] = watchdog.record(args.state, desired, observed, report, snapshot=args.snapshot)
     if args.verify_firewall:
         try:
             config = Config(args.config)
@@ -4623,13 +4650,23 @@ def watchdog_report(args):
                 if row["kind"] == "docker":
                     item = Listener(row["protocol"], row["port"], row["bind"], "", row["target_port"])
                     row["publication_approval"] = publication_approval(config, item)
+            report["health"] = watchdog_core_health(config, lock, report["observed_at"])
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             report["publish_lock"] = {"state": "unknown"}
+            report["health"] = {**dict.fromkeys(watchdog.HEALTH_STATES, "unknown"), "feed_file_age_seconds": {}}
+    if args.state:
+        if args.state.resolve() == args.desired.resolve() or args.state.resolve() == Path(args.config).resolve():
+            raise ValueError("use a separate watchdog state path")
+        report["events"] = watchdog.record(args.state, desired, observed, report, snapshot=args.snapshot)
     if args.journal:
         audit = Audit({}, component="watchdog")
         if report.get("health_changed"):
             audit.emit("watchdog_observation_health", 4 if report["state"] == "unknown" else 6,
                        **report["sources"])
+        if report.get("core_health_changed"):
+            core = report["health"]
+            warning = core["firewall"] in ("unknown", "degraded") or core["logs"] == "degraded"
+            audit.emit("watchdog_core_health", 4 if warning else 6, **core)
         if report.get("tracking") == "partial":
             audit.emit("watchdog_tracking_limit", 4)
         for event in report["events"]:

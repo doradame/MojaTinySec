@@ -1027,6 +1027,8 @@ def dashboard(data, now):
         seen = summary["observed_at"]
         health = ", ".join(f"{source}: {status}" for source, status in summary["sources"].items())
         status = "Stale" if seen < now - watchdog.SUMMARY_TTL else summary["state"].capitalize()
+        if status != "Stale" and (core := summary.get("health")):
+            health += f'; Firewall: {core["firewall"]}; Logs: {core["logs"]}; Engine: {core["engine"]}'
         findings = []
         for item in summary["findings"]:
             mapping = f' → {item["target_port"]}' if item["kind"] == "docker" else ""

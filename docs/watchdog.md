@@ -27,6 +27,8 @@ The second command uses the selected operator's existing Docker and nftables acc
 
 The report labels each source `complete`, `partial`, `unavailable`, or `disabled`. A partial inventory can show a positively observed binding. An expected binding is marked missing only when its source is complete. Compare separate runs before approving a baseline change.
 
+`--verify-firewall` also reports aggregate firewall, policy-engine and log-source health. It reports the age of each configured reputation file with a usable modification time. File age helps diagnose updates. Feed expiry and enforcement are tracked by the existing feed and firewall checks. Fleet receives aggregate states and file ages without log or feed paths. The Watchdog journal emits a health event on state changes or when a configured file becomes unavailable.
+
 ## Schedule local observation
 
 For native host exposure, opt in to the installed timer after verifying the baseline with the one-shot command.

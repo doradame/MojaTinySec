@@ -97,6 +97,22 @@ class WatchdogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "private write"):
             watch.read_summary(snapshot)
 
+    def test_core_health_changes_are_separate_from_exposure_and_feed_age(self):
+        snapshot = self.directory / "snapshot.json"
+        health = {"firewall": "unknown", "logs": "degraded", "engine": "connected",
+                  "publish_lock": "unknown", "feed_file_age_seconds": {"reportedip": 10, "crowdsec": None}}
+        for sample in (40, 70):
+            report = dict(watch.compare(set(), set(), self.health, 1000 + sample), health=health)
+            with patch.object(watch.time, "monotonic_ns", return_value=sample * watch.SECOND_NS):
+                watch.record(self.state, set(), set(), report, snapshot=snapshot)
+            self.assertEqual(report["core_health_changed"], sample == 40)
+            self.assertEqual(watch.read_summary(snapshot)["health"], health)
+            health["feed_file_age_seconds"]["reportedip"] += 30
+        summary = watch.read_summary(snapshot)
+        summary["health"]["feed_file_age_seconds"]["reportedip"] = "/private/path"
+        with self.assertRaisesRegex(ValueError, "feed file ages"):
+            watch.validate_summary(summary)
+
     def test_one_shot_cli_treats_permission_failure_as_unknown(self):
         v4 = "tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*\n"
         with (patch.object(sys, "argv", ["mojatinysec", "watchdog", "--desired", str(self.desired)]),

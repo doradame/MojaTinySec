@@ -26,6 +26,13 @@ MAX_SUMMARY_FINDINGS = 24
 SUMMARY_TTL = 180
 SOURCES = ("host_ipv4", "host_ipv6", "docker")
 SOURCE_STATES = ("complete", "partial", "unavailable", "disabled")
+HEALTH_STATES = {
+    "firewall": ("enforcing", "observing", "degraded", "unknown"),
+    "logs": ("healthy", "degraded", "disabled", "unknown"),
+    "engine": ("connected", "disconnected", "unknown"),
+    "publish_lock": ("verified", "drift", "not_configured", "unknown"),
+}
+FEED_NAMES = ("reputation", "reportedip", "spamhaus_drop", "crowdsec")
 SECOND_NS = 1_000_000_000
 SAMPLE_GAP_NS = 180 * SECOND_NS
 BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
@@ -178,7 +185,7 @@ def load_tracks(path, revision_id):
         health = state.get("sources", {})
         if not isinstance(health, dict):
             raise ValueError
-        return sampled_at, boot, tracks, health
+        return sampled_at, boot, tracks, {"sources": health, "core": state.get("core_health")}
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         raise ValueError("invalid watchdog state") from error
 
@@ -240,9 +247,15 @@ def record(path, desired, observed, report, *, snapshot=None):
         tracks, changes, saturated = reconcile(
             previous, gap is not None and gap <= SAMPLE_GAP_NS, desired, observed, report["sources"]
         )
-        report["health_changed"] = health != report["sources"]
+        report["health_changed"] = health.get("sources") != report["sources"]
         payload = {"sampled_ns": sampled_ns, "boot": boot, "revision": revision_id, "sources": report["sources"],
                    "tracks": [[label, item.report(), *track] for (label, item), track in tracks.items()]}
+        core = report.get("health")
+        if core is not None:
+            current = {name: core[name] for name in HEALTH_STATES}
+            current["feed_files"] = {name: age is not None for name, age in core["feed_file_age_seconds"].items()}
+            report["core_health_changed"] = health.get("core") != current
+            payload["core_health"] = current
         if snapshot is not None:
             try:
                 read_summary(snapshot)
@@ -251,7 +264,7 @@ def record(path, desired, observed, report, *, snapshot=None):
         write_document(path, payload)
         if snapshot is not None:
             active = sorted(key for key, (enabled, _) in tracks.items() if enabled)
-            write_document(snapshot, {
+            summary = {
                 "observed_at": report["observed_at"], "desired_revision": revision_id,
                 "sources": report["sources"], "state": report["state"],
                 "confirmed": len(active), "tracking_partial": saturated,
@@ -261,7 +274,10 @@ def record(path, desired, observed, report, *, snapshot=None):
                      **item.report()}
                     for label, item in active[:MAX_SUMMARY_FINDINGS]
                 ],
-            })
+            }
+            if core is not None:
+                summary["health"] = core
+            write_document(snapshot, summary)
     if saturated:
         report["tracking"] = "partial"
     return [{"finding": label, "target": item.report(), "transition": transition,
@@ -289,7 +305,7 @@ def write_document(path, payload, mode=0o600):
 
 def validate_summary(raw):
     fields = {"observed_at", "desired_revision", "sources", "state", "confirmed", "tracking_partial", "findings"}
-    if not isinstance(raw, dict) or raw.keys() != fields:
+    if not isinstance(raw, dict) or raw.keys() - {"health"} != fields:
         raise ValueError("invalid exposure summary")
     timestamp, revision_id = raw["observed_at"], raw["desired_revision"]
     if (type(timestamp) is not int or not 1 <= timestamp < 2**53
@@ -319,7 +335,19 @@ def validate_summary(raw):
             raise ValueError("invalid or duplicate exposure finding")
         seen.add((label, item))
         normalized.append({"finding": label, "current": entry["current"], **item.report()})
+    if "health" in raw:
+        validate_core_health(raw["health"])
     return {**raw, "findings": normalized}
+
+
+def validate_core_health(raw):
+    if (not isinstance(raw, dict) or raw.keys() != set(HEALTH_STATES) | {"feed_file_age_seconds"}
+            or any(raw[name] not in allowed for name, allowed in HEALTH_STATES.items())):
+        raise ValueError("invalid watchdog core health")
+    feeds = raw["feed_file_age_seconds"]
+    if (not isinstance(feeds, dict) or feeds.keys() - set(FEED_NAMES)
+            or any(value is not None and (type(value) is not int or not 0 <= value < 2**53) for value in feeds.values())):
+        raise ValueError("invalid watchdog feed file ages")
 
 
 def confirmed_exposures(summary):
