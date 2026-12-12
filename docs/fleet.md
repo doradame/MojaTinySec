@@ -8,6 +8,12 @@ An enrolled probe can report its locally configured [temporary HTTP guards](http
 
 Heartbeat history keeps one sample per probe per five-minute interval, with the most recently reported mode and applied count in that interval. Blank intervals indicate that the coordinator received no heartbeat. The history includes expired quarantines, manual releases, and withdrawals after a probe is revoked. During probe sync, SQLite prunes samples and quarantines older than seven days and caps the quarantine history at 8,192 records. The dashboard displays the latest 100 ended quarantines for the selected range. On upgrade, the coordinator adds the history tables to the existing database and imports the leases still stored there. Heartbeat history starts with the first sync after upgrade.
 
+## Local ban history
+
+Set `"report_local_bans": true` in the probe's `fleet` configuration to report successful direct-ingress rule bans on public client addresses. Upgrade the coordinator and each reporting probe. In **Local ban history**, select **24 hours** or **7 days** to see when each reporting probe applied a ban, its log source, rule and client IP. Reporting is independent of voting permission, the vote rule list and quarantine quorum. Trial bans, observe-mode decisions and feed matches are excluded.
+
+The coordinator stores up to 8,192 events for seven days and displays the newest 100 in the selected range. Collection starts when enabled. Each probe buffers up to 512 entries in memory, sends batches after capability negotiation and retries until the coordinator acknowledges the batch. Restarting the probe loses unsent events. A full buffer drops new reports and increments the source's `local_ban_history_queue_full` counter.
+
 ## Versions and monitoring inventory
 
 The dashboard identifies the running coordinator and each reporting probe by MojaTinySec version and build fingerprint. Use `mojatinysec --version` on a host to identify the installed executable. The build suffix comes from the packaged Python files and changes when their contents change. Fleet protocol versions identify the wire format independently of the software build.

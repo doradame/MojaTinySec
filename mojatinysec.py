@@ -407,10 +407,13 @@ class Config:
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
-        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof")
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof report_local_bans")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
+        self.fleet_report_local_bans = options.get("report_local_bans", False)
+        if type(self.fleet_report_local_bans) is not bool:
+            raise ValueError("fleet.report_local_bans must be boolean")
         self.fleet_reportedip = options.get("reportedip", False)
         limits = settings(options.get("limits", {}), " ".join(fleet.LIMITS))
         self.fleet_limits = {name: integer(value, *fleet.LIMITS[name][1:]) for name, value in limits.items()}
@@ -3002,6 +3005,8 @@ class Runtime:
 
     def switch(self, config, data, versions):
         fleet_changed = config.fleet_snapshot_settings != self.config.fleet_snapshot_settings
+        if self.fleet_probe and self.config.fleet_report_local_bans and not config.fleet_report_local_bans:
+            self.fleet_probe.clear_local_bans()
         if fleet_changed:
             if self.fleet_probe:
                 self.fleet_probe.close(reason="configuration_changed")
@@ -3382,6 +3387,9 @@ class Runtime:
                 source, event, rule, _ = self.pop_pending((trial, target))
                 emit_decision(self.audit, "ban", source, event, rule, ingress=source.ingress,
                               expires_at=expiry, trial=trial)
+                if (not trial and self.fleet_probe and self.config.fleet_report_local_bans
+                        and not self.fleet_probe.local_ban(event.client, source.name, rule.name, int(now))):
+                    self.counts[(source.name, "local_ban_history_queue_full")] += 1
                 self.remember(("direct", target), monotonic + max(0, expiry - now))
 
     def install_bans(self, rows, now):

@@ -8,6 +8,7 @@ import hmac
 import html
 import io
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -68,6 +69,8 @@ SYNC_INTERVAL = 5
 ONLINE_AGE = 30
 HEARTBEAT_BUCKET = 300
 HISTORY_SECONDS = 7 * 86400
+MAX_LOCAL_BAN_HISTORY = 8192
+LOCAL_BAN_BATCH = 16
 MAX_QUARANTINE_HISTORY = 8192
 LIMITS = {
     "max_quarantines": (MAX_LEASES, 1, MAX_LEASES),
@@ -82,11 +85,13 @@ PROBE_INFO = "probe-info-v1"
 HTTP_GUARDS = "http-guards-v1"
 SIGNAL_ACK = "signal-ack-v1"
 QUORUM_PROOF = "quorum-proof-v1"
-CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK, QUORUM_PROOF)
+LOCAL_BANS = "local-ban-history-v1"
+CAPABILITIES = (LOCAL_BANS, "quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK, QUORUM_PROOF)
 CAPABILITY_LABELS = {
     "quarantines-v1": "Fleet quarantines",
     "signals-v1": "Rule votes",
     "reportedip-v1": "ReportedIP snapshots",
+    LOCAL_BANS: "Local ban history",
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
     SIGNAL_ACK: "Signal acknowledgments",
@@ -423,6 +428,9 @@ HISTORY_SCHEMA = (
 
 
 def ensure_history(db):
+    db.execute("CREATE TABLE IF NOT EXISTS local_ban_history (probe TEXT NOT NULL, seen INTEGER NOT NULL, "
+               "ip TEXT NOT NULL, source TEXT NOT NULL, rule TEXT NOT NULL, "
+               "PRIMARY KEY (seen,probe,ip,source,rule)) WITHOUT ROWID")
     db.execute("CREATE TABLE IF NOT EXISTS http_guard_reports (probe TEXT PRIMARY KEY, guards TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS probe_info_reports (probe TEXT PRIMARY KEY, info TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS probe_vote_blocks (probe TEXT PRIMARY KEY)")
@@ -605,7 +613,7 @@ def release(path, ip, now=None):
 
 
 def validated_sync(payload, now):
-    if (not isinstance(payload, dict) or set(payload) - {"http_guards", "probe_info", "quorum_proof", "vote_signatures"} != {
+    if (not isinstance(payload, dict) or set(payload) - {"local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures"} != {
             "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
@@ -672,8 +680,26 @@ def sync(path, node_token, payload, now):
     with database(path) as db:
         authorized_probe(db, digest)
         events, guards, info = validated_sync(payload, now)
+        reports = payload.get("local_bans", [])
+        if not isinstance(reports, list) or len(reports) > LOCAL_BAN_BATCH:
+            raise ValueError("invalid local ban batch")
+        local_bans = []
+        for entry in reports:
+            if (not isinstance(entry, dict) or set(entry) != {"ip", "rule", "source", "stamp"}
+                    or type(entry["stamp"]) is not int or entry["stamp"] > now + 30):
+                raise ValueError("invalid local ban event")
+            if entry["stamp"] >= now - HISTORY_SECONDS:
+                local_bans.append((entry["stamp"], public_ip(entry["ip"]), name(entry["source"]), name(entry["rule"])))
         db.execute("BEGIN IMMEDIATE")
         probe = authorized_probe(db, digest)
+        db.execute("DELETE FROM local_ban_history WHERE seen<?", (now - HISTORY_SECONDS,))
+        if local_bans:
+            db.executemany("INSERT OR IGNORE INTO local_ban_history (probe,seen,ip,source,rule) VALUES (?,?,?,?,?)",
+                           ((probe, *entry) for entry in local_bans))
+            db.execute("DELETE FROM local_ban_history WHERE (seen,probe,ip,source,rule) <="
+                       "(SELECT seen,probe,ip,source,rule FROM local_ban_history "
+                       "ORDER BY seen DESC,probe DESC,ip DESC,source DESC,rule DESC LIMIT 1 OFFSET ?)",
+                       (MAX_LOCAL_BAN_HISTORY,))
         if events:
             if db.execute("SELECT 1 FROM probe_vote_blocks WHERE probe=?", (probe,)).fetchone():
                 events = []
@@ -773,6 +799,9 @@ def dashboard_data(path, now, days=1):
             "FROM quarantine_history WHERE (ended IS NOT NULL OR expires<=?) AND expires>=? AND "
             "COALESCE(ended,expires)>=? ORDER BY finished DESC,id DESC LIMIT 100",
             (now, now - HISTORY_SECONDS, first))]
+        local_bans = [dict(row) for row in db.execute(
+            "SELECT seen,probe,ip,source,rule FROM local_ban_history WHERE seen BETWEEN ? AND ? "
+            "ORDER BY seen DESC,probe DESC,ip DESC,source DESC,rule DESC LIMIT 100", (now - days * 86400, now))]
         guard_reports = db.execute(
             "SELECT probe,seen,guards FROM http_guard_reports JOIN probes ON probe=name "
             "WHERE revoked=0 ORDER BY probe").fetchall()
@@ -781,7 +810,7 @@ def dashboard_data(path, now, days=1):
     guards = [(row["probe"], row["seen"], guard) for row in guard_reports for guard in json.loads(row["guards"])]
     return {"probes": probes, "leases": active, "signals": signals, "total": total, "days": days,
             "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived,
-            "http_guards": guards, **meta}
+            "http_guards": guards, "local_bans": local_bans, **meta}
 
 
 def dashboard(data, now):
@@ -869,6 +898,9 @@ def dashboard(data, now):
                      guards, "No HTTP guard configuration reported by probes.")
     content += table("Active quarantines", ("Address", "Confirmed by", "Started UTC", "Expires UTC"),
                      leases, "No active quarantines.")
+    content += table("Local ban history", ("Applied UTC", "Probe", "Client address", "Log source", "Local rule"),
+                     [(clock(row["seen"]), esc(row["probe"]), address_cell(row), esc(row["source"]), esc(row["rule"]))
+                      for row in data["local_bans"]], "No local bans reported in this period.")
     content += table("Recent probe signals", ("Time UTC", "Probe", "Address", "Local rule"),
                      signals, "No probe signals in the last hour.")
     content += table("Quarantine history", ("Address", "Outcome", "Started UTC", "Ended UTC", "Confirmed by"),
@@ -1296,6 +1328,8 @@ class Handler(BaseHTTPRequestHandler):
                 answer = {"server_time": now, "leases": leases, "coordinator": identity(),
                           "signal_ack": signal_receipt(payload["signals"]),
                           **self.server.reportedip(payload["feed_version"])}
+                if "local_bans" in payload:
+                    answer["local_bans_ack"] = signal_receipt(payload["local_bans"])
                 if payload.get("quorum_proof"):
                     answer["quorum_proof"] = True
                 # The existing receipt protocol lets signing probes retry until the clocks agree.
@@ -1513,6 +1547,7 @@ class Probe:
         self.vote_signature_ack_required = False
         self.retry_extensions_at = 0
         self.legacy_guards = True
+        self.local_bans = deque()
         self.inbox = deque()
         self.pending = []
         self.signal_lock = Lock()
@@ -1555,6 +1590,21 @@ class Probe:
             queued -= len(self.inbox)
             unconfirmed -= len(self.pending)
         self.report_discarded(queued, unconfirmed, "vote_rules_changed")
+
+    def clear_local_bans(self):
+        with self.signal_lock:
+            self.local_bans.clear()
+
+    def local_ban(self, ip, source, rule, stamp):
+        try:
+            address = public_ip(str(ip))
+        except ValueError:
+            return True
+        with self.signal_lock:
+            if len(self.local_bans) >= MAX_QUEUED_SIGNALS:
+                return False
+            self.local_bans.append({"ip": address, "source": source, "rule": rule, "stamp": stamp})
+        return True
 
     def signal(self, ip, rule, stamp):
         try:
@@ -1610,6 +1660,15 @@ class Probe:
                     extensions["vote_signatures"] = self.quorum_proof.sign(base["signals"])
         elif self.coordinator_seen and self.coordinator is None and self.legacy_guards and guards is not None:
             extensions["http_guards"] = guards
+        ban_batch = []
+        if (self.coordinator and self.coordinator["protocol"] == PROTOCOL
+                and LOCAL_BANS in self.coordinator["capabilities"] and time.monotonic() >= self.retry_extensions_at):
+            with self.signal_lock:
+                ban_batch = list(itertools.islice(self.local_bans, LOCAL_BAN_BATCH))
+            if ban_batch:
+                extensions["local_bans"] = ban_batch
+                if len(json.dumps(base | extensions, separators=(",", ":")).encode()) > MAX_REQUEST:
+                    del extensions["local_bans"]
         signatures = extensions.get("vote_signatures")
         if signatures:
             self.vote_signature_ack_required = True
@@ -1625,8 +1684,15 @@ class Probe:
                 self.legacy_guards = False
             self.audit.emit("fleet_optional_sync_rejected", 4, extensions=sorted(extensions))
             signatures = None
+            ban_batch = []
         if not isinstance(response, dict):
             raise ValueError("invalid Fleet Guard sync response")
+        if ban_batch and "local_bans" in extensions and response.get("local_bans_ack") == signal_receipt(ban_batch):
+            with self.signal_lock:
+                for entry in ban_batch:
+                    if not self.local_bans or self.local_bans[0] is not entry:
+                        break
+                    self.local_bans.popleft()
         signatures_confirmed = bool(signatures and response.get("vote_signatures_ack") == signal_receipt(signatures))
         coordinator = peer_identity(response["coordinator"]) if "coordinator" in response else None
         reports_ack = (coordinator is not None and coordinator["protocol"] == PROTOCOL
