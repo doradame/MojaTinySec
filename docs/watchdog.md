@@ -178,6 +178,8 @@ A root operator can opt into `watchdog-ban-ip` per response target by setting `"
 
 ## Isolated pilot and rollback
 
+See the [validation report](watchdog-validation.md) for the tested kernel paths, mixed versions and laboratory measurements.
+
 Start with Observe and confirm that expected service bindings match before starting Shadow. Use a disposable service for the first hold. Verify reachability from the isolated client namespace, including the management port, an allowlisted client, an established TCP connection and the other address family. Test expiry while Fleet is offline and inspect both journals after reconnecting.
 
 Keep the response signer separate from Fleet, MCP and the model. The MCP client reads a bounded file. The model receives only structured evidence and emits suggestions. A coordinator administrator can delay or discard a signed approval. A stolen signer can request only grants present locally, subject to complete recent evidence, exact scope and node budgets. Root on the probe retains control of all of these paths.
