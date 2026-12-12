@@ -236,6 +236,11 @@ def record(path, desired, observed, report, *, snapshot=None):
         report["health_changed"] = health != report["sources"]
         payload = {"sampled_ns": sampled_ns, "boot": boot, "revision": revision_id, "sources": report["sources"],
                    "tracks": [[label, item.report(), *track] for (label, item), track in tracks.items()]}
+        if snapshot is not None:
+            try:
+                read_summary(snapshot)
+            except FileNotFoundError:
+                pass
         write_document(path, payload)
         if snapshot is not None:
             active = sorted(key for key, (enabled, _) in tracks.items() if enabled)
@@ -252,12 +257,13 @@ def record(path, desired, observed, report, *, snapshot=None):
             for label, item, transition in changes]
 
 
-def write_document(path, payload):
+def write_document(path, payload, mode=0o600):
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
         try:
             json.dump(payload, file, separators=(",", ":"))
             file.flush()
+            os.fchmod(file.fileno(), mode)
             os.fsync(file.fileno())
             os.replace(temporary, path)
             directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)

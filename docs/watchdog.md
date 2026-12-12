@@ -56,3 +56,16 @@ Upgrade the coordinator first. Install the same build on reporting probes before
 A probe reads the file using its existing service identity. On a host with process isolation, set a local drop-in for the observer to use the reporting `mojatinysec-engine` account with `DynamicUser=no` and `User=mojatinysec-engine`. Stop the observer before changing its service identity and check its state directory and read access on the first run. For a manually scheduled observer, use `--state` and `--snapshot` with separate files in the same private directory. Keep both paths protected from untrusted writers.
 
 On **Exposure watchdog**, check the observation timestamp and each source independently of the probe heartbeat. Reports older than three minutes appear as stale. Reports are capability-negotiated and acknowledged independently of votes and quarantine decisions. Remove the optional `fleet.watchdog_snapshot` setting before rolling back a probe to a version that predates it.
+
+## Connect a read-only MCP client
+
+Export a redacted view on the coordinator before starting the local MCP client. Use an operator-owned directory whose group contains the intended readers. A setgid directory with mode `2750` keeps new exports in that group. The view file is written with mode `0640`.
+
+```sh
+mojatinysec fleet --state /path/to/fleet.sqlite3 watchdog-export --output /path/to/views/exposure.json
+mojatinysec watchdog-mcp --view /path/to/views/exposure.json
+```
+
+Set the second command and its arguments in the client's local MCP configuration. The server uses stdio and reads only the redacted view. Its tools list probes and retrieve one probe's exposure findings. The view carries the Fleet heartbeat separately from exposure freshness. If the view export itself becomes stale, the tools report unknown connectivity and exposure. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
+
+For automatic refresh, add `--watchdog-view /path/to/views/exposure.json` after `fleet serve` in the coordinator's command. Give the coordinator write access to the view directory only, and the MCP client read access to that directory. A service sandbox or Compose profile must explicitly mount the selected view directory. The background exporter refreshes roughly every 15 seconds. Check `fleet_watchdog_view_unavailable` in the coordinator journal if this stops. Operators can also schedule the one-shot export with their existing service identity.

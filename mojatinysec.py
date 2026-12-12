@@ -39,6 +39,7 @@ from itertools import dropwhile
 from pathlib import Path
 from queue import Empty, Full, Queue
 from tempfile import NamedTemporaryFile, TemporaryFile
+from threading import Event as ThreadEvent
 from threading import Lock, Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
@@ -47,6 +48,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
+import mojatinysec_mcp as mcp
 import mojatinysec_watchdog as watchdog
 from mojatinysec_files import feed_file, feed_permission_findings, inherit_feed_access, set_owner
 
@@ -4952,6 +4954,9 @@ def audit_test_argument(commands):
 
 def fleet_command(args, audit):
     state = args.state
+    if args.fleet_action == "watchdog-export":
+        fleet.export_exposure_view(state, args.output)
+        return 0
     if args.fleet_action == "join":
         return fleet_join(Path(args.config).absolute(), args)
     if args.fleet_action == "vote-keygen":
@@ -4971,18 +4976,26 @@ def fleet_command(args, audit):
             print("Dashboard username: admin")
             print(f"Dashboard password: {password}")
     elif args.fleet_action == "serve":
+        reportedip = args.reportedip or os.environ.get("FLEET_REPORTEDIP") == "1"
+        export_stop = ThreadEvent()
+
         def ready():
-            Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
+            if reportedip:
+                Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
+            if args.watchdog_view:
+                Thread(target=fleet.exposure_view_worker, args=(state, args.watchdog_view, audit, export_stop),
+                       name="fleet-watchdog-view", daemon=True).start()
 
         def terminate(_signum, _frame):
             raise SystemExit(0)
 
-        on_ready = ready if args.reportedip or os.environ.get("FLEET_REPORTEDIP") == "1" else None
+        on_ready = ready if reportedip or args.watchdog_view else None
         previous_handler = signal.signal(signal.SIGTERM, terminate)
         try:
             fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
                         dashboard_auth=args.dashboard_auth, emit=audit.emit, trusted_edge_peer=args.trusted_edge_peer)
         finally:
+            export_stop.set()
             signal.signal(signal.SIGTERM, previous_handler)
     elif args.fleet_action == "audit-test":
         return audit_test(audit, args.verification_id)
@@ -5018,6 +5031,8 @@ def fleet_arguments(commands):
     command.add_argument("--audit-config", type=absolute, help="private audit JSON (default: audit.json beside the database)")
     actions = command.add_subparsers(dest="fleet_action", required=True)
     audit_test_argument(actions)
+    exporter = actions.add_parser("watchdog-export", help="export a redacted read-only Fleet view")
+    exporter.add_argument("--output", type=absolute, required=True, help="output path in a private operator directory")
     actions.add_parser("vote-keygen", help="create a private vote key and print its public key").add_argument(
         "key_file", type=absolute)
     initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
@@ -5032,6 +5047,7 @@ def fleet_arguments(commands):
     serve.add_argument("--tls-cert", type=absolute, help="certificate chain in PEM format")
     serve.add_argument("--tls-key", type=absolute, help="certificate private key in PEM format")
     serve.add_argument("--reportedip", action="store_true", help="refresh the public ReportedIP snapshot daily")
+    serve.add_argument("--watchdog-view", type=absolute, help="optionally refresh a redacted local MCP view")
     serve.add_argument("--trusted-edge-peer", action="store_true",
                        help="use the source address overwritten by the trusted loopback Authelia gateway")
     for command in (initialize, serve):
@@ -5436,6 +5452,8 @@ def main():
     publications_cmd = commands.add_parser("publications", help="compare Docker mappings with the configured allowlist")
     publications_cmd.add_argument("--docker-socket", type=absolute, default=Path("/var/run/docker.sock"),
                                   help="local Docker Unix socket")
+    mcp_cmd = commands.add_parser("watchdog-mcp", help="serve a read-only Fleet exposure view over MCP stdio")
+    mcp_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by fleet watchdog-export")
     watchdog_cmd = commands.add_parser("watchdog", help="compare local exposure with an operator-approved baseline")
     watchdog_cmd.add_argument("--desired", type=absolute, default=CONFIG_PATH.with_name("watchdog.json"),
                              help="operator-approved desired exposure JSON")
@@ -5454,7 +5472,7 @@ def main():
         if args.command == "tls-check":
             return tls_check_command(args)
         if args.command == "fleet":
-            if args.fleet_action not in ("join", "vote-keygen"):
+            if args.fleet_action not in ("join", "vote-keygen", "watchdog-export"):
                 audit = fleet_audit(args)
             return fleet_command(args, audit)
         if args.command == "http-guard":
@@ -5464,6 +5482,8 @@ def main():
                          args.proposal, args.publish_lock)
         if args.command == "watchdog":
             return watchdog_report(args)
+        if args.command == "watchdog-mcp":
+            return mcp.serve(args.view, sys.stdin.buffer, sys.stdout, fleet.VERSION)
         if args.command == "status":
             if args.full:
                 if firewall_exists():

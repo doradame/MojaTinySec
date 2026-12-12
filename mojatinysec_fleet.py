@@ -32,6 +32,7 @@ from threading import BoundedSemaphore, Event, Lock, Thread
 from urllib.parse import urlsplit
 
 import mojatinysec_http as http_guard
+import mojatinysec_mcp as mcp
 import mojatinysec_watchdog as watchdog
 
 STATE = Path("/var/lib/mojatinysec-fleet/fleet.sqlite3")
@@ -116,7 +117,7 @@ def build_version():
         entry = folder / "mojatinysec"
     build = hashlib.sha256()
     for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
-                 folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py"):
+                 folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
     return "0.2.1-rc.1+" + build.hexdigest()[:12]
 
@@ -783,6 +784,45 @@ def sync(path, node_token, payload, now):
 
 def audit(event, **fields):
     print(json.dumps({"event": event, "timestamp": time.time(), **fields}), flush=True)
+
+
+def exposure_view(path, now):
+    with database(path) as db:
+        probes = [{"probe": row["name"], "last_sync": row["seen"],
+                   "summary": json.loads(row["summary"]) if row["summary"] is not None else None}
+                  for row in db.execute("SELECT name, seen, summary FROM probes LEFT JOIN watchdog_reports "
+                                        "ON watchdog_reports.probe=name WHERE revoked=0 ORDER BY name LIMIT ?",
+                                        (MAX_PROBES,))]
+    return {"exported_at": now, "probes": probes}
+
+
+def export_exposure_view(state, output):
+    parent = output.parent.stat()
+    if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+        raise ValueError("Fleet exposure view needs an operator-owned directory without shared write access")
+    if output.resolve() == state.resolve():
+        raise ValueError("Fleet exposure view requires an output separate from the coordinator database")
+    try:
+        mcp.read_view(output)
+    except FileNotFoundError:
+        pass
+    watchdog.write_document(output, exposure_view(state, int(time.time())), mode=0o640)
+
+
+def exposure_view_worker(state, output, audit_log, stop):
+    healthy = True
+    while not stop.is_set():
+        try:
+            export_exposure_view(state, output)
+        except (OSError, ValueError, RecursionError, sqlite3.Error):
+            if healthy:
+                audit_log.emit("fleet_watchdog_view_unavailable", 4)
+            healthy = False
+        else:
+            if not healthy:
+                audit_log.emit("fleet_watchdog_view_restored")
+            healthy = True
+        stop.wait(15)
 
 
 def dashboard_data(path, now, days=1):
