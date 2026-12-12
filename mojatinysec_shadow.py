@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Event-driven, read-only Watchdog triage."""
 
-import hashlib
 import json
 import os
 import re
@@ -34,15 +33,9 @@ def eligible(view, now):
         # A degraded source cannot establish that a previous finding cleared.
         if all(state in ("complete", "disabled") for state in summary["sources"].values()):
             observed_probes.add(row["probe"])
-        for entry in summary["findings"]:
-            if entry["finding"] != "unexpected" or not entry["current"]:
-                continue
-            target = watchdog.endpoint(**{key: value for key, value in entry.items() if key not in ("finding", "current")})
-            if summary["sources"][target.source] != "complete":
-                continue
-            evidence = {"probe": row["probe"], "desired_revision": summary["desired_revision"], "target": target.report()}
-            encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
-            candidates[hashlib.sha256(encoded).hexdigest()] = evidence
+        for target in watchdog.confirmed_exposures(summary):
+            reference, evidence = watchdog.exposure_evidence(row["probe"], summary["desired_revision"], target)
+            candidates[reference] = evidence
     return candidates, observed_probes
 
 

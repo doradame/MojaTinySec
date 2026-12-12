@@ -997,6 +997,38 @@ class FleetTests(unittest.TestCase):
             probe.exchange(payload, None)
             self.assertNotIn("watchdog", request.call_args.args[2])
 
+    def test_watchdog_action_reaches_only_enrolled_opt_in_probe_with_a_bounded_receipt(self):
+        summary = self.exposure_summary()
+        endpoint, = fleet.watchdog.confirmed_exposures(summary)
+        evidence, _ = fleet.watchdog.exposure_evidence("alpha", summary["desired_revision"], endpoint)
+        action = {"action": "hold_port", "id": "1" * 32, "probe": "alpha", "target": "dev-app",
+                  "revision": "b" * 64, "evidence": evidence, "issued_at": self.now, "expires_at": self.now + 60,
+                  "signature": "a" * 128}
+        _, enrolled = self.enroll("alpha")
+        _, another = self.enroll("other")
+        payload = {"mode": "enforce", "signals": [], "applied": 0, "feed_version": None}
+        with fleet.Coordinator(0, self.state) as server:
+            self.sync_http(server, enrolled, dict(payload, watchdog=summary))
+            with self.assertRaisesRegex(ValueError, "matching the approval"):
+                fleet.schedule_watchdog_action(self.state, dict(action, evidence="c" * 64), self.now)
+            self.assertEqual(fleet.schedule_watchdog_action(self.state, action, self.now), "queued")
+            self.assertEqual(fleet.schedule_watchdog_action(self.state, action, self.now), "queued")
+            with self.assertRaisesRegex(ValueError, "budget"):
+                fleet.schedule_watchdog_action(self.state, dict(action, id="2" * 32), self.now)
+            opt_in = dict(payload, watchdog_action=True)
+            self.assertNotIn("watchdog_action", self.sync_http(server, enrolled, payload))
+            self.assertNotIn("watchdog_action", self.sync_http(server, another, opt_in))
+            self.assertEqual(self.sync_http(server, enrolled, opt_in)["watchdog_action"], action)
+            receipt = {"id": action["id"], "state": "applied"}
+            self.sync_http(server, another, dict(payload, watchdog_action=receipt))
+            self.assertEqual(fleet.watchdog_action_status(self.state, self.now)["state"], "queued")
+            self.sync_http(server, enrolled, dict(payload, watchdog_action=receipt))
+            self.assertEqual(fleet.watchdog_action_status(self.state, self.now)["state"], "applied")
+            self.assertEqual(fleet.watchdog_action_status(self.state, self.now + 60)["state"], "deadline_elapsed")
+            self.assertNotIn("watchdog_action", self.sync_http(server, enrolled, opt_in))
+            self.sync_http(server, enrolled, dict(payload, watchdog_action=dict(receipt, state="cancelled")))
+            self.assertEqual(fleet.watchdog_action_status(self.state, self.now)["state"], "cancelled")
+
     def test_local_bans_survive_vote_expiry_without_creating_votes(self):
         _, node = self.enroll("alpha")
         report = {"ip": "8.8.8.8", "stamp": self.now, "source": "edge", "rule": "login"}

@@ -47,7 +47,7 @@ The watchdog starts as a separate observer. It consumes local socket data and th
 
 The operator owns the desired state. The watchdog stores its revision with observations and reconciles transitions locally. It uses monotonic time for debounce and the kernel boot ID to identify a reboot. Scope, configured policy and observed bindings remain separate evidence. Docker inspection stays in the operator path until a narrower inventory source is available.
 
-The observation surface can be extended to Fleet without delegating host privileges. The coordinator and any future MCP client should receive only typed, bounded observations. Any later response path requires its own authorization and local scope.
+Fleet receives typed, bounded observations and exposes a separate file for the MCP reader. The firewall service accepts one typed response through the existing root-only control socket or the signed Fleet extension. Observe and Shadow work without either response path.
 
 ## Report a summary to Fleet
 
@@ -111,6 +111,40 @@ sudo mojatinysec watchdog-status
 sudo mojatinysec watchdog-cancel REQUEST_ID
 ```
 
-The first response profile permits one hold per host, with a fifteen-minute local cooldown and a duration between five seconds and five minutes. It narrows the drop to new connections on the selected ingress, destination address, protocol and original port. The kernel expires the port set even if the service or coordinator stops. An action receipt survives a firewall daemon restart. It is never replayed into the kernel. A timed policy trial and an active hold are mutually excluded.
+The first response profile permits one hold per host, with a fifteen-minute local cooldown and a duration between five seconds and five minutes. The rule matches one ingress, destination address, protocol and original port. It drops TCP connection attempts and UDP packets classified as new by conntrack. Established tracked flows and existing MojaTinySec source allowlists are exempt. The kernel expires the port set even if the service or coordinator stops. The receipt survives a firewall daemon restart. The runtime treats that receipt as history and leaves replay to the protocol's idempotent retry path. A timed policy trial and an active hold are mutually excluded.
 
 The receipt is reserved before attempting the nftables transaction. Retry the same request ID to retrieve its recorded result. If nftables confirmation is unavailable, inspect the receipt before issuing another command. The cooldown applies even to a reserved but interrupted request. Use the recorded request ID to cancel the hold locally.
+
+## Approve a Fleet hold
+
+Fleet can deliver an operator-signed hold using the probe's existing authenticated sync. Upgrade the coordinator and both probe components before adding the optional grant. On an administration workstation with Python cryptography installed, use `mojatinysec watchdog-keygen /path/to/private/action-key` to create a dedicated signer. Keep the private key on the workstation. The command prints only the public key.
+
+On the enrolled probe, add the following object under `watchdog_response.remote`.
+
+```json
+{"probe": "lab-node", "key": "PUBLIC_KEY_HEX", "targets": ["development"]}
+```
+
+For signed responses, `watchdog_response.snapshot` must point to a root-owned observation in a root-owned directory with no shared write access. Have the operator run the observer twice, or schedule a bounded root-owned observer job scoped to the required data. In installations with isolation, give Fleet a separate summary suitable for its unprivileged user. The Observer and the Fleet exporter can describe the same exposure while the firewall independently checks its trusted local copy.
+
+Use the response revision from `watchdog-preview` and the matching evidence identifier from Shadow. Obtain both before signing, so the approval can reach the probe before its absolute deadline.
+
+```sh
+mojatinysec watchdog-sign --key /path/to/private/action-key --probe lab-node \
+  --target development --revision POLICY_REVISION --evidence EVIDENCE_ID \
+  --seconds 60 --output /path/to/private/hold.json
+mojatinysec fleet --state /path/to/fleet.sqlite3 watchdog-schedule --file /path/to/private/hold.json
+mojatinysec fleet --state /path/to/fleet.sqlite3 watchdog-action-status
+```
+
+Fleet retains the latest signed request and its receipt. It schedules at most one action per fifteen minutes across the coordinator. The receiving firewall verifies the signature, local grant, policy revision, local evidence and assigned destination independently. Older nodes continue to use normal sync. The probe reserves its own budget before making any change. An applied receipt confirms the element in the kernel. A deadline without a fresh receipt is shown as `deadline_elapsed`. Clocks on the signing workstation, Fleet and the probe must agree during the approval window.
+
+Use `fleet watchdog-withdraw REQUEST_ID` to stop delivery of a queued approval. If delivery may have happened already, use `sudo mojatinysec watchdog-cancel REQUEST_ID` on the probe. This command works with Fleet offline and removes only the Watchdog hold. Remove `watchdog_response.remote` locally and restart the appropriate probe services to disable future remote holds. The installed policy is also checked immediately before applying an approval.
+
+## Isolated pilot and rollback
+
+Start with Observe and confirm that expected service bindings match before starting Shadow. Use a disposable service for the first hold. Verify reachability from the isolated client namespace, including the management port, an allowlisted client, an established TCP connection and the other address family. Test expiry while Fleet is offline and inspect both journals after reconnecting.
+
+Keep the response signer separate from Fleet, MCP and the model. The MCP client reads a bounded file. The model receives only structured evidence and emits suggestions. A coordinator administrator can delay or discard a signed approval. A stolen signer can request only grants present locally, subject to complete recent evidence, exact scope and node budgets. Root on the probe retains control of all of these paths.
+
+For rollback, record and cancel a current hold by ID. Stop and disable the observer timer. Remove the optional `watchdog_response` and `fleet.watchdog_snapshot` fields before installing older probe binaries. Remove the coordinator's optional `--watchdog-view` flag before downgrading it. Keep a normal Fleet database backup and restore the previous service configuration and signed release. Confirm that the normal firewall is loaded and that older and newer probes can still sync.

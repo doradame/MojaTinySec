@@ -2498,9 +2498,18 @@ def scope_report(config):
     return report
 
 
-def local_watchdog_gate():
+def watchdog_publish_lock_covers(config, target):
+    if (target.ingress != "docker" or not config.publish_lock or target.port in config.ports[target.protocol]
+            or not any(target.bridge.startswith(bridge[:-1]) if bridge.endswith("*") else target.bridge == bridge
+                       for bridge in config.publish_bridges)):
+        return False
+    return not running_publish_lock_issues(expected_rule_ids(config), time.monotonic() + 2)
+
+
+def local_watchdog_gate(config=None):
     directory = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/mojatinysec"))
-    return watchdog_response.LocalGate(directory / "watchdog-response.json", nft, local_addresses)
+    covered = None if config is None else lambda target: watchdog_publish_lock_covers(config, target)
+    return watchdog_response.LocalGate(directory / "watchdog-response.json", nft, local_addresses, covered)
 
 
 def active_report(config, expiry=None, fingerprint=None):
@@ -2775,6 +2784,8 @@ class Runtime:
         self.fleet_received = False
         self.fleet_applied = None
         self.fleet_retry_at = 0
+        self.watchdog_action_after = 0
+        self.watchdog_warn_at = 0
         self.rule_fingerprint = None
         self.rule_verification_retry_at = 0
         self.rule_check_error = None
@@ -2975,7 +2986,8 @@ class Runtime:
                                        fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
                                        inventory=fleet_inventory(self.config, self.trial), quorum_proof=proof,
                                        budget=budget, vote_guard=self.fleet_vote_guard,
-                                       watchdog_snapshot=self.config.fleet_watchdog_snapshot)
+                                       watchdog_snapshot=self.config.fleet_watchdog_snapshot,
+                                       watchdog_actions=self.watchdog_grant_enabled())
         self.fleet_probe.set_vote_policy(bool(self.trial), self.config.fleet_rules)
         self.fleet_probe.start()
 
@@ -2995,6 +3007,58 @@ class Runtime:
                 return
             snapshot = self.fleet_snapshot
         self.update_fleet(snapshot, monotonic)
+        self.sync_watchdog_actions(monotonic)
+
+    def watchdog_grant_enabled(self):
+        response = self.config.watchdog_response
+        return (self.config.mode == "enforce" and not self.trial
+                and response is not None and response.remote is not None)
+
+    def sync_watchdog_actions(self, monotonic):
+        probe = self.fleet_probe
+        if not probe.watchdog_actions or monotonic < self.watchdog_action_after:
+            return
+        self.watchdog_action_after = monotonic + fleet.SYNC_INTERVAL
+        if not self.watchdog_grant_enabled():
+            return
+        try:
+            request = probe.watchdog_action.get_nowait()
+        except Empty:
+            request = None
+        try:
+            result = self.fleet_watchdog_action(request)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+            if monotonic >= self.watchdog_warn_at:
+                self.watchdog_warn_at = monotonic + 60
+                self.audit.emit("watchdog_response_status_unavailable", 4, detail=error_text(error))
+            return
+        if ("id" in result and result.get("authority") == "fleet"
+                and (request is not None or probe.watchdog_receipt is None or probe.watchdog_receipt["id"] == result["id"])):
+            probe.watchdog_receipt = watchdog_response.transport_receipt(
+                {"id": result["id"], "state": result["state"]})
+
+    def fleet_watchdog_action(self, request):
+        gate = local_watchdog_gate(self.config)
+        if request is None:
+            return gate.status()
+        if not self.watchdog_grant_enabled():
+            raise ValueError("the local remote watchdog grant is inactive")
+        # A local edit is an immediate stop for remote requests, even before a daemon restart.
+        if Config(CONFIG_PATH).raw != self.config.raw:
+            raise ValueError("installed configuration changed before the watchdog action")
+        action = watchdog_response.action_fields(request)
+        try:
+            result = gate.hold_remote(self.config.watchdog_response, action, mode=self.config.mode, trial=bool(self.trial))
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+            failed = isinstance(error, (OSError, subprocess.SubprocessError))
+            result = {"id": action["id"], "state": "unverified" if failed else "rejected", "authority": "fleet"}
+            now = time.monotonic()
+            if now >= self.watchdog_warn_at:
+                self.watchdog_warn_at = now + 60
+                self.audit.emit("watchdog_response_decision", 4, **result, detail=error_text(error))
+        else:
+            self.audit.emit("watchdog_response_decision", **result, evidence=action["evidence"])
+        return result
 
     def update_fleet(self, snapshot, monotonic):
         snapshot_changed = snapshot != self.fleet_snapshot
@@ -3093,6 +3157,7 @@ class Runtime:
             self.fleet_probe.applied = 0
             self.fleet_probe.http_guards = config.fleet_http_guards
             self.fleet_probe.watchdog_snapshot = config.fleet_watchdog_snapshot
+            self.fleet_probe.watchdog_actions = self.watchdog_grant_enabled()
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
             self.fleet_probe.set_vote_policy(bool(self.trial), config.fleet_rules)
 
@@ -3143,7 +3208,7 @@ class Runtime:
         return self.finish_trial(action == "confirm", "operator")
 
     def watchdog_command(self, action, request):
-        gate = local_watchdog_gate()
+        gate = local_watchdog_gate(self.config)
         if action == "watchdog-status":
             settings(request, "action")
             return gate.status()
@@ -3251,6 +3316,7 @@ class Runtime:
         if self.fleet_probe:
             self.fleet_probe.inventory = fleet_inventory(self.config)
             self.fleet_probe.set_vote_policy(False, self.config.fleet_rules)
+            self.fleet_probe.watchdog_actions = self.watchdog_grant_enabled()
         self.recent.clear()
         self.pending.clear()
         self.pending_count.clear()
@@ -3718,6 +3784,9 @@ class FirewallRuntime(Runtime):
                 raise ValueError("Fleet enforcement is disabled")
             self.install_engine_fleet(request.get("leases"), request.get("reportedip"))
             return {}
+        if action == "watchdog-response":
+            settings(request, "action generation request")
+            return self.fleet_watchdog_action(request.get("request"))
         raise ValueError("unknown policy engine operation")
 
     def install_engine_bans(self, raw):
@@ -3832,6 +3901,9 @@ class RemoteRuntime(Runtime):
 
     def install_fleet(self, snapshot, now):
         self.firewall.request("fleet", generation=self.generation, leases=snapshot[0], reportedip=snapshot[1])
+
+    def fleet_watchdog_action(self, request):
+        return self.firewall.request("watchdog-response", generation=self.generation, request=request)
 
     def install_refreshed_policy(self, config, candidate):
         # The firewall service reads the local data independently.
@@ -4993,6 +5065,20 @@ def fleet_command(args, audit):
     if args.fleet_action == "watchdog-export":
         fleet.export_exposure_view(state, args.output)
         return 0
+    if args.fleet_action == "watchdog-schedule":
+        action = watchdog_response.action_fields(json.loads(fleet.read_secret(args.file, limit=2048)))
+        outcome = fleet.schedule_watchdog_action(state, action, int(time.time()))
+        audit.emit("fleet_watchdog_scheduled", state=outcome, **{key: action[key] for key in
+                   ("id", "probe", "target", "revision", "evidence", "expires_at")})
+        return 0
+    if args.fleet_action in ("watchdog-action-status", "watchdog-withdraw"):
+        withdraw = args.id if args.fleet_action == "watchdog-withdraw" else None
+        outcome = fleet.watchdog_action_status(state, int(time.time()), withdraw=withdraw)
+        if withdraw is not None:
+            audit.emit("fleet_watchdog_withdrawn", **outcome)
+        else:
+            print(json.dumps(outcome, indent=2))
+        return 0
     if args.fleet_action == "join":
         return fleet_join(Path(args.config).absolute(), args)
     if args.fleet_action == "vote-keygen":
@@ -5069,6 +5155,10 @@ def fleet_arguments(commands):
     audit_test_argument(actions)
     exporter = actions.add_parser("watchdog-export", help="export a redacted read-only Fleet view")
     exporter.add_argument("--output", type=absolute, required=True, help="output path in a private operator directory")
+    schedule = actions.add_parser("watchdog-schedule", help="queue one signed temporary hold for an enrolled probe")
+    schedule.add_argument("--file", type=absolute, required=True, help="private file from watchdog-sign")
+    actions.add_parser("watchdog-action-status", help="show the latest watchdog request and the probe's receipt")
+    actions.add_parser("watchdog-withdraw", help="stop delivery of one queued watchdog request").add_argument("id")
     actions.add_parser("vote-keygen", help="create a private vote key and print its public key").add_argument(
         "key_file", type=absolute)
     initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
@@ -5506,6 +5596,16 @@ def main():
     cancel_hold = commands.add_parser("watchdog-cancel", help="remove one locally tracked watchdog hold")
     cancel_hold.add_argument("id", help="the request ID returned with the hold")
     commands.add_parser("watchdog-status", help="report the last local hold and its verified status")
+    commands.add_parser("watchdog-keygen", help="create a dedicated offline action-signing key").add_argument(
+        "key_file", type=absolute)
+    sign_action = commands.add_parser("watchdog-sign", help="approve a short-lived Fleet hold with an offline key")
+    sign_action.add_argument("--key", type=absolute, required=True)
+    sign_action.add_argument("--probe", required=True, help="one enrolled probe name")
+    sign_action.add_argument("--target", required=True, help="one response target approved locally on that probe")
+    sign_action.add_argument("--revision", required=True, help="response policy revision returned by probe preview")
+    sign_action.add_argument("--evidence", required=True, help="confirmed exposure reference from Shadow")
+    sign_action.add_argument("--seconds", type=int, default=60, help="absolute lifetime from the time of signing")
+    sign_action.add_argument("--output", type=absolute, required=True, help="new private file for the signed action")
     watchdog_cmd = commands.add_parser("watchdog", help="compare local exposure with an operator-approved baseline")
     watchdog_cmd.add_argument("--desired", type=absolute, default=CONFIG_PATH.with_name("watchdog.json"),
                              help="operator-approved desired exposure JSON")
@@ -5524,7 +5624,7 @@ def main():
         if args.command == "tls-check":
             return tls_check_command(args)
         if args.command == "fleet":
-            if args.fleet_action not in ("join", "vote-keygen", "watchdog-export"):
+            if args.fleet_action not in ("join", "vote-keygen", "watchdog-export", "watchdog-action-status"):
                 audit = fleet_audit(args)
             return fleet_command(args, audit)
         if args.command == "http-guard":
@@ -5538,6 +5638,21 @@ def main():
             return mcp.serve(args.view, sys.stdin.buffer, sys.stdout, fleet.VERSION)
         if args.command == "watchdog-shadow":
             print(json.dumps(shadow.assess(args.view, args.state, args.model_socket, int(time.time()))))
+            return 0
+        if args.command == "watchdog-keygen":
+            print(fleet.generate_vote_key(args.key_file))
+            return 0
+        if args.command == "watchdog-sign":
+            now = int(time.time())
+            request = watchdog_response.action_fields({
+                "action": "hold_port", "id": fleet.secrets.token_hex(16), "probe": args.probe, "target": args.target,
+                "revision": args.revision, "evidence": args.evidence, "issued_at": now, "expires_at": now + args.seconds,
+            }, signed=False)
+            key = fleet.ed25519()[0].from_private_bytes(fleet.read_secret(args.key, limit=32))
+            request["signature"] = key.sign(watchdog_response.action_message(request)).hex()
+            with fleet.new_secret_output(args.output) as save:
+                save(json.dumps(request, separators=(",", ":")))
+            print(request["id"])
             return 0
         if args.command in ("watchdog-status", "watchdog-hold", "watchdog-cancel"):
             if Path(args.config) != CONFIG_PATH:

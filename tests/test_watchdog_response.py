@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -46,7 +47,8 @@ class ResponsePolicyTests(unittest.TestCase):
     def test_hold_transaction_limits_one_exact_path_and_expires_in_kernel(self):
         target = sec.Config(raw=self.config).watchdog_response.targets["dev-app"]
         script = response.hold_rules(target, 60)
-        self.assertIn('ct state new iifname "eth0" ip daddr 192.0.2.10 meta l4proto tcp th dport @held', script)
+        self.assertIn('ct state new iifname "eth0" ip daddr 192.0.2.10 meta l4proto tcp', script)
+        self.assertIn("tcp flags & (fin | syn | rst | ack) == syn th dport @held", script)
         self.assertIn("{ 5173 timeout 60s }", script)
         self.assertNotIn("flush ruleset", script)
         docker = response.parse_target(dict(self.target, ingress="docker", bridge="docker0", address="2001:db8::1"),
@@ -54,7 +56,8 @@ class ResponsePolicyTests(unittest.TestCase):
         script = response.hold_rules(docker, 60)
         self.assertIn("hook forward", script)
         self.assertIn('oifname "docker0" ct direction original ct status dnat', script)
-        self.assertIn("ct original ip6 daddr 2001:db8::1 meta l4proto tcp ct original proto-dst @held", script)
+        self.assertIn("ct original ip6 daddr 2001:db8::1 meta l4proto tcp", script)
+        self.assertIn("ct original proto-dst @held", script)
 
     def test_existing_allowlists_return_before_the_hold(self):
         config = dict(self.config, allow=["192.0.2.0/25", "2001:db8::/32"], port_policies=[
@@ -125,3 +128,46 @@ class ResponsePolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no longer on"):
                 gate.hold(policy, "dev-app", policy.revision, 60, "1" * 32, mode="enforce", trial=False)
             nft.assert_not_called()
+
+    @unittest.skipUnless(find_spec("cryptography"), "requires cryptography")
+    def test_signed_hold_binds_probe_policy_evidence_and_absolute_deadline(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            self.evidence(directory)
+            snapshot = directory / "snapshot.json"
+            signing_key = directory / "key"
+            public = sec.fleet.generate_vote_key(signing_key)
+            raw = dict(self.config["watchdog_response"], snapshot=str(snapshot),
+                       remote={"probe": "lab", "key": public, "targets": ["dev-app"]})
+            policy = sec.Config(raw=dict(self.config, watchdog_response=raw)).watchdog_response
+            observed = response.watchdog.read_summary(snapshot)
+            item, = response.watchdog.confirmed_exposures(observed)
+            evidence, _ = response.watchdog.exposure_evidence("lab", observed["desired_revision"], item)
+            now = int(time.time())
+            request = {"action": "hold_port", "id": "1" * 32, "probe": "lab", "target": "dev-app",
+                       "revision": policy.revision, "evidence": evidence, "issued_at": now - 30, "expires_at": now + 30}
+            sign = sec.fleet.ed25519()[0].from_private_bytes(signing_key.read_bytes()).sign
+            request["signature"] = sign(response.action_message(request)).hex()
+            nft = Mock()
+            gate = response.LocalGate(directory / "receipt.json", nft, lambda _: {sec.address("192.0.2.10")})
+            for change in ({"expires_at": now + 120}, {"probe": "other"}, {"expires_at": now}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    gate.hold_remote(policy, dict(request, **change), mode="enforce", trial=False)
+            wrong_evidence = dict(request, evidence="b" * 64)
+            wrong_evidence["signature"] = sign(response.action_message(wrong_evidence)).hex()
+            with patch.object(response.watchdog, "read_summary", return_value=observed) as read:
+                with self.assertRaisesRegex(ValueError, "current confirmed"):
+                    gate.hold_remote(policy, wrong_evidence, mode="enforce", trial=False)
+                with self.assertRaisesRegex(ValueError, "outside a trial"):
+                    gate.hold_remote(policy, request, mode="enforce", trial=True)
+                nft.assert_not_called()
+                result = gate.hold_remote(policy, request, mode="enforce", trial=False)
+                read.assert_called_with(snapshot, root_only=True)
+            self.assertEqual((result["authority"], result["state"], result["expires_at"]),
+                             ("fleet", "applied", now + 30))
+            script, = (call.kwargs["script"] for call in nft.call_args_list if call.args[:2] == ("-f", "-"))
+            self.assertNotIn("timeout 60s", script)
+            nft.return_value.stdout = '{"nftables":[]}'
+            gate.cancel(request["id"])
+            self.assertEqual(gate.hold_remote(policy, request, mode="enforce", trial=False)["state"], "cancelled")
+            self.assertEqual(sum(call.args[:2] == ("-f", "-") for call in nft.call_args_list), 1)

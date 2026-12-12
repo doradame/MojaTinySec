@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 import mojatinysec_http as http_guard
 import mojatinysec_mcp as mcp
+import mojatinysec_response as response_gate
 import mojatinysec_watchdog as watchdog
 
 STATE = Path("/var/lib/mojatinysec-fleet/fleet.sqlite3")
@@ -89,14 +90,16 @@ SIGNAL_ACK = "signal-ack-v1"
 QUORUM_PROOF = "quorum-proof-v1"
 LOCAL_BANS = "local-ban-history-v1"
 WATCHDOG = "watchdog-exposure-v1"
+WATCHDOG_ACTIONS = response_gate.ACTION_CAPABILITY
 CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK,
-                QUORUM_PROOF, LOCAL_BANS, WATCHDOG)
+                QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS)
 CAPABILITY_LABELS = {
     "quarantines-v1": "Fleet quarantines",
     "signals-v1": "Rule votes",
     "reportedip-v1": "ReportedIP snapshots",
     LOCAL_BANS: "Local ban history",
     WATCHDOG: "Exposure watchdog",
+    WATCHDOG_ACTIONS: "Signed watchdog response support",
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
     SIGNAL_ACK: "Signal acknowledgments",
@@ -436,6 +439,9 @@ HISTORY_SCHEMA = (
 def ensure_history(db):
     db.execute("CREATE TABLE IF NOT EXISTS watchdog_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
                "summary TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS watchdog_response (slot INTEGER PRIMARY KEY CHECK(slot=1), "
+               "probe TEXT NOT NULL, expires INTEGER NOT NULL, budget_until INTEGER NOT NULL, "
+               "command TEXT NOT NULL, outcome TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS local_ban_history (probe TEXT NOT NULL, seen INTEGER NOT NULL, "
                "ip TEXT NOT NULL, source TEXT NOT NULL, rule TEXT NOT NULL, "
                "PRIMARY KEY (seen,probe,ip,source,rule)) WITHOUT ROWID")
@@ -606,6 +612,7 @@ def revoke(path, probe, now=None):
         db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM watchdog_reports WHERE probe=?", (probe,))
+        db.execute("UPDATE watchdog_response SET outcome='withdrawn' WHERE probe=? AND outcome='queued'", (probe,))
         return withdraw_votes(db, probe, now, "probe revoked")
 
 
@@ -623,7 +630,7 @@ def release(path, ip, now=None):
 
 def validated_sync(payload, now):
     if (not isinstance(payload, dict) or set(payload) - {
-            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog"} != {
+            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action"} != {
             "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
@@ -685,7 +692,68 @@ def proof_leases(db):
     return list(leases.values())
 
 
-def sync(path, node_token, payload, now):
+def schedule_watchdog_action(path, raw, now):
+    action = response_gate.action_fields(raw)
+    response_gate.check_action_time(action, now)
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        probe = db.execute("SELECT summary FROM probes JOIN watchdog_reports ON probe=name "
+                           "WHERE name=? AND revoked=0 AND sampled BETWEEN ? AND ?",
+                           (action["probe"], now - watchdog.SUMMARY_TTL, now)).fetchone()
+        if not probe:
+            raise ValueError("the node has no fresh enrolled watchdog observation")
+        summary = watchdog.validate_summary(json.loads(probe["summary"]))
+        if not any(watchdog.exposure_evidence(action["probe"], summary["desired_revision"], item)[0] == action["evidence"]
+                   for item in watchdog.confirmed_exposures(summary)):
+            raise ValueError("the node has no confirmed watchdog evidence matching the approval")
+        previous = db.execute("SELECT command,outcome,budget_until FROM watchdog_response WHERE slot=1").fetchone()
+        if previous is not None:
+            if json.loads(previous["command"]) == action:
+                return previous["outcome"]
+            if now < previous["budget_until"]:
+                raise ValueError("the fleet watchdog response budget is in effect")
+        db.execute("REPLACE INTO watchdog_response VALUES (1,?,?,?,?,?)",
+                   (action["probe"], action["expires_at"], now + response_gate.LOCAL_COOLDOWN,
+                    json.dumps(action, separators=(",", ":")), "queued"))
+    return "queued"
+
+
+def watchdog_action_status(path, now, withdraw=None):
+    with database(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT command,outcome,expires FROM watchdog_response WHERE slot=1").fetchone()
+        if row is None:
+            return {"state": "idle"}
+        action = json.loads(row["command"])
+        outcome = row["outcome"]
+        if withdraw is not None:
+            if action["id"] != withdraw or outcome not in ("queued", "withdrawn"):
+                raise ValueError("only a matching queued watchdog action can be withdrawn")
+            db.execute("UPDATE watchdog_response SET outcome='withdrawn' WHERE slot=1")
+            outcome = "withdrawn"
+        elif outcome in ("queued", "applied", "pending") and row["expires"] <= now:
+            outcome = "deadline_elapsed"
+        return {key: action[key] for key in ("id", "probe", "target", "revision", "evidence", "expires_at")} | {"state": outcome}
+
+
+def sync_watchdog_action(db, probe, raw, now, reply):
+    try:
+        receipt = response_gate.transport_receipt(raw) if raw is not True else None
+    except ValueError:
+        return
+    row = db.execute("SELECT command,outcome,expires FROM watchdog_response WHERE slot=1 AND probe=?", (probe,)).fetchone()
+    if row is None:
+        return
+    action = json.loads(row["command"])
+    if receipt is not None and receipt["id"] == action["id"]:
+        if row["outcome"] != receipt["state"] and row["outcome"] not in ("cancelled", "rejected", "failed", "expired"):
+            db.execute("UPDATE watchdog_response SET outcome=? WHERE slot=1", (receipt["state"],))
+            reply["watchdog_receipt_changed"] = {"probe": probe, **receipt}
+    elif row["outcome"] == "queued" and row["expires"] > now:
+        reply["watchdog_action"] = action
+
+
+def sync(path, node_token, payload, now, *, optional_reply=None):
     digest = hash_token(token(node_token))
     with database(path) as db:
         authorized_probe(db, digest)
@@ -705,6 +773,8 @@ def sync(path, node_token, payload, now):
                 local_bans.append((entry["stamp"], public_ip(entry["ip"]), name(entry["source"]), name(entry["rule"])))
         db.execute("BEGIN IMMEDIATE")
         probe = authorized_probe(db, digest)
+        if optional_reply is not None and "watchdog_action" in payload:
+            sync_watchdog_action(db, probe, payload["watchdog_action"], now, optional_reply)
         if snapshot is not None and snapshot["observed_at"] >= now - watchdog.SUMMARY_TTL:
             db.execute("INSERT INTO watchdog_reports VALUES (?,?,?) ON CONFLICT(probe) DO UPDATE SET "
                        "sampled=excluded.sampled,summary=excluded.summary WHERE excluded.sampled > watchdog_reports.sampled",
@@ -1397,14 +1467,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.emit("fleet_join", probe=probe)
                 answer = {"probe": probe}
             else:
-                probe, leases, created = sync(self.server.path, node_token, payload, now)
+                extensions = {}
+                probe, leases, created = sync(self.server.path, node_token, payload, now, optional_reply=extensions)
+                if receipt := extensions.pop("watchdog_receipt_changed", None):
+                    self.server.emit("fleet_watchdog_receipt", **receipt)
                 for entry in created:
                     evidence = entry["evidence"]
                     self.server.emit("fleet_quarantine", **entry, witness_count=len(evidence),
                                      witnesses=",".join(item["probe"] for item in evidence))
                 answer = {"server_time": now, "leases": leases, "coordinator": identity(),
                           "signal_ack": signal_receipt(payload["signals"]),
-                          **self.server.reportedip(payload["feed_version"])}
+                          **self.server.reportedip(payload["feed_version"]), **extensions}
                 if "local_bans" in payload:
                     answer["local_bans_ack"] = signal_receipt(payload["local_bans"])
                 if "watchdog" in payload:
@@ -1608,7 +1681,7 @@ class SnapshotBudget:
 
 class Probe:
     def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None,
-                 limits=None, quorum_proof=None, budget=None, vote_guard=None, watchdog_snapshot=None):
+                 limits=None, quorum_proof=None, budget=None, vote_guard=None, watchdog_snapshot=None, watchdog_actions=False):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -1619,6 +1692,9 @@ class Probe:
         self.watchdog_snapshot = watchdog_snapshot
         self.watchdog_ack = None
         self.watchdog_warn_at = 0
+        self.watchdog_actions = watchdog_actions
+        self.watchdog_action = Queue(maxsize=1)
+        self.watchdog_receipt = None
         self.inventory = inventory
         self.quorum_proof = quorum_proof
         self.budget = budget if budget is not None else SnapshotBudget(limits or {})
@@ -1751,6 +1827,10 @@ class Probe:
                 extensions["probe_info"] = {"identity": identity(), "inventory": self.inventory}
             if guards is not None and HTTP_GUARDS in capabilities:
                 extensions["http_guards"] = guards
+            if self.watchdog_actions and WATCHDOG_ACTIONS in capabilities:
+                report = self.watchdog_receipt or True
+                if len(json.dumps(base | extensions | {"watchdog_action": report}, separators=(",", ":")).encode()) <= MAX_REQUEST:
+                    extensions["watchdog_action"] = report
             if self.quorum_proof and QUORUM_PROOF in capabilities:
                 if self.quorum_proof.keys:
                     extensions["quorum_proof"] = True
@@ -1795,6 +1875,14 @@ class Probe:
             ban_batch = []
         if not isinstance(response, dict):
             raise ValueError("invalid Fleet Guard sync response")
+        if "watchdog_action" in extensions and "watchdog_action" in response:
+            try:
+                action = response_gate.action_fields(response["watchdog_action"])
+                response_gate.check_action_time(action, int(time.time()))
+                if self.watchdog_action.empty() and (self.watchdog_receipt or {}).get("id") != action["id"]:
+                    self.watchdog_action.put_nowait(action)
+            except ValueError as error:
+                self.warn_snapshot_rejected("watchdog_action", error)
         if ban_batch and "local_bans" in extensions and response.get("local_bans_ack") == signal_receipt(ban_batch):
             with self.signal_lock:
                 for entry in ban_batch:

@@ -322,7 +322,21 @@ def validate_summary(raw):
     return {**raw, "findings": normalized}
 
 
-def read_summary(path):
+def confirmed_exposures(summary):
+    for entry in summary["findings"]:
+        if entry["finding"] == "unexpected" and entry["current"]:
+            target = endpoint(**{key: value for key, value in entry.items() if key not in ("finding", "current")})
+            if summary["sources"][target.source] == "complete":
+                yield target
+
+
+def exposure_evidence(probe, revision, target):
+    evidence = {"probe": probe, "desired_revision": revision, "target": target.report()}
+    encoded = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest(), evidence
+
+
+def read_summary(path, *, root_only=False):
     directory = os.open(path.parent, os.O_PATH | os.O_DIRECTORY)
     try:
         parent = os.fstat(directory)
@@ -335,6 +349,8 @@ def read_summary(path):
         trusted = info.st_uid in (0, os.geteuid()) or (
             os.geteuid() == 0 and parent.st_uid == info.st_uid and not parent.st_mode & 0o077
         )
+        if root_only:
+            trusted = parent.st_uid == info.st_uid == 0 and not parent.st_mode & 0o022
         if not stat.S_ISREG(info.st_mode) or not trusted or info.st_mode & 0o022:
             raise ValueError("watchdog exposure summary must have a trusted owner and private write access")
         body = file.read(MAX_SNAPSHOT_BYTES + 1)

@@ -23,6 +23,11 @@ MIN_DURATION = 5
 LOCAL_COOLDOWN = 900
 KERNEL_TABLE = ("inet", "mojatinysec_watchdog")
 REQUEST_ID = re.compile(r"[a-f0-9]{32}")
+DIGEST = re.compile(r"[a-f0-9]{64}")
+SIGNATURE = re.compile(r"[a-f0-9]{128}")
+ACTION_CAPABILITY = "watchdog-actions-v1"
+ACTION_FIELDS = ("action", "id", "probe", "target", "revision", "evidence", "issued_at", "expires_at")
+RECEIPT_STATES = ("applied", "pending", "rejected", "failed", "expired", "cancelled", "unverified")
 
 
 def port(value):
@@ -47,7 +52,7 @@ class Target:
 
 class Policy:
     def __init__(self, raw, interfaces, destinations, allow=(), port_policies=()):
-        if not isinstance(raw, dict) or raw.keys() - {"snapshot"} != {"protected", "targets"}:
+        if not isinstance(raw, dict) or raw.keys() - {"snapshot", "remote"} != {"protected", "targets"}:
             raise ValueError("watchdog_response requires explicit protected ports and approved targets")
         path = raw.get("snapshot")
         if "snapshot" in raw and (not isinstance(path, str) or not Path(path).is_absolute()):
@@ -81,9 +86,12 @@ class Policy:
             self.exemptions[target.name] = tuple(str(block) for block in matching)
             if len(self.exemptions[target.name]) > MAX_EXEMPTIONS:
                 raise ValueError(f"response target {target.name} exceeds the allowlist budget")
+        self.remote = parse_grant(raw["remote"], self.targets) if "remote" in raw else None
+        if self.remote is not None and self.snapshot is None:
+            raise ValueError("the remote watchdog grant requires a local watchdog snapshot")
         policy = {"protected": {key: sorted(values) for key, values in ports.items()},
                   "targets": [self.targets[name].report() for name in sorted(self.targets)],
-                  "exemptions": self.exemptions, "snapshot": path}
+                  "exemptions": self.exemptions, "snapshot": path, "remote": self.remote}
         self.revision = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def authorize(self, name, revision, seconds):
@@ -94,6 +102,68 @@ class Policy:
         if type(seconds) is not int or not MIN_DURATION <= seconds <= MAX_DURATION:
             raise ValueError(f"hold duration must be between {MIN_DURATION} and {MAX_DURATION} seconds")
         return self.targets[name]
+
+
+def parse_grant(raw, targets):
+    if (not isinstance(raw, dict) or raw.keys() != {"probe", "key", "targets"}
+            or not isinstance(raw["probe"], str) or not LABEL.fullmatch(raw["probe"])
+            or not isinstance(raw["key"], str) or not DIGEST.fullmatch(raw["key"])
+            or not isinstance(raw["targets"], list) or not 1 <= len(raw["targets"]) <= MAX_TARGETS
+            or any(not isinstance(value, str) or value not in targets for value in raw["targets"])
+            or len(set(raw["targets"])) != len(raw["targets"])):
+        raise ValueError("a remote watchdog grant requires an enrolled probe, a pinned public key and approved targets")
+    return {**raw, "targets": sorted(raw["targets"])}
+
+
+def action_fields(raw, *, signed=True):
+    fields = (*ACTION_FIELDS, "signature") if signed else ACTION_FIELDS
+    if not isinstance(raw, dict) or raw.keys() != set(fields):
+        raise ValueError("invalid signed watchdog action")
+    patterns = {"id": REQUEST_ID, "probe": LABEL, "target": LABEL, "revision": DIGEST, "evidence": DIGEST}
+    if signed:
+        patterns["signature"] = SIGNATURE
+    issued, expiry = raw["issued_at"], raw["expires_at"]
+    if (raw["action"] != "hold_port" or any(not isinstance(raw[key], str) or not pattern.fullmatch(raw[key])
+                                            for key, pattern in patterns.items())
+            or type(issued) is not int or type(expiry) is not int or not 0 < issued < expiry <= 2**53 - 1
+            or not MIN_DURATION <= expiry - issued <= MAX_DURATION):
+        raise ValueError("invalid signed watchdog action")
+    return {key: raw[key] for key in fields}
+
+
+def action_message(action):
+    return json.dumps([ACTION_CAPABILITY, *(action[key] for key in ACTION_FIELDS)], separators=(",", ":")).encode("ascii")
+
+
+def check_action_time(action, now):
+    if not action["issued_at"] <= now < action["expires_at"]:
+        raise ValueError("watchdog action is expired or ahead of the local clock")
+
+
+def transport_receipt(raw):
+    if (not isinstance(raw, dict) or raw.keys() != {"id", "state"} or not isinstance(raw["id"], str)
+            or not REQUEST_ID.fullmatch(raw["id"]) or raw["state"] not in RECEIPT_STATES):
+        raise ValueError("invalid watchdog action receipt")
+    return {"id": raw["id"], "state": raw["state"]}
+
+
+def verify_action(policy, raw, now):
+    action = action_fields(raw)
+    grant = policy.remote if policy is not None else None
+    if grant is None or action["probe"] != grant["probe"] or action["target"] not in grant["targets"]:
+        raise ValueError("watchdog action is outside the local remote grant")
+    check_action_time(action, now)
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        raise ValueError("watchdog signature verification requires python3-cryptography") from None
+    key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(grant["key"]))
+    try:
+        key.verify(bytes.fromhex(action["signature"]), action_message(action))
+    except InvalidSignature:
+        raise ValueError("watchdog action signature is invalid") from None
+    return action
 
 
 def parse_target(row, interfaces, destinations):
@@ -137,6 +207,8 @@ def hold_rules(target, seconds, exemptions=()):
     family = "ip" if ipaddress.ip_address(target.address).version == 4 else "ip6"
     scope = f"ct state new iifname {json.dumps(target.interface)}"
     transport = f"meta l4proto {target.protocol}"
+    if target.protocol == "tcp":
+        transport += " tcp flags & (fin | syn | rst | ack) == syn"
     if target.ingress == "docker":
         hook = "forward"
         scope += (f" oifname {json.dumps(target.bridge)} ct direction original ct status dnat"
@@ -161,31 +233,35 @@ def hold_rules(target, seconds, exemptions=()):
     )
 
 
-def positive_evidence(policy, target, now):
+def positive_evidence(policy, target, now, approval):
     if policy.snapshot is None:
         raise ValueError("temporary response requires a local watchdog snapshot")
-    snapshot = watchdog.read_summary(policy.snapshot)
+    snapshot = watchdog.read_summary(policy.snapshot, root_only=approval is not None)
     if not 0 <= now - snapshot["observed_at"] <= watchdog.SUMMARY_TTL:
         raise ValueError("temporary response evidence is stale")
     destination = ipaddress.ip_address(target.address)
-    for entry in snapshot["findings"]:
-        if (entry["finding"] != "unexpected" or not entry["current"] or entry["kind"] != target.ingress
-                or entry["protocol"] != target.protocol or entry["port"] != target.port):
+    for item in watchdog.confirmed_exposures(snapshot):
+        if (item.kind, item.protocol, item.port) != (target.ingress, target.protocol, target.port):
             continue
-        bind, _, interface = entry["bind"].partition("%")
+        bind, _, interface = item.bind.partition("%")
         address = ipaddress.ip_address(bind)
-        source = "docker" if target.ingress == "docker" else f"host_ipv{address.version}"
-        if (snapshot["sources"][source] == "complete" and (not interface or interface == target.interface)
-                and (address == destination or (address.version == destination.version and address.is_unspecified))):
-            return
+        if ((interface and interface != target.interface)
+                or not (address == destination or (address.version == destination.version and address.is_unspecified))):
+            continue
+        if approval is not None:
+            reference, _ = watchdog.exposure_evidence(approval["probe"], snapshot["desired_revision"], item)
+            if reference != approval["evidence"]:
+                continue
+        return
     raise ValueError("target lacks a current confirmed local exposure finding")
 
 
 class LocalGate:
-    def __init__(self, path, nft, destinations):
+    def __init__(self, path, nft, destinations, covered=None):
         self.path = path
         self.nft = nft
         self.destinations = destinations
+        self.covered = covered
 
     def load(self):
         try:
@@ -203,13 +279,14 @@ class LocalGate:
             receipt = json.loads(body)
             if (not isinstance(receipt, dict) or receipt.keys() != {
                     "id", "target", "port", "policy_revision", "seconds", "cooldown_until",
-                    "expires_at", "deadline_ns", "boot", "state", "cooldown_ns"}
+                    "expires_at", "deadline_ns", "boot", "state", "cooldown_ns", "authority", "remote_issued"}
                     or not isinstance(receipt["id"], str) or not REQUEST_ID.fullmatch(receipt["id"])
                     or not isinstance(receipt["target"], str) or not isinstance(receipt["boot"], str)
                     or not isinstance(receipt["policy_revision"], str)
                     or type(receipt["seconds"]) is not int or type(receipt["cooldown_until"]) is not int
                     or type(receipt["expires_at"]) is not int or type(receipt["deadline_ns"]) is not int
                     or type(receipt["cooldown_ns"]) is not int
+                    or type(receipt["remote_issued"]) is not int or receipt["authority"] not in ("local", "fleet")
                     or receipt["state"] not in ("pending", "applied", "cancelled")):
                 raise ValueError
             port(receipt["port"])
@@ -226,7 +303,7 @@ class LocalGate:
         receipt = self.load() if receipt is None else receipt
         if receipt is None:
             return {"state": "idle"}
-        result = {key: receipt[key] for key in ("id", "target", "state", "expires_at", "policy_revision")}
+        result = {key: receipt[key] for key in ("id", "target", "state", "expires_at", "policy_revision", "authority")}
         if receipt["state"] != "cancelled" and not self.active(receipt):
             result["state"] = "expired"
         elif receipt["state"] == "applied":
@@ -239,7 +316,12 @@ class LocalGate:
     def kernel_element(self, target_port):
         return self.nft("get", "element", *KERNEL_TABLE, "held", "{", str(target_port), "}", timeout=5)
 
-    def hold(self, policy, name, revision, seconds, request_id, *, mode, trial):
+    def hold_remote(self, policy, request, *, mode, trial):
+        approval = verify_action(policy, request, int(time.time()))
+        return self.hold(policy, approval["target"], approval["revision"], approval["expires_at"] - approval["issued_at"],
+                         approval["id"], mode=mode, trial=trial, approval=approval)
+
+    def hold(self, policy, name, revision, seconds, request_id, *, mode, trial, approval=None):
         if mode != "enforce" or policy is None or trial:
             raise ValueError("temporary response requires local enforcement outside a trial")
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
@@ -250,9 +332,12 @@ class LocalGate:
             raise ValueError("watchdog response state must use a private operator directory")
         now = int(time.time())
         previous = self.load()
+        authority = "fleet" if approval is not None else "local"
         if previous is not None:
             if previous["id"] == request_id:
-                if (previous["target"], previous["policy_revision"], previous["seconds"]) != (name, revision, seconds):
+                if ((previous["target"], previous["policy_revision"], previous["seconds"], previous["authority"])
+                        != (name, revision, seconds, authority)
+                        or approval is not None and previous["expires_at"] != approval["expires_at"]):
                     raise ValueError("watchdog response request ID is bound to another decision")
                 return self.status(previous)
             same_boot = previous["boot"] == watchdog.BOOT_ID.read_text("ascii").strip()
@@ -260,16 +345,26 @@ class LocalGate:
                             else now < previous["cooldown_until"])
             if self.active(previous) or cooling_down:
                 raise ValueError("local watchdog response budget is in effect")
-        positive_evidence(policy, target, now)
+            if approval is not None and approval["issued_at"] <= previous["remote_issued"]:
+                raise ValueError("watchdog action is older than a processed approval")
+        positive_evidence(policy, target, now, approval)
         if ipaddress.ip_address(target.address) not in self.destinations(target.interface):
             raise ValueError("watchdog response destination is no longer on the approved ingress interface")
+        if self.covered is not None and self.covered(target):
+            raise ValueError("verified Publish Lock already protects this ingress path")
 
-        now, start = int(time.time()), time.monotonic_ns()
+        now, start = time.time(), time.monotonic_ns()
+        expiry = approval["expires_at"] if approval is not None else int(now) + seconds
+        usable = min(seconds, expiry - now)
+        if usable < 1:
+            raise ValueError("watchdog action expires before enforcement")
         receipt = {"id": request_id, "target": name, "port": target.port, "policy_revision": revision,
-                   "seconds": seconds, "expires_at": now + seconds, "cooldown_until": now + LOCAL_COOLDOWN,
+                   "seconds": seconds, "expires_at": expiry, "cooldown_until": int(now) + LOCAL_COOLDOWN,
                    "cooldown_ns": start + LOCAL_COOLDOWN * watchdog.SECOND_NS,
-                   "boot": watchdog.BOOT_ID.read_text("ascii").strip(), "deadline_ns": start + seconds * watchdog.SECOND_NS,
-                   "state": "pending"}
+                   "boot": watchdog.BOOT_ID.read_text("ascii").strip(),
+                   "deadline_ns": start + int(usable * watchdog.SECOND_NS), "state": "pending",
+                   "authority": authority,
+                   "remote_issued": approval["issued_at"] if approval is not None else previous["remote_issued"] if previous else 0}
         watchdog.write_document(self.path, receipt)
         remaining = (receipt["deadline_ns"] - time.monotonic_ns()) // watchdog.SECOND_NS
         self.nft("-f", "-", script=hold_rules(target, remaining, policy.exemptions[name]), timeout=5)
