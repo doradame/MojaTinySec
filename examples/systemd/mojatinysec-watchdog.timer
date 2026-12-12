@@ -1,0 +1,10 @@
+[Unit]
+Description=Observe local host exposure every minute
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

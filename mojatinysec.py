@@ -47,6 +47,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
+import mojatinysec_watchdog as watchdog
 from mojatinysec_files import feed_file, feed_permission_findings, inherit_feed_access, set_owner
 
 TABLE = "inet mojatinysec"
@@ -4328,7 +4329,7 @@ def local_command(*args):
     return subprocess.run(args, capture_output=True, text=True, timeout=8, check=True).stdout
 
 
-def host_listeners(output):
+def host_listeners(output, *, preserve_zone=False):
     for line in output.splitlines():
         columns = line.split(None, 6)
         if len(columns) < 6 or columns[0] not in ("tcp", "udp"):
@@ -4339,7 +4340,11 @@ def host_listeners(output):
         names = re.findall(r'\("([A-Za-z0-9_.-]+)",pid=', columns[6]) if len(columns) == 7 else []
         owner = next((name for name in names if name in SSH_PROCESSES), names[0] if names else "host listener")
         # ss can put the zone identifier after the closing IPv6 bracket.
-        yield Listener(columns[0], int(port), bind.split("%", 1)[0].strip("[]"), owner)
+        ip, separator, zone = bind.partition("%")
+        bind = ip.strip("[]")
+        if preserve_zone and separator:
+            bind += separator + zone.rstrip("]")
+        yield Listener(columns[0], int(port), bind, owner)
 
 
 def docker_listeners(containers):
@@ -4356,23 +4361,45 @@ def docker_listeners(containers):
                                container["name"].lstrip("/"), int(port))
 
 
+def publication_approval(config, item):
+    bind = address(item.bind.split("%", 1)[0]) if item.bind not in ("", "*") else None
+    if item.loopback:
+        return "loopback"
+    if config.destinations and bind and not any(
+            bind == ip or (bind.is_unspecified and bind.version == ip.version) for ip in config.destinations):
+        return "out_of_scope"
+    return "approved" if item.port in config.ports[item.protocol] else "unapproved"
+
+
 def publication_inventory(config, docker_socket):
     _, _, _, containers, errors = discover(docker_socket)
-    rows = []
-    for item in sorted(set(docker_listeners(containers)), key=lambda row: (row.key, row.describe())):
-        bind = address(item.bind.split("%", 1)[0]) if item.bind not in ("", "*") else None
-        if item.loopback:
-            approval = "loopback"
-        elif config.destinations and bind and not any(
-                bind == ip or (bind.is_unspecified and bind.version == ip.version) for ip in config.destinations):
-            approval = "out_of_scope"
-        else:
-            approval = "approved" if item.port in config.ports[item.protocol] else "unapproved"
-        rows.append({"container": item.owner, "host_ip": item.bind, "host_port": item.port,
-                     "container_port": item.container_port, "protocol": item.protocol, "approval": approval})
+    rows = [{"container": item.owner, "host_ip": item.bind, "host_port": item.port,
+             "container_port": item.container_port, "protocol": item.protocol,
+             "approval": publication_approval(config, item)}
+            for item in sorted(set(docker_listeners(containers)), key=lambda row: (row.key, row.describe()))]
     return {"mode": config.mode, "publish_lock": config.publish_lock, "scope": scope_report(config),
             "publications": rows, "docker_error": errors.get("docker"),
             "coverage": "Configured approval. Enforcement requires forwarded DNAT to a matching bridge."}
+
+
+def inspect_docker(docker_socket, command, *, maximum=None):
+    # Select the local daemon explicitly and request only fields needed for port discovery.
+    docker = ("docker", "--host", "unix://" + str(docker_socket))
+    ids = command(*docker, "container", "ls", "-q").split()
+    containers = []
+    error = None
+    if maximum is not None and len(ids) > maximum:
+        ids = ids[:maximum]
+        error = "container inventory truncated"
+    for start in range(0, len(ids), 128):
+        try:
+            output = command(*docker, "container", "inspect", "--format", DOCKER_PORT_TEMPLATE,
+                             *ids[start:start + 128])
+        except subprocess.CalledProcessError as failure:
+            error = error_text(failure)
+            output = failure.stdout or ""
+        containers.extend(json.loads(line) for line in output.splitlines() if line)
+    return containers, error
 
 
 def discover(docker_socket):
@@ -4385,22 +4412,9 @@ def discover(docker_socket):
             errors[label] = error_text(error)
             return default
 
-    def inspect_containers():
-        # Select the local daemon explicitly and request only fields needed for port discovery.
-        docker = ("docker", "--host", "unix://" + str(docker_socket))
-        ids = local_command(*docker, "container", "ls", "-q").split()
-        containers = []
-        for start in range(0, len(ids), 128):
-            try:
-                output = local_command(*docker, "container", "inspect", "--format", DOCKER_PORT_TEMPLATE,
-                                       *ids[start:start + 128])
-            except subprocess.CalledProcessError as error:
-                errors["docker"] = error_text(error)
-                output = error.stdout or ""
-            containers.extend(json.loads(line) for line in output.splitlines() if line)
-        return containers
-
-    containers = read("docker", inspect_containers, [])
+    containers, docker_error = read("docker", lambda: inspect_docker(docker_socket, local_command), ([], None))
+    if docker_error is not None:
+        errors["docker"] = docker_error
     listeners = read("listeners", lambda: list(host_listeners(local_command("ss", "-H", "-lntup"))), [])
     published = list(docker_listeners(containers))
     listeners = [item for item in listeners if item.owner != "docker-proxy"
@@ -4420,6 +4434,93 @@ def discover(docker_socket):
     for item in sorted(set(listeners + published), key=lambda item: (item.key, item.describe())):
         groups.setdefault(item.key, []).append(item)
     return groups, interfaces, defaults, containers, errors
+
+
+def watchdog_inventory(docker_socket):
+    observed, proxies, health = set(), set(), {}
+    for family, wildcard in ((4, "0.0.0.0"), (6, "::")):
+        label = f"host_ipv{family}"
+        try:
+            data = watchdog.command_output(("ss", f"-{family}", "-H", "-lntup"), time.monotonic() + 2)
+            rows = set()
+            for item in host_listeners(data, preserve_zone=True):
+                bind = wildcard if item.bind in ("", "*") else item.bind
+                target = watchdog.endpoint("host", item.protocol, item.port, bind)
+                if target:
+                    rows.add(target)
+                    if item.owner == "docker-proxy":
+                        proxies.add(target)
+            observed.update(sorted(rows)[:watchdog.MAX_ENDPOINTS])
+            health[label] = "partial" if len(rows) > watchdog.MAX_ENDPOINTS else "complete"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            health[label] = "unavailable"
+
+    if docker_socket is None:
+        health["docker"] = "disabled"
+        return observed, health
+    deadline = time.monotonic() + 3
+    try:
+        containers, error = inspect_docker(docker_socket, lambda *args: watchdog.command_output(args, deadline),
+                                           maximum=watchdog.MAX_ENDPOINTS)
+        rows = set()
+        for item in docker_listeners(containers):
+            if item.bind in ("", "*"):
+                error = "Docker binding address family is unknown"
+                continue
+            target = watchdog.endpoint("docker", item.protocol, item.port, item.bind, item.container_port)
+            if target:
+                rows.add(target)
+        published = sorted(rows)[:watchdog.MAX_ENDPOINTS]
+        observed.update(published)
+        observed.difference_update(
+            target for item in published
+            if (target := watchdog.Endpoint("host", item.protocol, item.port, item.bind)) in proxies
+        )
+        health["docker"] = "partial" if error or len(rows) > watchdog.MAX_ENDPOINTS else "complete"
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
+        health["docker"] = "unavailable"
+    return observed, health
+
+
+def watchdog_report(args):
+    if args.journal and not args.state:
+        raise ValueError("the watchdog journal requires a persistent state file")
+    desired = watchdog.desired_endpoints(args.desired)
+    observed, health = watchdog_inventory(args.docker_socket)
+    report = watchdog.compare(desired, observed, health, int(time.time()))
+    if args.state:
+        if args.state.resolve() == args.desired.resolve() or args.state.resolve() == Path(args.config).resolve():
+            raise ValueError("use a separate watchdog state path")
+        report["events"] = watchdog.record(args.state, desired, observed, report)
+    if args.verify_firewall:
+        try:
+            config = Config(args.config)
+            lock = "not_configured"
+            if config.mode == "enforce" and config.publish_lock:
+                issues = running_publish_lock_issues(expected_rule_ids(config), time.monotonic() + 2)
+                lock = "drift" if issues else "verified"
+            report["publish_lock"] = {"state": lock, "interfaces": config.interfaces,
+                                      "destinations": list(map(str, config.destinations))}
+            for row in report["observed"]:
+                if row["kind"] == "docker":
+                    item = Listener(row["protocol"], row["port"], row["bind"], "", row["target_port"])
+                    row["publication_approval"] = publication_approval(config, item)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            report["publish_lock"] = {"state": "unknown"}
+    if args.journal:
+        audit = Audit({}, component="watchdog")
+        if report.get("health_changed"):
+            audit.emit("watchdog_observation_health", 4 if report["state"] == "unknown" else 6,
+                       **report["sources"])
+        if report.get("tracking") == "partial":
+            audit.emit("watchdog_tracking_limit", 4)
+        for event in report["events"]:
+            audit.emit("watchdog_exposure_" + event["transition"], 4 if event["transition"] == "opened" else 6,
+                       finding=event["finding"], event_id=event["event_id"], desired_revision=report["desired_revision"],
+                       **event["target"])
+    else:
+        print(json.dumps(report, indent=2))
+    return 0
 
 
 def suggested_ports(groups):
@@ -5327,6 +5428,13 @@ def main():
     publications_cmd = commands.add_parser("publications", help="compare Docker mappings with the configured allowlist")
     publications_cmd.add_argument("--docker-socket", type=absolute, default=Path("/var/run/docker.sock"),
                                   help="local Docker Unix socket")
+    watchdog_cmd = commands.add_parser("watchdog", help="compare local exposure with an operator-approved baseline")
+    watchdog_cmd.add_argument("--desired", type=absolute, default=CONFIG_PATH.with_name("watchdog.json"),
+                             help="operator-approved desired exposure JSON")
+    watchdog_cmd.add_argument("--docker-socket", type=absolute, help="optionally collect from this local Docker socket")
+    watchdog_cmd.add_argument("--verify-firewall", action="store_true", help="include live Publish Lock rule verification")
+    watchdog_cmd.add_argument("--state", type=absolute, help="optionally record reconciled drift in a private local state file")
+    watchdog_cmd.add_argument("--journal", action="store_true", help="emit transitions as audit events instead of a snapshot")
     boot_cmd = commands.add_parser("publish-lock-rules", help="print or apply the static Publish Lock chain")
     boot_cmd.add_argument("--apply", action="store_true", help="apply the installed static policy before Docker starts")
     args = parser.parse_args()
@@ -5345,6 +5453,8 @@ def main():
         if args.command == "setup":
             return setup(Path(args.config), args.output, args.inventory, args.docker_socket,
                          args.proposal, args.publish_lock)
+        if args.command == "watchdog":
+            return watchdog_report(args)
         if args.command == "status":
             if args.full:
                 if firewall_exists():

@@ -1,0 +1,111 @@
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import mojatinysec as sec
+import mojatinysec_watchdog as watch
+
+
+class WatchdogTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.directory = Path(work.name)
+        self.desired = self.directory / "desired.json"
+        self.desired.write_text('{"endpoints":[]}')
+        self.state = self.directory / "state.json"
+        self.health = {"host_ipv4": "complete", "host_ipv6": "complete", "docker": "disabled"}
+
+    def test_exact_widening_and_docker_target_change(self):
+        local = watch.endpoint("host", "tcp", 9443, "192.0.2.10")
+        widened = watch.endpoint("host", "tcp", 9443, "0.0.0.0")
+        previous = watch.endpoint("docker", "udp", 9443, "::", 443)
+        changed = watch.endpoint("docker", "udp", 9443, "::", 8443)
+        report = watch.compare({local, previous}, {widened, changed}, {**self.health, "docker": "complete"}, 1000)
+        self.assertEqual(report["state"], "drift")
+        self.assertEqual(report["external_reachability"], "unknown")
+        self.assertEqual(report["missing"], [previous.report(), local.report()])
+        self.assertEqual(report["observed"], [dict(changed.report(), expected=False), dict(widened.report(), expected=False)])
+
+    def test_binding_changes_between_link_local_interfaces(self):
+        old = watch.endpoint("host", "udp", 546, "fe80::1%ens4")
+        fixture = "udp UNCONN 0 0 [fe80::1]%ens5:546 [::]:*"
+        with patch.object(watch, "command_output", side_effect=["", fixture]):
+            observed, health = sec.watchdog_inventory(None)
+        report = watch.compare({old}, observed, health, 1000)
+        self.assertEqual(report["missing"], [old.report()])
+        self.assertEqual(report["observed"][0]["bind"], "fe80::1%ens5")
+
+    def test_collection_gaps_never_prove_absence(self):
+        local = watch.endpoint("host", "tcp", 9443, "::")
+        container = watch.endpoint("docker", "tcp", 9443, "::", 443)
+        health = {**self.health, "host_ipv6": "unavailable"}
+        report = watch.compare({local, container}, set(), health, 1000)
+        self.assertEqual(report["state"], "unknown")
+        self.assertEqual(report["missing"], [])
+
+    def test_private_explicit_desired_state(self):
+        target = watch.endpoint("host", "tcp", 443, "2001:db8::1")
+        self.desired.write_text(json.dumps({"endpoints": [dict(target.report(), bind="2001:0db8::0001")]}))
+        self.assertEqual(watch.desired_endpoints(self.desired), {target})
+        self.desired.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "shared write"):
+            watch.desired_endpoints(self.desired)
+        self.assertIsNone(watch.endpoint("host", "tcp", 443, "::ffff:127.0.0.10"))
+        with self.assertRaises(ValueError):
+            watch.endpoint("docker", "tcp", 443, "0.0.0.0")
+
+    def test_debounce_recovery_collection_gap_and_clock_change(self):
+        target = watch.endpoint("host", "tcp", 5173, "0.0.0.0")
+
+        def sample(elapsed, observed, health=None, wall=1000):
+            report = watch.compare(set(), observed, health or self.health, wall)
+            with patch.object(watch.time, "monotonic_ns", return_value=elapsed * watch.SECOND_NS):
+                return watch.record(self.state, set(), observed, report)
+
+        self.assertEqual(sample(10, {target}), [])
+        self.assertEqual(sample(10, {target}), [])
+        events = sample(40, {target}, wall=900)
+        self.assertEqual([(event["finding"], event["transition"]) for event in events], [("unexpected", "opened")])
+        self.assertEqual(sample(70, {target}), [])
+        self.assertEqual(sample(100, set(), {**self.health, "host_ipv4": "partial"}), [])
+        self.assertEqual(sample(130, set()), [])
+        events = sample(160, set())
+        self.assertEqual([(event["finding"], event["transition"]) for event in events], [("unexpected", "resolved")])
+        self.assertEqual(sample(190, set()), [])
+
+    def test_one_shot_cli_treats_permission_failure_as_unknown(self):
+        v4 = "tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*\n"
+        with (patch.object(sys, "argv", ["mojatinysec", "watchdog", "--desired", str(self.desired)]),
+              patch.object(watch, "command_output", side_effect=[v4, PermissionError()]) as command,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sec.main(), 0)
+        self.assertEqual(command.call_args_list[0].args[0], ("ss", "-4", "-H", "-lntup"))
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["state"], "unknown")
+        self.assertEqual(result["sources"]["host_ipv6"], "unavailable")
+        self.assertEqual(result["observed"], [])
+
+    def test_docker_proxy_is_accounted_for_by_its_mapping(self):
+        sockets = 'tcp LISTEN 0 128 0.0.0.0:5173 0.0.0.0:* users:(("docker-proxy",pid=1000,fd=1))\n'
+        container = {"name": "/dev", "mode": "bridge",
+                     "ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "5173"}]}}
+        with patch.object(watch, "command_output", side_effect=[sockets, "", "abcdef\n", json.dumps(container)]):
+            observed, health = sec.watchdog_inventory(Path("/var/run/docker.sock"))
+        self.assertEqual(observed, {watch.endpoint("docker", "tcp", 5173, "0.0.0.0", 80)})
+        self.assertEqual(health["docker"], "complete")
+
+    def test_inventory_pipe_has_a_size_and_deadline_limit(self):
+        with patch.object(watch, "MAX_COMMAND_BYTES", 64):
+            args = (sys.executable, "-c", "print('x' * 200)")
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                watch.command_output(args, time.monotonic() + 3)
+        args = (sys.executable, "-c", "import time; time.sleep(2)")
+        with self.assertRaises(TimeoutError):
+            watch.command_output(args, time.monotonic() + 0.1)

@@ -1,0 +1,50 @@
+# Observe changes in host exposure
+
+The exposure watchdog compares local TCP and UDP bindings with an operator-approved baseline. It detects a new listener, a wider bind address, a missing expected listener, or a changed Docker host-to-container port mapping. It compares IPv4 and IPv6 separately and preserves a reported interface scope on link-local addresses. It uses no model and does not apply firewall changes.
+
+## Compare a host with its approved exposure
+
+Inspect the target with `mojatinysec setup --inventory`. Select intended bindings explicitly and save the desired JSON as `/etc/mojatinysec/watchdog.json`. Use a file owned by root or the operator without shared write access.
+
+```json
+{
+  "endpoints": [
+    {"kind": "host", "protocol": "tcp", "port": 443, "bind": "192.0.2.10"},
+    {"kind": "host", "protocol": "tcp", "port": 443, "bind": "::"},
+    {"kind": "docker", "protocol": "tcp", "port": 8443, "bind": "0.0.0.0", "target_port": 443}
+  ]
+}
+```
+
+A wildcard and a specific IP are separate bindings. Loopback-only listeners are outside the exposure inventory. Use an empty list when no non-loopback bindings are expected. Review the intended exposure independently of the policy's `scope`, which selects where MojaTinySec applies traffic filters.
+
+```sh
+sudo mojatinysec watchdog
+sudo mojatinysec watchdog --docker-socket /var/run/docker.sock --verify-firewall
+```
+
+The second command uses the selected operator's existing Docker and nftables access. It checks Publish Lock on the configured ingress interfaces and destinations when the active policy and rules can be verified. Docker mappings are reported separately from native listeners. A known Docker proxy socket is represented by its matching publication. Configured approval and verified rule loading are reported separately. Publish Lock applies on matching forwarded DNAT paths. External reachability stays `unknown` in this local inventory.
+
+The report labels each source `complete`, `partial`, `unavailable`, or `disabled`. A partial inventory can show a positively observed binding. An expected binding is marked missing only when its source is complete. Compare separate runs before approving a baseline change.
+
+## Schedule local observation
+
+For native host exposure, opt in to the installed timer after verifying the baseline with the one-shot command.
+
+```sh
+sudo systemctl start mojatinysec-watchdog.service
+sudo journalctl -u mojatinysec-watchdog.service -n 20
+sudo systemctl enable --now mojatinysec-watchdog.timer
+```
+
+The timer runs as a dynamic unprivileged user and receives the baseline through systemd credentials. It writes reconciliation state in its own private state directory and emits structured journal events. Its stock profile observes host listeners and has no access to the Docker socket or the firewall control socket.
+
+Two observations within three minutes confirm an unexpected or missing binding. Two confirming observations resolve the finding. Loss of visibility leaves open findings pending a conclusive observation. A baseline change resets reconciliation to the approved revision. The journal includes `watchdog_exposure_opened`, `watchdog_exposure_resolved`, and `watchdog_observation_health`. Stop and disable the timer before removing or rolling back its executable.
+
+## Design record
+
+The watchdog starts as a separate observer. It consumes local socket data and the existing explicit Docker discovery path. The observation command has a bounded output size and deadline. Running it from a timer gives it its own scheduling and state, independent of firewall and log processing.
+
+The operator owns the desired state. The watchdog stores its revision with observations and reconciles transitions locally. It uses monotonic time for debounce and the kernel boot ID to identify a reboot. Scope, configured policy and observed bindings remain separate evidence. Docker inspection stays in the operator path until a narrower inventory source is available.
+
+The observation surface can be extended to Fleet without delegating host privileges. The coordinator and any future MCP client should receive only typed, bounded observations. Any later response path requires its own authorization and local scope.
