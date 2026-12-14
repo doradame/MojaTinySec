@@ -2,6 +2,27 @@
 
 Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.3.0-rc.1 — 2026-12-14
+
+### Added
+- [Exposure Watchdog](docs/watchdog.md) compares IPv4, IPv6 and Docker bindings with an approved baseline. Fleet Guard can display confirmed changes and probe health.
+- A read-only MCP interface presents a redacted Fleet view. Optional Shadow reviews produce suggestions only.
+- Opt-in temporary ingress holds require a local grant and matching evidence. Fleet accepts separately signed approvals. Local budgets, receipts, cancellation and kernel expiry limit each response.
+- [Pulse](docs/pulse.md) detects sustained resource pressure and unusual traffic on a node. Workload attribution stays local. Aggregate reporting to Fleet is optional.
+- The [Linux footprint benchmark](tests/benchmark_pulse.py) checks installation size, probe resource use and collector overhead on pull requests, main and version tags.
+- Enrolled probes can report confirmed local bans to the coordinator for review in the dashboard history.
+
+### Changed
+- The bundled [Authelia sign-in portal](docs/fleet-sso.md) uses Fleet Guard branding and responsive layouts. The authentication requirements are unchanged.
+- The installation skill covers new monitoring options, staged upgrades and rollback.
+
+### Fixed
+- Refresh Spamhaus snapshots independently and serialize reconciliation. Isolated probes report only firewall-confirmed bans.
+
+### Pilot upgrades
+- Back up Fleet state and configuration. Upgrade the coordinator first and test one probe, including both components of an isolated installation. Existing policies keep new monitoring and response features off.
+- Follow the [upgrade guide](.agents/skills/mojatinysec-install/references/upgrade.md) and [Watchdog rollback steps](docs/watchdog.md#isolated-pilot-and-rollback) before enabling new options. Older hosts require their previous configuration when rolling back.
+
 ## 0.2.1-rc.1 — 2026-12-11
 
 ### Security

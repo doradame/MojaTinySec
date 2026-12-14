@@ -126,7 +126,7 @@ def build_version():
                  folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py",
                  folder / "mojatinysec_shadow.py", folder / "mojatinysec_response.py", folder / "mojatinysec_pulse.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
-    return "0.3.0-dev+" + build.hexdigest()[:12]
+    return "0.3.0-rc.1+" + build.hexdigest()[:12]
 
 
 VERSION = build_version()
