@@ -49,6 +49,7 @@ import mojatinysec_engine as engine
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
 import mojatinysec_mcp as mcp
+import mojatinysec_pulse as pulse
 import mojatinysec_response as watchdog_response
 import mojatinysec_shadow as shadow
 import mojatinysec_watchdog as watchdog
@@ -295,7 +296,8 @@ class Config:
             with open(path, encoding="utf-8") as file:
                 raw = json.load(file)
         config = settings(raw, "mode scope sources allow geo reputation rules graylog publish_lock fleet refresh_limits "
-                          "port_policies watchdog_response")
+                          "port_policies watchdog_response pulse")
+        self.pulse = pulse.options(config.get("pulse", {}))
         self.raw = config
         refresh = settings(config.get("refresh_limits", {}), "reputation_changes cidr_coverage_percent")
         self.refresh_limits = {name: integer(value, 1, 200000 if name == "reputation_changes" else 1000)
@@ -1311,7 +1313,7 @@ def firewall_drift(snapshot, expected, fingerprint=None):
     return issues, replace
 
 
-def runtime_status(record):
+def runtime_status(record, context=None):
     revision = record.get("verification_revision")
     if not isinstance(revision, str):
         return "unverified", None
@@ -1320,6 +1322,8 @@ def runtime_status(record):
     except (OSError, ValueError):
         return "unavailable", None
     if isinstance(reply, dict) and reply.get("ok") is True and reply.get("verification_revision") == revision:
+        if context is not None and isinstance(reply.get("pulse"), dict):
+            context["pulse"] = reply["pulse"]
         return "running", reply.get("log_sources")
     return "unverified", None
 
@@ -1340,7 +1344,7 @@ def firewall_status(*, deadline=None):
         last_contact = active["policy_engine"].get("last_contact")
         status = "connected" if type(last_contact) is int and 0 <= time.time() - last_contact <= 15 else "disconnected"
         context["policy_engine"] = {"state": status, "last_contact": last_contact}
-    verifier, sources = runtime_status(active)
+    verifier, sources = runtime_status(active, context)
     if isinstance(sources, dict):
         context["log_sources"] = sources
     try:
@@ -1429,6 +1433,12 @@ def print_firewall_status(report):
         print(f"Policy engine: {engine_status['state']}")
     if mode := report.get("policy_mode"):
         print(f"Recorded policy mode: {mode}")
+    if sample := report.get("pulse"):
+        age = int(time.time()) - sample["sampled"]
+        state = "stale" if age > pulse.TTL or age < 0 else f"{age}s ago"
+        print(f"Pulse ({state}): " + ", ".join(f"{k}={v}" for k, v in sample["metrics"].items()))
+        print("  Active: " + (", ".join(sample["active"]) or "none") +
+              " | Unknown: " + (", ".join(sample["unknown"]) or "none"))
     for name, source in report.get("log_sources", {}).items():
         age = source["last_line_age_seconds"]
         last_line = "waiting for first line" if age is None else f"last line {age}s ago"
@@ -2753,12 +2763,14 @@ def fleet_inventory(config, trial=False):
 
 class Runtime:
     reads_logs = True
+    samples_host = True
     waits_for_fleet_snapshot = False
     audit_component = "instance"
     fleet_vote_guard = None
 
     def __init__(self, config, audit):
         self.config = config
+        self.pulse = pulse.Monitor(config.pulse, config.interfaces) if config.pulse and self.samples_host else None
         self.audit = audit
         self.enforce = config.mode == "enforce"
         self.followers = [Follower(source) for source in config.sources] if self.reads_logs else []
@@ -3120,6 +3132,10 @@ class Runtime:
                 break
 
     def switch(self, config, data, versions):
+        if (config.pulse, config.interfaces) != (self.config.pulse, self.config.interfaces):
+            self.pulse = pulse.Monitor(config.pulse, config.interfaces) if config.pulse and self.samples_host else None
+            if self.fleet_probe:
+                self.fleet_probe.pulse = None
         fleet_changed = config.fleet_snapshot_settings != self.config.fleet_snapshot_settings
         if self.fleet_probe and self.config.fleet_report_local_bans and not config.fleet_report_local_bans:
             self.fleet_probe.clear_local_bans()
@@ -3175,6 +3191,8 @@ class Runtime:
             result = {"verification_revision": self.verification_revision if self.running else None}
             if self.running and request.get("log_sources") is True:
                 result["log_sources"] = self.log_source_status(time.monotonic())
+                if self.pulse and self.pulse.report:
+                    result["pulse"] = self.pulse.status()
             return result
         if action in ("watchdog-status", "watchdog-hold", "watchdog-ban-ip", "watchdog-cancel"):
             return self.watchdog_command(action, request)
@@ -3626,6 +3644,10 @@ class Runtime:
                     watchdog_at = start + watchdog_seconds
                 self.expire_trial(start)
                 self.report_watchdog_expiry(start)
+                if self.pulse:
+                    self.pulse.tick(start, self.audit)
+                    if self.fleet_probe and self.config.pulse.get("report_to_fleet"):
+                        self.fleet_probe.pulse = self.pulse.report
                 if self.control:
                     self.control.poll(self, max(self.trial.deadline, self.retry_rollback_at) if self.trial else None)
                 if start >= firewall_at:
@@ -3780,6 +3802,8 @@ class FirewallRuntime(Runtime):
             if generation == self.engine_generation and "log_sources" in request:
                 self.record_engine_sources(request["log_sources"])
             reply = {"generation": self.engine_generation, "trial": bool(self.trial), "log_sources_supported": True}
+            if self.pulse and self.config.pulse.get("report_to_fleet") and self.pulse.report:
+                reply["pulse"] = self.pulse.report
             if self.last_engine_unban and generation == self.last_engine_unban[0]:
                 _, target, trial = self.last_engine_unban
                 return {**reply, "unban": [target, trial]}
@@ -3883,6 +3907,7 @@ class FirewallRuntime(Runtime):
 
 
 class RemoteRuntime(Runtime):
+    samples_host = False
     waits_for_fleet_snapshot = True
 
     def __init__(self, message, firewall):
@@ -3950,6 +3975,8 @@ class RemoteRuntime(Runtime):
         message = self.firewall.request("policy", generation=self.generation, **fields)
         self.log_sources_supported = message.get("log_sources_supported") is True
         if message["generation"] == self.generation:
+            if self.fleet_probe:
+                self.fleet_probe.pulse = message.get("pulse") if self.config.pulse and self.config.pulse.get("report_to_fleet") else None
             return
         self.report_sources_at = 0
         if "unban" in message:

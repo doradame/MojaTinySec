@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, and Fleet Guard coordinators or probes, including Authelia and Resend.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia and Resend.
 ---
 
 # Install MojaTinySec
@@ -15,6 +15,8 @@ When the operator provides Graylog input details, follow [Configure Graylog for 
 For geographic access control on Plesk with Dovecot, follow [Protect IMAP without changing mail delivery](references/plesk-imap.md).
 
 For exposure drift or Fleet MCP, follow the [Exposure Watchdog guide](../../../docs/watchdog.md). Start with an approved baseline and read-only observation. Use the Assisted and standing-grant procedures only for the explicitly authorized host and test scope.
+
+For high CPU, memory pressure, disk growth, I/O or network anomalies, use [Pulse](../../../docs/pulse.md). Start with local sampling on one approved host. Preserve the existing ingress scope. Enable process and Docker attribution or Fleet reporting only when requested. Check the latest sample, coverage and open alerts after two intervals. Explain any missing metrics and keep workload identifiers local. Never infer an attacker or change firewall policy from resource usage alone.
 
 ## Inspect the target
 

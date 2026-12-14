@@ -13,11 +13,13 @@ sh -n install.sh
 sh -n tests/firewall-smoke.sh
 ```
 
+Run `PYTHONPATH=. python3 tests/benchmark_pulse.py` on Linux before tagging a release. The [footprint check](docs/pulse.md#release-budget) runs on pull requests, main and version tags. Record the JSON for comparison and investigate a failed budget before publishing.
+
 CI also lints and type-checks every change. To run the same checks locally, `pip install ruff mypy coverage` and run:
 
 ```sh
 python3 -m ruff check .
-python3 -m mypy mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py mojatinysec_watchdog.py mojatinysec_mcp.py mojatinysec_shadow.py mojatinysec_response.py
+python3 -m mypy mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py mojatinysec_watchdog.py mojatinysec_mcp.py mojatinysec_shadow.py mojatinysec_response.py mojatinysec_pulse.py
 python3 -m coverage run -m unittest discover -s tests && python3 -m coverage report --include='mojatinysec*'
 ```
 

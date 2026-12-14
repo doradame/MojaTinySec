@@ -959,6 +959,48 @@ class FleetTests(unittest.TestCase):
                 "tracking_partial": False, "sources": {"host_ipv4": "complete", "host_ipv6": "partial", "docker": "disabled"},
                 "findings": [{"finding": "unexpected", "current": True, "kind": "host", "protocol": "tcp", "port": 5173, "bind": "0.0.0.0"}]}
 
+    def test_pulse_latest_only_schema_revocation_and_no_votes(self):
+        _, node = self.enroll("alpha")
+        sample = {"sampled": self.now, "metrics": {"cpu_pct": 96}, "active": ["cpu_pct"],
+                  "unknown": sorted(set(fleet.pulse.LIMITS) - {"cpu_pct"})}
+        payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        with fleet.Coordinator(0, self.state) as server:
+            answer = self.sync_http(server, node, dict(payload, pulse=sample))
+        self.assertEqual(answer["pulse_ack"], fleet.signal_receipt(sample))
+        for bad in (dict(sample, metrics={"cpu_pct": False}), dict(sample, sampled=self.now - 91),
+                    dict(sample, sampled=self.now + 31), dict(sample, active=[{}]), dict(sample, workloads={}),
+                    dict(sample, unknown=[]), dict(sample, active=["cpu_pct", "cpu_pct"])):
+            with self.assertRaises(ValueError):
+                fleet.sync(self.state, node, dict(payload, pulse=bad), self.now)
+        fleet.sync(self.state, node, dict(payload, pulse=dict(sample, sampled=self.now-1, active=[])), self.now)
+        data = fleet.dashboard_data(self.state, self.now)
+        self.assertEqual(data["pulses"], [("alpha", sample)])
+        self.assertEqual(data["signals"], [])
+        self.assertEqual(data["leases"], [])
+        self.assertIn("cpu_pct", fleet.dashboard(data, self.now))
+        self.assertIn("Stale", fleet.dashboard(data, self.now + 91))
+        fleet.revoke(self.state, "alpha", self.now + 200)
+        self.assertEqual(fleet.dashboard_data(self.state, self.now + 200)["pulses"], [])
+
+    def test_pulse_negotiation_and_idempotent_ack(self):
+        probe = fleet.Probe(self.url, "secret", "observe", False, None, Mock())
+        payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        probe.pulse = {"sampled": self.now, "metrics": {}, "active": [], "unknown": list(fleet.pulse.LIMITS)}
+        identity = fleet.identity()
+        with patch.object(fleet, "request", return_value={"coordinator": dict(identity, capabilities=[])}) as request:
+            probe.exchange(payload, None)
+            self.assertNotIn("pulse", request.call_args.args[2])
+            request.return_value = {"coordinator": identity}
+            probe.exchange(payload, None)
+            self.assertNotIn("pulse", request.call_args.args[2])
+            probe.exchange(payload, None)
+            self.assertEqual(request.call_args.args[2]["pulse"], probe.pulse)
+            request.return_value = {"coordinator": identity, "pulse_ack": fleet.signal_receipt(probe.pulse)}
+            probe.exchange(payload, None)
+            self.assertEqual(request.call_args.args[2]["pulse"], probe.pulse)
+            probe.exchange(payload, None)
+            self.assertNotIn("pulse", request.call_args.args[2])
+
     def test_watchdog_snapshot_is_acknowledged_and_never_used_for_voting(self):
         _, node = self.enroll("alpha")
         snapshot = self.exposure_summary()

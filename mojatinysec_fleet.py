@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 import mojatinysec_http as http_guard
 import mojatinysec_mcp as mcp
+import mojatinysec_pulse as pulse
 import mojatinysec_response as response_gate
 import mojatinysec_watchdog as watchdog
 
@@ -91,14 +92,16 @@ QUORUM_PROOF = "quorum-proof-v1"
 LOCAL_BANS = "local-ban-history-v1"
 WATCHDOG = "watchdog-exposure-v1"
 WATCHDOG_ACTIONS = response_gate.ACTION_CAPABILITY
+PULSE = "pulse-v1"
 CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK,
-                QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS)
+                QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS, PULSE)
 CAPABILITY_LABELS = {
     "quarantines-v1": "Fleet quarantines",
     "signals-v1": "Rule votes",
     "reportedip-v1": "ReportedIP snapshots",
     LOCAL_BANS: "Local ban history",
     WATCHDOG: "Exposure watchdog",
+    PULSE: "Pulse resource monitoring support",
     WATCHDOG_ACTIONS: "Signed watchdog response support",
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
@@ -121,7 +124,7 @@ def build_version():
     build = hashlib.sha256()
     for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
                  folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py",
-                 folder / "mojatinysec_shadow.py", folder / "mojatinysec_response.py"):
+                 folder / "mojatinysec_shadow.py", folder / "mojatinysec_response.py", folder / "mojatinysec_pulse.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
     return "0.3.0-dev+" + build.hexdigest()[:12]
 
@@ -437,6 +440,8 @@ HISTORY_SCHEMA = (
 
 
 def ensure_history(db):
+    db.execute("CREATE TABLE IF NOT EXISTS pulse_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
+               "summary TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS watchdog_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
                "summary TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS watchdog_response (slot INTEGER PRIMARY KEY CHECK(slot=1), "
@@ -611,6 +616,7 @@ def revoke(path, probe, now=None):
         db.execute("DELETE FROM invites WHERE name=?", (probe,))
         db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
+        db.execute("DELETE FROM pulse_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM watchdog_reports WHERE probe=?", (probe,))
         db.execute("UPDATE watchdog_response SET outcome='withdrawn' WHERE probe=? AND outcome='queued'", (probe,))
         return withdraw_votes(db, probe, now, "probe revoked")
@@ -630,7 +636,7 @@ def release(path, ip, now=None):
 
 def validated_sync(payload, now):
     if (not isinstance(payload, dict) or set(payload) - {
-            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action"} != {
+            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action", "pulse"} != {
             "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
@@ -759,6 +765,7 @@ def sync(path, node_token, payload, now, *, optional_reply=None):
         authorized_probe(db, digest)
         events, guards, info = validated_sync(payload, now)
         snapshot = watchdog.validate_summary(payload["watchdog"]) if "watchdog" in payload else None
+        sample = pulse.validate(payload["pulse"], now) if "pulse" in payload else None
         if snapshot is not None and snapshot["observed_at"] > now + 30:
             raise ValueError("exposure observation is ahead of coordinator clock")
         reports = payload.get("local_bans", [])
@@ -773,6 +780,10 @@ def sync(path, node_token, payload, now, *, optional_reply=None):
                 local_bans.append((entry["stamp"], public_ip(entry["ip"]), name(entry["source"]), name(entry["rule"])))
         db.execute("BEGIN IMMEDIATE")
         probe = authorized_probe(db, digest)
+        if sample is not None:
+            db.execute("INSERT INTO pulse_reports VALUES (?,?,?) ON CONFLICT(probe) DO UPDATE SET "
+                       "sampled=excluded.sampled,summary=excluded.summary WHERE excluded.sampled > pulse_reports.sampled",
+                       (probe, sample["sampled"], json.dumps(sample, separators=(",", ":"))))
         if optional_reply is not None and "watchdog_action" in payload:
             sync_watchdog_action(db, probe, payload["watchdog_action"], now, optional_reply)
         if snapshot is not None and snapshot["observed_at"] >= now - watchdog.SUMMARY_TTL:
@@ -928,6 +939,8 @@ def dashboard_data(path, now, days=1):
         local_bans = [dict(row) for row in db.execute(
             "SELECT seen,probe,ip,source,rule FROM local_ban_history WHERE seen BETWEEN ? AND ? "
             "ORDER BY seen DESC,probe DESC,ip DESC,source DESC,rule DESC LIMIT 100", (now - days * 86400, now))]
+        pulses = [(row["probe"], json.loads(row["summary"])) for row in db.execute(
+            "SELECT probe,summary FROM pulse_reports JOIN probes ON probe=name WHERE revoked=0 ORDER BY probe")]
         watchdogs = [(row["probe"], json.loads(row["summary"])) for row in db.execute(
             "SELECT probe,summary FROM watchdog_reports JOIN probes ON probe=name WHERE revoked=0 ORDER BY probe")]
         guard_reports = db.execute(
@@ -938,7 +951,7 @@ def dashboard_data(path, now, days=1):
     guards = [(row["probe"], row["seen"], guard) for row in guard_reports for guard in json.loads(row["guards"])]
     return {"probes": probes, "leases": active, "signals": signals, "total": total, "days": days,
             "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived,
-            "http_guards": guards, "local_bans": local_bans, "watchdogs": watchdogs, **meta}
+            "http_guards": guards, "local_bans": local_bans, "watchdogs": watchdogs, "pulses": pulses, **meta}
 
 
 def dashboard(data, now):
@@ -1043,6 +1056,17 @@ def dashboard(data, now):
     if exposures:
         content += table("Exposure watchdog", ("Probe", "Observed UTC", "Comparison", "Sources", "Findings"),
                          exposures, "No exposure snapshots.")
+    if data.get("pulses"):
+        rows = []
+        for probe, sample in data["pulses"]:
+            fresh = -30 <= now - sample["sampled"] <= pulse.TTL
+            flags = ", ".join(sample["active"]) or "No alerts"
+            if sample["unknown"]:
+                flags += " · Unknown: " + ", ".join(sample["unknown"])
+            rows.append((esc(probe), clock(sample["sampled"]), esc(flags) if fresh else "Stale",
+                         *(esc(sample["metrics"].get(k, "—")) if fresh else "—" for k in pulse.LIMITS)))
+        content += table("Pulse", ("Probe", "Sample UTC", "Status", "CPU %", "RAM %", "Swap %", "Root %",
+                                   "Growth KiB/s", "I/O PSI %", "RX KiB/s", "TX KiB/s"), rows, "")
     content += table("Temporary HTTP guards", ("Probe", "Proxy", "Guard", "Revision", "Request", "Status", "Expires UTC"),
                      guards, "No HTTP guard configuration reported by probes.")
     content += table("Active quarantines", ("Address", "Confirmed by", "Started UTC", "Expires UTC"),
@@ -1482,6 +1506,8 @@ class Handler(BaseHTTPRequestHandler):
                           **self.server.reportedip(payload["feed_version"]), **extensions}
                 if "local_bans" in payload:
                     answer["local_bans_ack"] = signal_receipt(payload["local_bans"])
+                if "pulse" in payload:
+                    answer["pulse_ack"] = signal_receipt(payload["pulse"])
                 if "watchdog" in payload:
                     answer["watchdog_ack"] = signal_receipt(payload["watchdog"])
                 if payload.get("quorum_proof"):
@@ -1691,6 +1717,7 @@ class Probe:
         self.parse_feed = parse_feed
         self.audit = audit_log
         self.http_guards = http_guards
+        self.pulse = self.pulse_ack = None
         self.watchdog_snapshot = watchdog_snapshot
         self.watchdog_ack = None
         self.watchdog_warn_at = 0
@@ -1858,6 +1885,12 @@ class Probe:
                 if len(json.dumps(candidate, separators=(",", ":")).encode()) <= MAX_REQUEST:
                     extensions["watchdog"] = snapshot
                     exposure_receipt = receipt
+        sample = self.pulse
+        if (sample and self.coordinator and self.coordinator["protocol"] == PROTOCOL
+                and PULSE in self.coordinator["capabilities"] and time.monotonic() >= self.retry_extensions_at
+                and sample["sampled"] >= int(time.time()) - pulse.TTL and signal_receipt(sample) != self.pulse_ack
+                and len(json.dumps(base | extensions | {"pulse": sample}, separators=(",", ":")).encode()) <= MAX_REQUEST):
+            extensions["pulse"] = sample
         signatures = extensions.get("vote_signatures")
         if signatures:
             self.vote_signature_ack_required = True
@@ -1891,6 +1924,8 @@ class Probe:
                     if not self.local_bans or self.local_bans[0] is not entry:
                         break
                     self.local_bans.popleft()
+        if "pulse" in extensions and response.get("pulse_ack") == signal_receipt(sample):
+            self.pulse_ack = response["pulse_ack"]
         if exposure_receipt and response.get("watchdog_ack") == exposure_receipt:
             self.watchdog_ack = exposure_receipt
         signatures_confirmed = bool(signatures and response.get("vote_signatures_ack") == signal_receipt(signatures))
@@ -1902,7 +1937,7 @@ class Probe:
         if not self.coordinator_seen or self.coordinator != coordinator:
             self.coordinator_seen = True
             self.coordinator = coordinator
-            self.watchdog_ack = None
+            self.watchdog_ack = self.pulse_ack = None
             self.retry_extensions_at = 0
             if coordinator is not None:
                 self.legacy_guards = True

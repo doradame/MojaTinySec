@@ -108,6 +108,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Fleet Guard](docs/fleet.md) | Private fleet quarantines, probe enrollment, HTTPS dashboard, and Wazuh coexistence |
 | [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor admin sign-in and email verification for authenticator enrollment |
 | [Temporary HTTP guards](docs/http-guard.md) | Preview and pause one HTTP operation on Caddy, Nginx, or Apache until a UTC expiry |
+| [Pulse](docs/pulse.md) | Spot sustained resource anomalies locally and optionally share aggregate readings with Fleet |
 | [Exposure Watchdog](docs/watchdog.md) | Detect unexpected bindings, review Fleet evidence over MCP, and test temporary responses in a lab |
 | [Architecture](docs/architecture.md) | Packet path, trust boundaries, and state ownership |
 | [Process isolation](docs/privilege-separation.md) | Optional unprivileged policy engine and privileged firewall service |
