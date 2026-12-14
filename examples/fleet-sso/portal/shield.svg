@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="164" height="96" viewBox="0 0 164 96" fill="none">
+  <defs>
+    <linearGradient id="facet" x1="0" y1="0" x2="0.9" y2="1">
+      <stop stop-color="#d5ffea"/>
+      <stop offset="1" stop-color="#5bdeba"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="#74eac1">
+    <circle cx="82" cy="48" r="46" opacity=".14"/>
+    <circle cx="82" cy="48" r="39" stroke-dasharray="1 4" opacity=".36"/>
+    <path d="M7 48h36m78 0h36" opacity=".35"/>
+  </g>
+  <g fill="#89e6c6">
+    <circle cx="36" cy="48" r="2.5"/><circle cx="128" cy="48" r="2.5"/>
+    <path d="m23 24 1 4 4 1-4 1-1 4-1-4-4-1 4-1zm118 36 1 4 4 1-4 1-1 4-1-4-4-1 4-1z"/>
+  </g>
+  <path fill="url(#facet)" d="M82 15 110 26v18c0 17-11 27-28 37-17-10-28-20-28-37V26z"/>
+  <path fill="#21876e" opacity=".26" d="M82 15 110 26v18c0 17-11 27-28 37z"/>
+  <path fill="#0c2321" d="m63 55 6-24 13 13 13-13 6 24-6 5-4-15-9 10-9-10-4 15z"/>
+  <path fill="#0c2321" d="m82 59 4 4-4 4-4-4z"/>
+</svg>

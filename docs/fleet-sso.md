@@ -75,6 +75,21 @@ users:
 
 Store these files outside the checkout. Preserve the session secret and storage key across upgrades. Authelia connects to Resend using implicit TLS on `smtp.resend.com:465`. The startup SMTP check is disabled so existing admins can still sign in during an SMTP outage. Test verification delivery during first enrollment.
 
+## Fleet Guard sign-in
+
+The bundled Authelia image includes a dark Fleet Guard sign-in page. The logo, background and styles ship with the frontend. The browser does not need a third-party font or image service. Authelia still renders the password fields, localized text, language selector, verification prompts and account settings. The existing cookie scope, access policy and two-factor requirement are unchanged.
+
+For an existing SSO stack, use the same Compose project, environment and mounts. Rebuild and recreate Authelia to pick up a presentation-only change. Restarting the old image keeps its old frontend.
+
+```sh
+fleet_sso build authelia
+fleet_sso up -d --wait --no-deps authelia
+```
+
+Open the Fleet URL in a private window. Check the redirect to your configured login hostname, switch languages and use the keyboard to reach the username, password, visibility toggle and submit button. Complete the second factor and verify that the dashboard opens. Repeat on a narrow screen. Keep the previous image available for rollback and preserve the Authelia database and secrets. For a full upgrade follow the procedure below.
+
+The [presentation files](../examples/fleet-sso/portal/) apply during the pinned frontend build. If the expected upstream layout changes, review the build-time edits before updating Authelia. A separately managed identity provider keeps its own appearance.
+
 ## Start and verify
 
 Run from the root of the checkout. For migration from the standalone profile, preserve the coordinator's state directory and public URL. Stop its old listener before starting the gateway on the same IP and port. Initialize the Fleet Guard database only for a fresh installation.

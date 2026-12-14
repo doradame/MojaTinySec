@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1440 900" preserveAspectRatio="none">
+  <defs>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <circle cx="18" cy="18" r="1" fill="#91ebce" opacity=".12"/>
+    </pattern>
+    <radialGradient id="halo">
+      <stop stop-color="#55e1b5" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#55e1b5" stop-opacity="0"/>
+    </radialGradient>
+    <g id="hill">
+      <path id="line" d="M-1080 0C-890-870-117-904-92-513S464-302 491 28 12 266-90 498-1070 762-1080 0Z"/>
+      <use xlink:href="#line" transform="scale(.97)"/>
+      <use xlink:href="#line" transform="scale(.94)"/>
+      <use xlink:href="#line" transform="scale(.91)"/>
+      <use xlink:href="#line" transform="scale(.88)"/>
+      <use xlink:href="#line" transform="scale(.85)"/>
+      <use xlink:href="#line" transform="scale(.82)"/>
+    </g>
+    <g id="range" fill="none" stroke="#61ddbe" stroke-width="1" opacity=".21">
+      <use xlink:href="#hill" transform="scale(1.32)"/>
+      <use xlink:href="#hill" transform="scale(1.045)"/>
+      <use xlink:href="#hill" transform="scale(.828)"/>
+      <use xlink:href="#hill" transform="scale(.655)"/>
+      <use xlink:href="#hill" transform="scale(.519)"/>
+      <use xlink:href="#hill" transform="scale(.411)"/>
+      <use xlink:href="#hill" transform="scale(.326)"/>
+    </g>
+    <g id="node">
+      <circle r="42" fill="url(#halo)"/>
+      <circle r="11" fill="none" stroke="#8ffed4" stroke-opacity=".43"/>
+      <circle r="3" fill="#90fed2"/>
+    </g>
+  </defs>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
+  <use xlink:href="#range" transform="translate(-60 655) rotate(-21)"/>
+  <use xlink:href="#range" transform="translate(1520 220) rotate(151)"/>
+  <g opacity=".8">
+    <path d="M-6 607 139 496 288 531 380 342M1456 350 1292 465 1170 420 1075 620" fill="none" stroke="#8ceecb" stroke-dasharray="3 7" opacity=".44"/>
+    <use xlink:href="#node" x="139" y="496"/>
+    <use xlink:href="#node" x="288" y="531"/>
+    <use xlink:href="#node" x="380" y="342"/>
+    <use xlink:href="#node" x="1292" y="465"/>
+    <use xlink:href="#node" x="1170" y="420"/>
+    <use xlink:href="#node" x="1075" y="620"/>
+  </g>
+</svg>

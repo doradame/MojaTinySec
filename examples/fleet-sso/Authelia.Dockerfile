@@ -31,8 +31,10 @@ RUN mkdir /opt/pnpm \
     else \
         ln -s /opt/pnpm/dist/pnpm.mjs /usr/local/bin/pnpm; \
     fi \
-    && pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only \
-    && pnpm run build
+    && pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
+
+COPY examples/fleet-sso/portal/ /tmp/fleet-portal/
+RUN node /tmp/fleet-portal/apply.mjs && pnpm run build
 
 FROM source AS build
 

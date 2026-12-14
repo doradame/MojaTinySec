@@ -15,3 +15,7 @@
 !examples/fleet-sso/Caddy.Dockerfile
 !examples/fleet-sso/Authelia.Dockerfile
 !examples/fleet-sso/su-exec.LICENSE
+!examples/fleet-sso/portal/
+!examples/fleet-sso/portal/*.svg
+!examples/fleet-sso/portal/apply.mjs
+!examples/fleet-sso/portal/fleet.css
