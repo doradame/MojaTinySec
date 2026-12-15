@@ -1,0 +1,13 @@
+# Verify protection and coverage
+
+Start with the user's question and target. For a fleet overview, use the existing authenticated console. For one service, select the probe and establish the intended ingress path, protocol, port, address and proxy or Docker mapping. Keep local observations separate from what an authorized client has actually tested.
+
+| Question | Evidence and next decision |
+| --- | --- |
+| Is the probe working? | Check last sync, local and Fleet modes, trial state, negotiated capabilities and age of each individual report. An online probe can have a stale observer. On older builds use the available local commands and name the missing capability. |
+| Is Docker covered? | In Health & exposure read host IPv4, host IPv6 and Docker separately. Disabled means excluded, unavailable means collection failed, partial means positive observations only. A complete inventory covers that sample. Verify a fresh timer sample after manual tests. The stock timer is host-only. A host-only match is valid for an intentionally host-only baseline. For a mixed baseline, report any unverified mappings even when another service shows drift. Never grant the timer the Docker socket to remove a warning. |
+| Did a listener disappear? | Compare current and previous findings, baseline revision, sample time and coverage. Look for an explicit resolution in the local journal. A shortened list, saturated tracking or pending confirmation cannot establish resolution. Use the same privileges as the observer for comparison. Consult [Watchdog](../../../../docs/watchdog.md) for a separate authorized Docker check. |
+| Is the service protected? | Compare the effective address, ingress interface, original host port and protocol with current policy and live firewall evidence. Distinguish observation, trial, enforcement, exceptions and unknown state. Verify log freshness and address attribution independently. Check Publish Lock against the actual forwarded connection path. |
+| What does the certificate show? | Use [tls-check](../../../../docs/operations.md#check-a-tls-certificate-and-the-negotiated-group) only for the operator's endpoint. Report the client vantage point, trust, expiry, leaf key, negotiated group and unknowns. Keep certificate authentication and session key exchange separate. |
+
+Return a short table in the user's language with the target, expected protection, observed state, evidence time and next check. Prioritize unverified management access and failed enforcement. Offer the smallest relevant remediation and its rollback. Never enable unrelated features to complete an overview.

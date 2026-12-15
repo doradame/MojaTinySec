@@ -263,15 +263,24 @@ def record(path, desired, observed, report, *, snapshot=None):
                 pass
         write_document(path, payload)
         if snapshot is not None:
-            active = sorted(key for key, (enabled, _) in tracks.items() if enabled)
+            def current(label, item):
+                if label == "unexpected":
+                    return item in observed
+                return item not in observed and report["sources"][item.source] == "complete"
+
+            def priority(key):
+                label, item = key
+                # A current exposure with complete evidence must survive unrelated outages.
+                return (not current(label, item), label != "unexpected",
+                        report["sources"][item.source] != "complete", item)
+
+            active = sorted((key for key, (enabled, _) in tracks.items() if enabled), key=priority)
             summary = {
                 "observed_at": report["observed_at"], "desired_revision": revision_id,
                 "sources": report["sources"], "state": report["state"],
                 "confirmed": len(active), "tracking_partial": saturated,
                 "findings": [
-                    {"finding": label, "current": (item in observed if label == "unexpected"
-                                                   else item not in observed and report["sources"][item.source] == "complete"),
-                     **item.report()}
+                    {"finding": label, "current": current(label, item), **item.report()}
                     for label, item in active[:MAX_SUMMARY_FINDINGS]
                 ],
             }

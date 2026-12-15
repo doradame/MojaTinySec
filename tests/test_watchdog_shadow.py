@@ -36,6 +36,25 @@ class ShadowTests(unittest.TestCase):
             {"probe": "pilot", "last_sync": now, "summary": report}]}))
         self.view.chmod(0o640)
 
+    def test_omission_is_not_resolution(self):
+        for loss in ("debounce", "saturation", "truncation"):
+            with self.subTest(loss=loss):
+                state = self.directory / loss
+                self.snapshot(self.now)
+                self.assertTrue(shadow.assess(self.view, state, None, self.now)["reviews"])
+                self.snapshot(self.now + 30, current=False, has_finding=loss == "debounce")
+                view = json.loads(self.view.read_text())
+                summary = view["probes"][0]["summary"]
+                if loss == "truncation":
+                    summary["confirmed"] = 25
+                    summary["findings"] = [{"kind": "host", "protocol": "tcp", "port": i, "bind": "0.0.0.0",
+                                                "current": True, "finding": "missing"} for i in range(1, 25)]
+                summary["tracking_partial"] = loss == "saturation"
+                self.view.write_text(json.dumps(view))
+                self.assertFalse(shadow.assess(self.view, state, None, self.now + 30)["reviews"])
+                self.snapshot(self.now + 60)
+                self.assertFalse(shadow.assess(self.view, state, None, self.now + 60)["reviews"])
+
     def test_only_new_current_confirmed_evidence_is_reviewed(self):
         self.snapshot(self.now, current=False)
         self.assertEqual(shadow.assess(self.view, self.state, None, self.now)["reviews"], {})

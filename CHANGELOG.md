@@ -2,6 +2,15 @@
 
 Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+- Keep newly observed, confirmed exposures visible when many expected services disappear. Preserve previous Shadow reviews across incomplete observations.
+- Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
+
+### Added
+- Italian and English Fleet console and Authelia controls, filtered event exports and opt-in SSO operator actions.
+
 ## 0.3.0-rc.1 — 2026-12-14
 
 ### Added

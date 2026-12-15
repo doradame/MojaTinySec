@@ -33,8 +33,10 @@ def eligible(view, now, *, require_online=False):
             continue
         if not summary or not -30 <= now - summary["observed_at"] <= watchdog.SUMMARY_TTL:
             continue
-        # A degraded source cannot establish that a previous finding cleared.
-        if all(state in ("complete", "disabled") for state in summary["sources"].values()):
+        # Missing detail or a pending resolution cannot clear a previous review.
+        if (not summary["tracking_partial"] and summary["confirmed"] == len(summary["findings"])
+                and all(item["current"] for item in summary["findings"] if item["finding"] == "unexpected")
+                and all(state in ("complete", "disabled") for state in summary["sources"].values())):
             observed_probes.add(row["probe"])
         for target in watchdog.confirmed_exposures(summary):
             reference, evidence = watchdog.exposure_evidence(row["probe"], summary["desired_revision"], target)

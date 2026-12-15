@@ -41,6 +41,8 @@ sudo systemctl enable --now mojatinysec-watchdog.timer
 
 The timer runs as a dynamic unprivileged user and receives the baseline through systemd credentials. It writes reconciliation state in its own private state directory and emits structured journal events. Its stock profile observes host listeners and has no access to the Docker socket or the firewall control socket.
 
+After a manual Docker check, wait for a new timer run. Check the timestamp in `sudo systemctl status mojatinysec-watchdog.timer` and compare the latest `observed_at` and `sources` in the timer snapshot with **Health & exposure** in Fleet. A manual run does not grant Docker visibility to the timer. A host-only baseline can match while Docker is disabled. A desired Docker mapping without inventory leaves verification incomplete. A simultaneous confirmed host change can still produce drift. Read each source separately. Historical coverage describes only the last sample. Publish Lock is an independent ingress control.
+
 Two observations within three minutes confirm an unexpected or missing binding. Two confirming observations resolve the finding. Loss of visibility leaves open findings pending a conclusive observation. A baseline change resets reconciliation to the approved revision. The journal includes `watchdog_exposure_opened`, `watchdog_exposure_resolved`, and `watchdog_observation_health`. Stop and disable the timer before removing or rolling back its executable.
 
 ## Design record
@@ -54,6 +56,8 @@ Fleet receives typed, bounded observations and exposes a separate file for the M
 ## Report a summary to Fleet
 
 Upgrade the coordinator first. Install the same build on reporting probes before setting `fleet.watchdog_snapshot` to the absolute path of an observer snapshot. The bundled timer writes `/var/lib/mojatinysec-watchdog/snapshot.json`. This file contains the latest observation time, revision, source coverage and up to 24 confirmed findings. It omits the full listener inventory, process details and log paths.
+
+The 8 KiB snapshot prioritizes current unexpected bindings on complete sources, then other current unexpected bindings, current missing bindings and finally prior findings awaiting resolution. Ties use stable endpoint ordering. The total includes all tracked confirmations. More confirmations than visible entries indicate a shortened list. `tracking_partial` separately indicates that the local tracking limit was reached. Inspect the local journal for confirmed transitions and repeat the one-shot inventory with matching permissions to inspect current bindings. A binding omitted from the snapshot cannot authorize a hold. Shadow retains previous reviews through a truncated snapshot or pending resolution.
 
 A probe reads the file using its existing service identity. On a host with process isolation, set a local drop-in for the observer to use the reporting `mojatinysec-engine` account with `DynamicUser=no` and `User=mojatinysec-engine`. Stop the observer before changing its service identity and check its state directory and read access on the first run. For a manually scheduled observer, use `--state` and `--snapshot` with separate files in the same private directory. Keep both paths protected from untrusted writers.
 

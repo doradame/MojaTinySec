@@ -22,6 +22,49 @@ class WatchdogTests(unittest.TestCase):
         self.state = self.directory / "state.json"
         self.health = {"host_ipv4": "complete", "host_ipv6": "complete", "docker": "disabled"}
 
+    def test_exposure_priority_at_summary_boundary(self):
+        new = watch.endpoint("host", "tcp", 5173, "0.0.0.0")
+        for missing, extra in [(22, 1), (23, 1), (24, 1), (25, 2), (0, 27), (32, 32)]:
+            with self.subTest(missing=missing, extra=extra):
+                desired = {watch.endpoint("host", "tcp", 8000+i, "0.0.0.0") for i in range(missing)}
+                observed = {watch.endpoint("host", "tcp", 5173+i, "0.0.0.0") for i in range(extra)}
+                snapshot = self.directory / f"snapshot-{missing}"
+                previous = None
+                for elapsed in (10, 70, 130):
+                    report = watch.compare(desired, observed, self.health, 1000 + elapsed)
+                    with patch.object(watch.time, "monotonic_ns", return_value=elapsed * watch.SECOND_NS):
+                        watch.record(self.directory / f"state-{missing}", desired, observed, report, snapshot=snapshot)
+                    summary = watch.read_summary(snapshot)
+                    self.assertLessEqual(snapshot.stat().st_size, 8192)
+                    self.assertFalse(summary["tracking_partial"])
+                    if elapsed == 10:
+                        self.assertEqual(summary["confirmed"], 0)
+                        continue
+                    self.assertEqual(summary["confirmed"], missing + extra)
+                    self.assertEqual(len(summary["findings"]), min(24, missing + extra))
+                    self.assertIn(new, list(watch.confirmed_exposures(summary)))
+                    self.assertEqual(list(watch.confirmed_exposures(summary)), sorted(observed)[:24])
+                    if previous is not None:
+                        self.assertEqual(summary["findings"], previous)
+                    previous = summary["findings"]
+
+    def test_current_exposure_precedes_previous_and_partial_findings(self):
+        older = {watch.endpoint("host", "tcp", 1000+i, "::") for i in range(24)}
+        docker = watch.endpoint("docker", "tcp", 80, "::", 8080)
+        new = watch.endpoint("host", "tcp", 5173, "0.0.0.0")
+        snapshot = self.directory / "snapshot"
+        for t in (10, 70, 130, 190):
+            observed = {docker} | (older if t < 130 else {new})
+            health = dict(self.health, docker="partial", host_ipv6="complete" if t < 130 else "unavailable")
+            report = watch.compare(set(), observed, health, 1000 + t)
+            with patch.object(watch.time, "monotonic_ns", return_value=t * watch.SECOND_NS):
+                watch.record(self.state, set(), observed, report, snapshot=snapshot)
+        summary = watch.read_summary(snapshot)
+        self.assertEqual(summary["confirmed"], 26)
+        self.assertEqual(list(watch.confirmed_exposures(summary)), [new])
+        self.assertEqual(summary["findings"][0]["port"], 5173)
+        self.assertTrue(any(not row["current"] for row in summary["findings"]))
+
     def test_exact_widening_and_docker_target_change(self):
         local = watch.endpoint("host", "tcp", 9443, "192.0.2.10")
         widened = watch.endpoint("host", "tcp", 9443, "0.0.0.0")

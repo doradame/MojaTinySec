@@ -178,6 +178,30 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(data["total"], 1)
         self.assertEqual(len(data["signals"]), 2)
 
+    def test_visible_source_coverage_and_partial_tracking(self):
+        data = fleet.dashboard_data(self.path, self.now, probe="alpha")
+        sources = {"host_ipv4": "complete", "host_ipv6": "complete", "docker": "disabled"}
+        report = {"sources": sources, "state": "matches", "confirmed": 0, "findings": [], "tracking_partial": False,
+                      "desired_revision": "0"*64, "observed_at": self.now}
+        data["watchdogs"] = [("alpha", report)]
+        html = console.render(data, self.now, view="health")
+        self.assertIn("Docker · disabled", html)
+        self.assertNotIn("Needs attention", html)
+        report["state"] = "unknown"
+        for state in ("disabled", "partial", "unavailable"):
+            sources["docker"] = state
+            html = console.render(data, self.now, view="health")
+            self.assertIn("Incomplete check", html)
+            self.assertIn("Docker · " + state, html)
+        sources["docker"] = "complete"
+        report["tracking_partial"] = True
+        html = console.render(data, self.now, view="health")
+        self.assertIn("Tracking saturated", html)
+        self.assertIn("Docker complete on 1", html)
+        html = console.render(data, self.now + 181, view="health", lang="it")
+        self.assertIn("Copertura storica", html)
+        self.assertIn("Docker completo su 0", html)
+
     def test_operator_origins_and_names(self):
         self.assertEqual(console.Actions("admin", "https://[::1]:8443").origin, "https://[::1]:8443")
         self.assertEqual(console.Actions("admin", "https://fleet.example.org:443").origin, "https://fleet.example.org")

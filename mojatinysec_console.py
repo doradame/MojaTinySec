@@ -130,7 +130,7 @@ def render(data, now, *, lang="en", view="all", action_form=None):
         return italian if it else en
 
     def tr(value):
-        return IT.get(value, value) if it else {"host_ipv4": "Host IPv4", "host_ipv6": "Host IPv6",
+        return IT.get(value, value) if it else {"docker": "Docker", "host_ipv4": "Host IPv4", "host_ipv6": "Host IPv6",
                                                  "not_configured": "Not configured", "deadline_elapsed": "Deadline elapsed"}.get(value, value)
 
     def label(value):
@@ -217,7 +217,7 @@ def render(data, now, *, lang="en", view="all", action_form=None):
     watches = dict(data["watchdogs"])
     states = Counter()
     problems, probe_rows, exposure_rows, pulse_rows = [], [], [], []
-    observed, alerting, sampled = 0, 0, 0
+    observed, docker_complete, alerting, sampled = 0, 0, 0, 0
     for row in data["probes"]:
         name = row["name"]
         state = ("Revoked" if row["revoked"] else "Pending" if not row["seen"]
@@ -278,7 +278,14 @@ def render(data, now, *, lang="en", view="all", action_form=None):
             current = fresh(stamp, now, watchdog.SUMMARY_TTL)
             observed += current
             status = summary["state"] if current else "Stale"
-            health = [f'{label(k)} · {label(v)}' for k, v in summary["sources"].items()]
+            sources = summary["sources"]
+            docker_complete += current and sources["docker"] == "complete"
+            coverage = "<br>".join(f'{label(k)} · {label(sources[k])}' for k in watchdog.SOURCES)
+            if not current:
+                coverage = pill(t("Historical coverage", "Copertura storica"), "warn") + "<br>" + coverage
+            elif status == "unknown":
+                coverage = pill(t("Incomplete check", "Verifica incompleta"), "warn") + "<br>" + coverage
+            health = []
             if not current or status != "matches" or summary["tracking_partial"] or summary["confirmed"]:
                 issues.append("Watchdog · " + (tr(status) if status != "matches" else t("Review findings", "Verifica esiti")))
             if core := summary.get("health"):
@@ -299,10 +306,12 @@ def render(data, now, *, lang="en", view="all", action_form=None):
                 findings.append(f'{label(item["finding"])} {label(item["kind"])} {esc(item["protocol"])}/{item["port"]} '
                                 f'({esc(item["bind"])}){mapping}{suffix}')
             count = f'{summary["confirmed"]} {t("confirmed", "confermati")}'
-            if len(findings) < summary["confirmed"] or summary["tracking_partial"]:
-                count += t(" · Limited", " · Parziale")
+            if len(findings) < summary["confirmed"]:
+                count += f' · {len(findings)} ' + t("shown", "visibili")
+            if summary["tracking_partial"]:
+                count += t(" · Tracking saturated", " · Tracciamento saturo")
             exposure_rows.append((node(name), clock(stamp), pill(tr(status), "ok" if status == "matches" else "warn"),
-                                  fold(t("Inspect", "Dettagli"), "<br>".join(health)),
+                                  coverage, fold(t("Inspect", "Dettagli"), "<br>".join(health)) if health else "—",
                                   fold(count, "<br>".join(findings)) if findings else count,
                                   f'<code>{esc(summary["desired_revision"][:12])}</code>'))
         if issues:
@@ -320,7 +329,7 @@ def render(data, now, *, lang="en", view="all", action_form=None):
     overview += kpi(t("Probes with Pulse alerts", "Sonde in allarme Pulse"), alerting if sampled else "—", f'{sampled} / {enrolled} {t("fresh reports", "dati recenti")}',
                     "bad" if alerting else "")
     overview += kpi(t("Watchdog coverage", "Copertura Watchdog"), f"{observed} / {enrolled}",
-                    t("Fresh observations", "Osservazioni recenti")) + "</dl>"
+                    t(f"Fresh reports · Docker complete on {docker_complete}", f"Dati recenti · Docker completo su {docker_complete}")) + "</dl>"
     if problems:
         overview += f'<section class=attention><h2>{t("Needs attention","Da verificare")} · {len(problems)}</h2><ul>{"".join(problems)}</ul></section>'
     elif not enrolled:
@@ -337,7 +346,7 @@ def render(data, now, *, lang="en", view="all", action_form=None):
                               '<p>' + t("Root filesystem growth and network traffic in KiB/s. I/O shows stall pressure.",
                                         "Crescita del filesystem radice e traffico in KiB/s. I/O indica la pressione di attesa.") + "</p>" if pulse_rows else ""))
         sections.append(table(t("Exposure Watchdog", "Watchdog delle esposizioni"),
-                              "Probe|Sample|Comparison|Health|Findings|Revision", exposure_rows,
+                              "Probe|Sample|Comparison|Sources|Health|Findings|Revision", exposure_rows,
                               t("No Watchdog reports received.", "Nessun rapporto Watchdog ricevuto.")))
         if receipt := data.get("receipt"):
             state = receipt["outcome"]
