@@ -106,6 +106,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Operations](docs/operations.md) | Commands, trial workflow, Graylog, rollback, and troubleshooting |
 | [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
 | [Fleet Guard](docs/fleet.md) | Private quarantines, probe enrollment, [English and Italian console](docs/fleet.md#fleet-console), and Wazuh coexistence |
+| [MojaAgent Inspector](docs/inspector.md) | Optional private case history, questions and scheduled reviews |
 | [VPS services and TLS](docs/fleet.md#vps-services-and-tls) | Opt-in address inventory, controls per ingress port and certificate checks |
 | [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor sign-in, email verification, and [optional console actions](docs/fleet-sso.md#optional-console-actions) |
 | [Temporary HTTP guards](docs/http-guard.md) | Preview and pause one HTTP operation on Caddy, Nginx, or Apache until a UTC expiry |

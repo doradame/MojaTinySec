@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: MIT
+"""Optional server-side Inspector panel. No model or credential in the browser."""
+
+import hmac
+import http.client
+import json
+import re
+import secrets
+import socket
+from threading import BoundedSemaphore
+from urllib.parse import parse_qsl, urlencode
+
+from mojatinysec_console import Actions, clock, esc, pill
+from mojatinysec_fleet import NAME, read_secret
+
+ID = re.compile(r"[0-9a-f]{24}")
+
+
+class Client:
+    def __init__(self, path, credential, url, *, trusted=False, basic=False):
+        self.path, self.credential = path, credential
+        self.origin = Actions("unused", url).origin
+        self.trusted, self.basic = trusted, basic
+        self.key = secrets.token_bytes(32)
+        self.slots = BoundedSemaphore(2)
+
+    def call(self, actor, method, route, fields=None):
+        if not self.slots.acquire(False):
+            raise OSError("Inspector busy")
+        conn = http.client.HTTPConnection("localhost")
+        try:
+            token = read_secret(self.credential, 130, systemd_credential=True).strip().decode("ascii")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{43,128}", token):
+                raise ValueError
+            headers = {"Authorization": "Bearer " + token, "X-Operator": "basic-reader" if self.basic else actor}
+            body = None
+            if fields is not None:
+                body = json.dumps(fields).encode()
+                headers["Content-Type"] = "application/json"
+            conn.sock = socket.socket(socket.AF_UNIX)
+            conn.sock.settimeout(0.6)
+            conn.sock.connect(self.path)
+            conn.request(method, "/v1/inspector/" + route, body, headers)
+            reply = conn.getresponse()
+            raw = reply.read(131073)
+            if reply.status not in (200, 202) or len(raw) > 131072:
+                raise ValueError
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+        except http.client.HTTPException as error:
+            raise OSError("Inspector unavailable") from error
+        finally:
+            conn.close()
+            self.slots.release()
+
+    def panel(self, actor, options, now):
+        it = options["lang"] == "it"
+        try:
+            return self.render(actor, options, now, it)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
+            return "<section>" + ("Inspector non disponibile" if it else "Inspector unavailable") + "</section>"
+
+    def render(self, actor, options, now, it):
+        def t(en, italian):
+            return italian if it else en
+
+        def state(value):
+            if it:
+                return {"queued": "In coda", "confirmed": "Confermato", "resolved": "Risolto",
+                        "unavailable": "Non disponibile", "available": "Disponibile", "disabled": "Disattivato",
+                        "closed": "Chiuso", "open": "Aperto", "running": "In corso", "done": "Completato",
+                        "cancelled": "Annullato", "incomplete": "Incompleto", "fresh": "Recente", "idle": "In attesa",
+                        "pending": "In verifica", "stale": "Dati scaduti", "unknown": "Sconosciuto",
+                        "unreported": "Nessun dato", "invalid": "Dato non valido", "partial": "Parziale",
+                        "failed": "Fallito", "complete": "Completo", "baseline_changed": "Configurazione cambiata",
+                        "missing": "Assente", "unexpected": "Inatteso"}.get(value, value)
+            return value
+
+        probe = options.get("probe", "")
+        lang = options["lang"]
+
+        def link(title, **kv):
+            url = urlencode({"view": "inspector", "lang": lang, "probe": probe, **kv})
+            return f'<a class=term href="/?{esc(url)}">{esc(title)}</a>'
+
+        def binding(b):
+            target = f' → {b["target_port"]}' if "target_port" in b else ""
+            return esc(f'{b["kind"]} · {b["protocol"]}/{b["port"]} · {b["bind"]}{target}')
+
+        def form(kind, title, *, job=""):
+            data = {"case": case, "probe": probe, "kind": kind, "job": job, "lang": lang, "key": secrets.token_hex(16),
+                    "expires": str(now + 600)}
+            data["sig"] = Actions.signature(self.key, actor, data)
+            fields = "".join(f'<input type=hidden name="{k}" value="{esc(v)}">' for k, v in data.items())
+            if kind == "messages":
+                fields += f'<label>{t("Question", "Domanda")}<input name=text required maxlength=600></label>'
+            if kind == "reviews":
+                fields += f'<label>{t("Minutes", "Minuti")}<input type=number name=minutes min=1 max=10080 value=10 required></label>'
+            return f'<form class=action method=post action="/admin/inspector">{fields}<button>{title}</button></form>'
+
+        heading = "<section><h2>Inspector</h2>"
+        if options.get("view") != "inspector":
+            data = self.call(actor, "GET", "overview")
+            high, medium = (int(data["cases"].get(k, 0)) for k in ("high", "medium"))
+            current = sum(v["state"] == "fresh" for v in data["coverage"].values())
+            note = t("Recent observations", "Osservazioni recenti")
+            return (heading + f'<p>{note} · {current}/{len(data["coverage"])} · {t("Last poll", "Ultima lettura")} '
+                    f'{clock(data["last_poll"])} UTC · {t("Model", "Modello")} {esc(state(data["model"]))}</p>'
+                    f'<p>{t("High", "Alta")} {high} · {t("Medium", "Media")} {medium} · '
+                    f'{t("Next review", "Prossima verifica")} {clock(data["next_review"])} UTC</p>'
+                    + link(t("Review cases →", "Esamina i casi →")) + "</section>")
+        case = options.get("case")
+        if not case:
+            params = {"probe": probe} if probe else {}
+            for key in ("status", "severity", "before"):
+                if options.get(key):
+                    params[key] = options[key]
+            if options.get("range"):
+                params["since"] = now - (7 if options["range"] == "7d" else 1) * 86400
+            data = self.call(actor, "GET", "cases?" + urlencode(params))
+            body = heading + '<div class=tabs>' + " ".join((
+                link(t("All cases", "Tutti i casi")), link(t("Open", "Aperti"), status="open"),
+                link(t("Resolved", "Risolti"), status="resolved"), link(t("High", "Alta"), severity="high"),
+                link(t("Medium", "Media"), severity="medium"))) + "</div>"
+            for row in data["cases"]:
+                obs = row["payload"]
+                body += ("<p>" + link(row["subject"] + " →", case=row["id"], probe=row["subject"]) +
+                         " · " + binding(obs["binding"]) + " · " + pill(state(row["status"])) + " · " + clock(row["updated"]) + " UTC</p>")
+            if not data["cases"]:
+                body += "<p>" + t("No cases in this selection.", "Nessun caso per questa selezione.") + "</p>"
+            if data["next"]:
+                body += link(t("Older cases", "Casi precedenti"), before=data["next"])
+            return body + "</section>"
+        row = self.call(actor, "GET", "cases/" + case)
+        if row["probe"] != probe or row["case"] != case:
+            raise ValueError
+        obs, coverage = row["observation"], row["coverage"]
+        write = self.trusted and row["write"] is True
+        sample = obs["latest"]
+        body = heading + link(t("All cases", "Tutti i casi")) + f'<h2>{esc(probe)} · {binding(obs["binding"])}</h2>'
+        body += (f'<p>{pill(state(obs["binding"]["finding"]))} {pill(state(obs["state"]))} · {clock(sample["sampled"])} UTC</p>'
+                 f'<p>{t("Visibility", "Visibilità")} · {esc(state(coverage["state"]))} · {esc(sample["shown"])} / {esc(sample["total"])} '
+                 + t("details", "dettagli") + " · " + esc(state(sample["sources"].get(obs["binding"]["source"]))) + "</p>")
+        if sample.get("tracking_partial") or sample["total"] > sample["shown"]:
+            body += pill(t("Incomplete evidence", "Evidenze incomplete"), "warn")
+        body += "<p>" + t("Internet reachability and owner are unknown.",
+                          "Raggiungibilità da Internet e processo responsabile da verificare.") + "</p>"
+        body += "<h3>" + t("Evidence and assessments", "Evidenze e valutazioni") + "</h3>"
+        for ev in row["timeline"]:
+            if ev["actor"] != "system":
+                continue
+            label = {"opened": t("Case opened", "Caso aperto"),
+                     "assessment_queued": t("Assessment queued", "Valutazione in coda"),
+                     "assessment_done": t("Assessment", "Valutazione"),
+                     "assessment_incomplete": t("Assessment incomplete", "Valutazione incompleta"),
+                     "assessment_deferred": t("Model budget reached", "Limite del modello raggiunto")}.get(
+                         ev["kind"], state(ev["kind"]))
+            body += f'<p>#{esc(ev["id"])} · {clock(ev["time"])} UTC · {esc(label)}</p>'
+            if answer := ev["payload"].get("result", {}).get("answer"):
+                body += f'<blockquote>{esc(answer)}</blockquote>'
+        body += "<h3>" + t("Your questions and reviews", "Le tue domande e verifiche") + "</h3>"
+        for job in row["conversation"]:
+            body += f'<p>{esc(job["payload"].get("text", ""))} · {pill(state(job["status"]))} · {clock(job["due"])} UTC</p>'
+            if result := job["result"]:
+                if result.get("answer"):
+                    body += f'<p>{esc(result["answer"])} · #{esc(result["evidence"])}</p>'
+                else:
+                    body += f'<p>{t("Recorded evidence", "Evidenza registrata")} #{esc(result["evidence"])} · '
+                    body += f'{esc(state(result["state"]))} · {esc(state(result.get("coverage", "unknown")))}'
+                    if job["kind"] == "message":
+                        body += " · " + t("No model assessment", "Valutazione del modello non disponibile")
+                    body += "</p>"
+            if write and job["kind"] == "review" and job["status"] == "queued":
+                body += form("cancel", t("Cancel review", "Annulla verifica"), job=job["id"])
+        if write:
+            body += form("messages", t("Ask Inspector", "Chiedi a Inspector"))
+            body += form("reviews", t("Schedule review", "Programma verifica"))
+        return body + "</section>"
+
+    def submit(self, server, actor, raw, now):
+        pairs = parse_qsl(raw, strict_parsing=True, errors="strict", keep_blank_values=True, max_num_fields=9)
+        fields = dict(pairs)
+        if len(pairs) != len(fields):
+            raise ValueError
+        sig = fields.pop("sig", "")
+        text = fields.pop("text", "")
+        minutes = fields.pop("minutes", "")
+        if (not self.trusted or set(fields) != {"case", "probe", "kind", "job", "lang", "key", "expires"}
+                or not sig.isascii() or not hmac.compare_digest(sig, Actions.signature(self.key, actor, fields))
+                or not now <= int(fields["expires"]) <= now + 600):
+            raise ValueError
+        case, probe, kind = fields["case"], fields["probe"], fields["kind"]
+        if not ID.fullmatch(case) or not NAME.fullmatch(probe):
+            raise ValueError
+        if kind == "cancel" and ID.fullmatch(fields["job"]):
+            self.call(actor, "DELETE", "reviews/" + fields["job"])
+        elif kind in ("messages", "reviews"):
+            delay = int(minutes) * 60 if kind == "reviews" else 0
+            self.call(actor, "POST", f"cases/{case}/{kind}",
+                      {"key": fields["key"], "language": fields["lang"], "seconds": delay,
+                       "text": ("Ricontrolla" if fields["lang"] == "it" else "Review") if delay else text})
+        else:
+            raise ValueError
+        server.emit("fleet_inspector_request", actor=actor, operation=kind, case=case, probe=probe)
+        return "/?" + urlencode({"view": "inspector", "lang": fields["lang"], "probe": probe, "case": case})

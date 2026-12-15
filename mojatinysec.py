@@ -5318,7 +5318,7 @@ def fleet_arguments(commands):
     serve.add_argument("--tls-cert", type=absolute, help="certificate chain in PEM format")
     serve.add_argument("--tls-key", type=absolute, help="certificate private key in PEM format")
     serve.add_argument("--reportedip", action="store_true", help="refresh the public ReportedIP snapshot daily")
-    serve.add_argument("--watchdog-view", type=absolute, help="optionally refresh a redacted local MCP view")
+    serve.add_argument("--watchdog-view", type=absolute, default=os.environ.get("FLEET_WATCHDOG_VIEW"), help="optionally refresh a redacted local MCP view")
     serve.add_argument("--watchdog-approval", type=absolute, help="optionally ingest a signed approval from a local file")
     serve.add_argument("--trusted-edge-peer", action="store_true",
                        help="use the source address overwritten by the trusted loopback Authelia gateway")

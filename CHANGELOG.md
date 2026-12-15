@@ -9,6 +9,7 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
+- Optional [Inspector](docs/inspector.md) panel for private evidence review and durable follow-ups.
 - Opt-in VPS services and TLS inventory shows local IP addresses, bindings, applicable ingress controls, verification state and negotiated cryptography in Fleet.
 - Italian and English Fleet console and Authelia controls, filtered event exports and opt-in SSO operator actions.
 

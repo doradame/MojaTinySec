@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia and Resend.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, MojaAgent Inspector, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia and Resend.
 ---
 
 # Install MojaTinySec
@@ -26,6 +26,7 @@ For a broad request such as “set this up for me” or “what is protecting th
 | --- | --- |
 | Protect one site or mail port | Inventory and validate the specific ingress path below. Include only the selected feeds and log sources. |
 | See which VPS, ports and certificates are protected | [Review service coverage](references/coverage.md). Show the local preview before opting into Fleet reporting. |
+| Ask about an incident or schedule a follow-up | [MojaAgent Inspector](references/inspector.md). Check access, data freshness and evidence before interpretation. |
 | Connect multiple hosts | [Coordinator](references/fleet-coordinator.md), then one observing probe. Add SSO or shared decisions only as requested. |
 | Explain a change or an alert | Compare sample times, coverage and intended state. Use Watchdog for bindings, Pulse for resource pressure and the Fleet event history for quarantine evidence. |
 | Upgrade or recover | [Upgrade workflow](references/upgrade.md). Separate what can be installed from what should be enabled. |

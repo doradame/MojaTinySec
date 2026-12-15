@@ -4,6 +4,8 @@ Fleet Guard correlates selected log-triggered rules across MojaTinySec probes. T
 
 ## Fleet console
 
+For optional evidence review and follow-up checks, see [Inspector](inspector.md).
+
 Open the coordinator URL after signing in. The console starts in the browser's preferred supported language and falls back to English. Choose **Italiano** or **English** in the header. Bookmark `/?lang=it` or `/?lang=en` to keep that preference. Links carry the language, filters and time range. Authelia stores its own language preference on the login hostname.
 
 The console is read-only by default. **Refresh** requests a new snapshot. Times are UTC. The coordinator renders the page without browser scripts or extra requests to probes.

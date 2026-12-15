@@ -1,0 +1,10 @@
+services:
+  coordinator:
+    environment:
+      FLEET_INSPECTOR_SOCKET: /ipc/inspector.sock
+      FLEET_INSPECTOR_CREDENTIAL: /inspector-private/service-token
+      FLEET_WATCHDOG_VIEW: /views/exposure.json
+    volumes:
+      - "${INSPECTOR_ROOT:?Set INSPECTOR_ROOT}/fleet-config:/inspector-private:ro"
+      - "${INSPECTOR_ROOT}/views:/views"
+      - "${INSPECTOR_ROOT}/ipc:/ipc:ro"

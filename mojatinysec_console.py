@@ -36,13 +36,20 @@ def query(path, header):
     route, _, raw = path.partition("?")
     if route != "/" or len(raw) > 512 or "#" in raw:
         raise ValueError
-    fields = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=7, errors="strict")
+    fields = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=11, errors="strict")
     options = dict(fields)
-    if (len(options) != len(fields) or options.keys() - {"range", "lang", "probe", "ip", "rule", "view", "export"}
+    if (len(options) != len(fields) or options.keys() - {"range", "lang", "probe", "ip", "rule", "view", "export", "case", "status", "before", "severity"}
             or options.get("lang", "en") not in ("it", "en")
             or options.get("range", "24h") not in ("24h", "7d")
-            or options.get("view", "all") not in ("all", "nodes", "events", "health", "history", "services")
+            or options.get("view", "all") not in ("all", "nodes", "events", "health", "history", "services", "inspector")
             or options.get("export", "json") != "json"):
+        raise ValueError
+    if options.keys() & {"case", "before", "severity", "status"} and options.get("view") != "inspector":
+        raise ValueError
+    if ("case" in options and (not options.get("probe") or not re.fullmatch(r"[a-f0-9]{24}", options["case"]))
+            or "before" in options and not re.fullmatch(r"[1-9][0-9]{0,17}", options["before"])
+            or options.get("status", "open") not in ("open", "resolved")
+            or options.get("severity", "medium") not in ("medium", "high")):
         raise ValueError
     for field in ("probe", "rule"):
         if options.get(field):
@@ -130,7 +137,7 @@ def fresh(stamp, now, ttl):
     return -30 <= now - stamp <= ttl
 
 
-def render(data, now, *, lang="en", view="all", action_form=None):
+def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None):
     it = lang == "it"
 
     def t(en, italian):
@@ -145,6 +152,8 @@ def render(data, now, *, lang="en", view="all", action_form=None):
 
     def link(**change):
         pairs = {"lang": lang, "range": period, "view": view, **filters, **change}
+        if case and pairs["view"] == "inspector" and "probe" not in change and "view" not in change:
+            pairs["case"] = case
         return "/?" + esc(urlencode({k: v for k, v in pairs.items() if v}))
 
     def button(title, selected=False, **change):
@@ -202,6 +211,8 @@ def render(data, now, *, lang="en", view="all", action_form=None):
     views = [("all", t("Overview", "Panoramica")), ("nodes", t("Probes", "Sonde")),
              ("services", t("VPS & TLS", "VPS e TLS")), ("health", t("Health & exposure", "Salute ed esposizione")),
              ("events", t("Investigate", "Indaga")), ("history", t("History", "Storico"))]
+    if inspector:
+        views.append(("inspector", "Inspector"))
     nav = "".join(button(txt, view == key, view=key) for key, txt in views)
     role = t("Operator", "Operatore") if action_form else t("Read only", "Sola lettura")
     header = f"""<header><div class=bar><div class=brand><i></i>MojaTinySec</div>
@@ -245,6 +256,8 @@ def render(data, now, *, lang="en", view="all", action_form=None):
         inspect = ""
         if name in service_reports:
             inspect = f'<small><a class=term href="{link(view="services", probe=name)}">VPS · TLS →</a></small>'
+        if inspector and not row["revoked"]:
+            inspect += f'<small><a class=term href="{link(view="inspector", probe=name)}">{t("Analyze", "Analizza")} →</a></small>'
         probe_rows.append((node(name) + inspect, pill(tr(state), color), version, label(inv.get("policy_mode", "—")),
                            label(row["mode"]), votes + actions, inventory(info),
                            clock(row["seen"]) + (f'<small>{duration(now-row["seen"])}</small>' if row["seen"] else ""),
@@ -355,7 +368,7 @@ def render(data, now, *, lang="en", view="all", action_form=None):
         overview += f'<section class=attention><h2>{t("Needs attention","Da verificare")} · {len(problems)}</h2><ul>{"".join(problems)}</ul></section>'
     elif not enrolled:
         overview += f'<section>{t("No enrolled probes in this selection.", "Nessuna sonda registrata in questa selezione.")}</section>'
-    sections = []
+    sections = [inspector] if inspector and view in ("all", "inspector") else []
     if view in ("all", "nodes"):
         sections.append(table(t("Probes", "Sonde"),
                               "Probe|Status|Version|Local policy|Fleet mode|Voting|Monitoring|Last sync|Quarantines applied", probe_rows,

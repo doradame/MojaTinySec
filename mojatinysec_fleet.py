@@ -125,7 +125,8 @@ def build_version():
     for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
                  folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py",
                  folder / "mojatinysec_shadow.py", folder / "mojatinysec_response.py", folder / "mojatinysec_pulse.py",
-                 folder / "mojatinysec_console.py", folder / "mojatinysec_services.py"):
+                 folder / "mojatinysec_console.py", folder / "mojatinysec_services.py",
+                 folder / "mojatinysec_inspector.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
     return "0.3.0-rc.2.dev+" + build.hexdigest()[:12]
 
@@ -1067,6 +1068,14 @@ class Coordinator(ThreadingHTTPServer):
         self.dashboard_auth = dashboard_auth
         self.trusted_edge_peer = trusted_edge_peer
         self.actions = None
+        self.inspector = None
+        if inspector := os.environ.get("FLEET_INSPECTOR_SOCKET"):
+            from mojatinysec_inspector import Client
+
+            with database(path) as db:
+                url = db.execute("SELECT url FROM metadata").fetchone()[0]
+            self.inspector = Client(inspector, os.environ.get("FLEET_INSPECTOR_CREDENTIAL", ""), url,
+                                    trusted=trusted_edge_peer, basic=dashboard_auth == "basic")
         if operators := os.environ.get("FLEET_DASHBOARD_OPERATORS", ""):
             from mojatinysec_console import Actions
 
@@ -1271,7 +1280,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             console = mime.startswith("text/html")
-            self.send_header("Referrer-Policy", "same-origin" if console and self.server.actions else "no-referrer")
+            self.send_header("Referrer-Policy", "same-origin" if console and (self.server.actions or self.server.inspector) else "no-referrer")
             self.send_header("Strict-Transport-Security", "max-age=31536000")
             forms = "'self'" if console else "'none'"
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
@@ -1316,14 +1325,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.emit("fleet_dashboard_export", actor=actor, days=data["days"])
                 self.respond(200, export(data, now), headers=(("Content-Disposition", 'attachment; filename="fleet.json"'),))
                 return
-            content = dashboard(data, now, lang=options["lang"], view=options.get("view", "all"), action_form=form)
+            view = options.get("view", "all")
+            if view == "inspector" and not self.server.inspector:
+                self.respond(404, {"error": "not found"})
+                return
+            panel = ""
+            if self.server.inspector:
+                panel = self.server.inspector.panel(actor, options, now) if view in ("inspector", "all") else "enabled"
+            content = dashboard(data, now, lang=options["lang"], view=view, action_form=form,
+                                inspector=panel, case=options.get("case"))
         except (OSError, sqlite3.Error):
             self.respond(503, {"error": "coordinator unavailable"})
             return
         self.respond(200, content, "text/html; charset=utf-8")
 
     def dashboard_post(self):
-        actions = self.server.actions
+        inspector = self.path == "/admin/inspector"
+        actions = self.server.inspector if inspector else self.server.actions
         if actions is None:
             self.respond(404, {"error": "not found"})
             return
@@ -1331,18 +1349,21 @@ class Handler(BaseHTTPRequestHandler):
         if actor is None:
             return
         try:
-            if (actor not in actions.operators or self.headers.get_all("Origin") != [actions.origin]
+            if ((not inspector and actor not in actions.operators) or self.headers.get_all("Origin") != [actions.origin]
                     or self.headers.get_all("Sec-Fetch-Site", ["same-origin"]) != ["same-origin"]
                     or self.headers.get_all("Content-Type") != ["application/x-www-form-urlencoded"]
                     or self.headers.get_all("Transfer-Encoding")):
                 raise ValueError
             lengths = self.headers.get_all("Content-Length", [])
-            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 1 <= int(lengths[0]) <= 1024:
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 1 <= int(lengths[0]) <= (8192 if inspector else 1024):
                 raise ValueError
             raw = self.rfile.read(int(lengths[0]))
             if len(raw) != int(lengths[0]):
                 raise ValueError
             content = actions.submit(self.server, actor, raw.decode("ascii"), int(time.time()))
+            if inspector:
+                self.respond(303, {}, headers=(("Location", content),))
+                return
         except ValueError:
             self.server.emit("fleet_action_denied", actor=actor)
             self.respond(403, {"error": "Action unavailable. Refresh Fleet Guard. / Aggiorna Fleet Guard e riprova."})
@@ -1392,7 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_POST(self):
-        if self.path == "/admin/action":
+        if self.path in ("/admin/action", "/admin/inspector"):
             self.dashboard_post()
             return
         if self.path not in ("/v1/join", "/v1/sync"):
