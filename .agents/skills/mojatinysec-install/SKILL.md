@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, TLS reviews, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia and Resend.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia and Resend.
 ---
 
 # Install MojaTinySec
@@ -17,6 +17,20 @@ For geographic access control on Plesk with Dovecot, follow [Protect IMAP withou
 For a fleet health review, missing protections or exposure drift, use [Verify protection and coverage](references/coverage.md) and the [Exposure Watchdog guide](../../../docs/watchdog.md). Start with an approved baseline and read-only observation. Use the Assisted and standing-grant procedures only for the explicitly authorized host and test scope.
 
 For high CPU, memory pressure, disk growth, I/O or network anomalies, use [Pulse](../../../docs/pulse.md). Start with local sampling on one approved host. Preserve the existing ingress scope. Enable process and Docker attribution or Fleet reporting only when requested. Check the latest sample, coverage and open alerts after two intervals. Explain any missing metrics and keep workload identifiers local. Never infer an attacker or change firewall policy from resource usage alone.
+
+## Help the operator choose
+
+For a broad request such as “set this up for me” or “what is protecting this server?”, identify the installed roles and what the operator wants to protect first. Return a short, prioritized recommendation that fits their deployment. Use the existing decisions and ask only about missing scope or preferences that affect the outcome.
+
+| User outcome | Start here |
+| --- | --- |
+| Protect one site or mail port | Inventory and validate the specific ingress path below. Include only the selected feeds and log sources. |
+| See which VPS, ports and certificates are protected | [Review service coverage](references/coverage.md). Show the local preview before opting into Fleet reporting. |
+| Connect multiple hosts | [Coordinator](references/fleet-coordinator.md), then one observing probe. Add SSO or shared decisions only as requested. |
+| Explain a change or an alert | Compare sample times, coverage and intended state. Use Watchdog for bindings, Pulse for resource pressure and the Fleet event history for quarantine evidence. |
+| Upgrade or recover | [Upgrade workflow](references/upgrade.md). Separate what can be installed from what should be enabled. |
+
+For a handover, summarize the running roles, enabled options, verified outcomes, missing evidence and how to undo each change. Keep host-specific facts in the operator's private records. Do not copy deployment data back to the skill.
 
 ## Inspect the target
 

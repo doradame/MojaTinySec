@@ -420,7 +420,8 @@ class Config:
             raise ValueError("reputation feeds require separate files")
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
-        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof report_local_bans watchdog_snapshot")
+        options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof "
+                           "report_local_bans watchdog_snapshot report_services")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
@@ -428,6 +429,9 @@ class Config:
         if type(self.fleet_report_local_bans) is not bool:
             raise ValueError("fleet.report_local_bans must be boolean")
         self.fleet_reportedip = options.get("reportedip", False)
+        self.fleet_report_services = options.get("report_services", False)
+        if type(self.fleet_report_services) is not bool:
+            raise ValueError("fleet.report_services must be boolean")
         self.fleet_watchdog_snapshot = absolute(options["watchdog_snapshot"]) if "watchdog_snapshot" in options else None
         limits = settings(options.get("limits", {}), " ".join(fleet.LIMITS))
         self.fleet_limits = {name: integer(value, *fleet.LIMITS[name][1:]) for name, value in limits.items()}
@@ -2525,7 +2529,7 @@ def local_watchdog_gate(config=None):
 def active_report(config, expiry=None, fingerprint=None):
     return {"mode": config.mode, "scope": scope_report(config), "geo_mode": config.geo_mode,
             "countries": sorted(config.countries), "trial_expires_at": expiry,
-            "reportedip": bool(config.reportedip), "spamhaus_drop": bool(config.spamhaus_drop),
+            "reputation": bool(config.reputation), "reportedip": bool(config.reportedip), "spamhaus_drop": bool(config.spamhaus_drop),
             "crowdsec": bool(config.crowdsec),
             "fleet": list(fleet_set_names(config)) if config.fleet_kernel else [],
             "rule_ids": expected_rule_ids(config, expiry is not None) if config.mode == "enforce" else None,
@@ -3001,6 +3005,7 @@ class Runtime:
                                        inventory=fleet_inventory(self.config, self.trial), quorum_proof=proof,
                                        budget=budget, vote_guard=self.fleet_vote_guard,
                                        watchdog_snapshot=self.config.fleet_watchdog_snapshot,
+                                       report_services=self.config.fleet_report_services and not self.trial,
                                        watchdog_actions=self.watchdog_grant_enabled())
         self.fleet_probe.set_vote_policy(bool(self.trial), self.config.fleet_rules)
         self.fleet_probe.start()
@@ -3175,6 +3180,7 @@ class Runtime:
             self.fleet_probe.applied = 0
             self.fleet_probe.http_guards = config.fleet_http_guards
             self.fleet_probe.watchdog_snapshot = config.fleet_watchdog_snapshot
+            self.fleet_probe.report_services = config.fleet_report_services and not self.trial
             self.fleet_probe.watchdog_actions = self.watchdog_grant_enabled()
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
             self.fleet_probe.set_vote_policy(bool(self.trial), config.fleet_rules)
@@ -3355,6 +3361,7 @@ class Runtime:
         self.trial = None
         if self.fleet_probe:
             self.fleet_probe.inventory = fleet_inventory(self.config)
+            self.fleet_probe.report_services = self.config.fleet_report_services
             self.fleet_probe.set_vote_policy(False, self.config.fleet_rules)
             self.fleet_probe.watchdog_actions = self.watchdog_grant_enabled()
         self.recent.clear()
@@ -4645,8 +4652,9 @@ def watchdog_inventory(docker_socket):
     return observed, health
 
 
-def watchdog_core_health(config, lock, now):
-    observed = firewall_status(deadline=time.monotonic() + 2)
+def watchdog_core_health(config, lock, now, *, observed=None):
+    if observed is None:
+        observed = firewall_status(deadline=time.monotonic() + 2)
     state = observed["state"]
     kernel = "unknown"
     if config.mode == "observe" and state == "absent":
@@ -5585,6 +5593,8 @@ def check_tls_endpoint(host, port, ca_file):
     expiry = ssl.cert_time_to_seconds(expires)
     version = (openssl_field(handshake.stdout, r"^[ \t]*Protocol\s*:\s*(TLSv[\d.]+)")
                or openssl_field(handshake.stdout, r"^New,\s*(TLSv[\d.]+)"))
+    cipher = (openssl_field(handshake.stdout, r"^[ \t]*(?:Cipher|Ciphersuite)\s*:\s*([A-Za-z0-9_-]+)")
+              or openssl_field(handshake.stdout, r"^New,.*?Cipher is ([A-Za-z0-9_-]+)"))
     group = openssl_field(handshake.stdout, r"^[ \t]*Negotiated TLS1\.3 group:\s*(\S+)")
     if group is None:
         group = openssl_field(handshake.stdout, r"^[ \t]*(?:Server|Peer) Temp Key:\s*(?:ECDH,\s*)?([^,\s]+)")
@@ -5614,7 +5624,7 @@ def check_tls_endpoint(host, port, ca_file):
     days = max(0, int((expiry - time.time()) // 86400))
     if days < 30:
         guidance.append(f"The leaf certificate expires in {days} full days. Check renewal at the TLS endpoint.")
-    return {"host": host, "port": port, "verified": True, "protocol": version,
+    return {"host": host, "port": port, "verified": True, "protocol": version, "cipher": cipher,
             "key_exchange": {"group": group, "kind": exchange},
             "certificate": {"public_key": key, "curve": curve, "authentication": leaf_auth,
                             "issuer_signature": openssl_field(leaf, r"^\s*Signature Algorithm:\s*(.+)$"),
@@ -5634,6 +5644,8 @@ def tls_check_command(args):
         print(f"Certificate verified for {args.host} on port {args.port}. Expires {cert['expires_at']}.")
         print(f"TLS key exchange  {report['protocol'] or 'unknown'} · {exchange['group'] or 'unknown'} ({exchange['kind']})")
         print(f"Leaf key  {cert['curve'] or cert['public_key']} ({cert['authentication']})")
+        if report["cipher"]:
+            print(f"Cipher suite  {report['cipher']}")
         if cert["issuer_signature"]:
             print(f"Leaf issuer signature  {cert['issuer_signature']}")
         for item in report["guidance"]:
@@ -5660,6 +5672,11 @@ def main():
     feed_check.add_argument("--port-policy", help="check the GeoIP database for a named port policy")
     feed_check.add_argument("--dbip-target", type=Path, help=argparse.SUPPRESS)
     commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
+    services_cmd = commands.add_parser("services", help="inspect VPS bindings, protection and selected TLS endpoints")
+    services_cmd.add_argument("--tls", nargs=2, action="append", default=[], metavar=("HOST", "PORT"))
+    services_cmd.add_argument("--ca-file", type=Path)
+    services_cmd.add_argument("--docker-socket", type=absolute)
+    services_cmd.add_argument("--publish", action="store_true", help="write the local report for an opted-in probe")
     tls_check = commands.add_parser("tls-check", help="verify a TLS certificate and report the negotiated key exchange")
     tls_check.add_argument("host", help="hostname or literal IP of the endpoint")
     tls_check.add_argument("--port", type=int, default=443)
@@ -5769,6 +5786,10 @@ def main():
     try:
         if args.command == "ssh-trial":
             return ssh_policy_trial(args)
+        if args.command == "services":
+            import mojatinysec_services
+
+            return mojatinysec_services.collect(sys.modules[__name__], args)
         if args.command == "tls-check":
             return tls_check_command(args)
         if args.command == "fleet":

@@ -289,3 +289,51 @@ If Wazuh already collects the complete journal, its collector has this source al
 ```
 
 Verify receipt and decoding on the Wazuh manager with `wazuh-logtest` before adding alert rules. Track local `ban`, `fleet_quarantine_received`, `fleet_applied` and `fleet_sync_failed` events for investigation. Give these events alert rules without attaching an Active Response. Verify from a separate client that the intended web test is blocked and SSH management remains reachable. The coordinator container logs are available through `docker compose logs coordinator`. [Wazuh journald collection](https://documentation.wazuh.com/current/user-manual/capabilities/log-data-collection/journald.html) · [Wazuh JSON decoding](https://documentation.wazuh.com/current/user-manual/ruleset/decoders/json-decoder.html)
+
+## VPS services and TLS
+
+**VPS & TLS** shows each participating probe's local interface addresses, non-loopback listeners, Docker publications when collected, and the controls for each original ingress port. Select a probe to see the port and certificate tables. A new coordinator can still receive old heartbeats. Older probes display **Unreported** until upgraded and explicitly opted in.
+
+### Preview on the probe
+
+Use the installed `services` command with the actual configuration. Without `--publish` it prints a local preview. Only supply TLS hosts that you operate or are authorized to check. Each `--tls HOST PORT` runs the existing [certificate and session check](operations.md#check-a-tls-certificate-and-the-negotiated-group) from that probe. An optional `--ca-file` selects a private trust store. Up to four endpoints are supported. Omit these flags for local inventory only.
+
+```sh
+sudo mojatinysec services
+sudo mojatinysec services --tls app.example.org 443
+sudo mojatinysec services --docker-socket /var/run/docker.sock
+```
+
+Docker inspection requires privileged local access. The stock timer omits it. Keep the existing Watchdog timer and engine privileges unchanged. A manual Docker preview does not update the recurring sample.
+
+### Opt in one probe
+
+1. Upgrade the coordinator and both local components of an isolated probe. Confirm `services-v1` support and that the dashboard audience can see the internal address inventory. Add `"report_services": true` **inside** the existing `fleet` object, leaving its credentials and mode unchanged. Run `sudo mojatinysec check` and use the normal [policy update procedure](operations.md#compare-trial-confirm). Reports pause during a policy trial.
+2. To include TLS, create a drop-in with `sudo systemctl edit mojatinysec-services.service`. Use the example below with approved names. For an isolated installation, also set `Group=mojatinysec-engine` in the same `[Service]` section so the reporting engine can read the group-readable snapshot. This service runs separately from policy evaluation. It needs local firewall inspection privileges.
+3. Start the collector once. Verify the timestamp, expected probe and missing data in **VPS & TLS** before enabling the timer. The probe sends only a changed report after capability negotiation when it fits in the remaining sync budget.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/sbin/mojatinysec services --publish --tls app.example.org 443
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start mojatinysec-services.service
+sudo systemctl status mojatinysec-services.service
+sudo systemctl enable --now mojatinysec-services.timer
+```
+
+The service writes `/run/mojatinysec-services/report.json` atomically. A report contains up to 32 local addresses with global scope (possibly private), 48 bindings, ingress interfaces and destination constraints, configured controls, service health and the selected TLS summaries. The total counts the bindings seen by the bounded observer. A limited list can omit ports. No certificate bytes, raw errors, process names, credentials or allowlist entries are sent. The report is separate from the MCP exposure view and the general JSON download. All authenticated dashboard readers can inspect the inventory.
+
+### Interpret the evidence
+
+- **Active** means that the sample matched the recorded scope and the running firewall passed the live verification checks. **Trial** indicates a temporary policy. **Observe** records intent. **Unverified** and **Degraded** require local investigation. Read the interfaces and destination constraints alongside each row. Source exemptions and upstream network rules still matter. A wildcard covers a local address family. Public addresses translated upstream may be absent.
+- Controls describe the corresponding policy path. Dedicated geographic rules use their own exemptions and geographic sets. Default port filters include local ban sets, any selected reputation sources and Fleet controls. A loaded ban set may be empty. Check log health, actual feed freshness and the last sync separately. Publish Lock applies to its configured forwarded Docker path. Check remote reachability independently from an authorized client.
+- Certificate trust, expiry, leaf key, issuer signature, negotiated session group and cipher suite describe the connection made by this probe. A DNS name can reach a proxy or different endpoint. A failed check can mean transport or verification failure. Repeat the local preview or use `tls-check` for details. The coordinator cannot choose remote check targets.
+- The timer runs roughly every five minutes. Reports older than 15 minutes or belonging to an offline probe are historical. An unavailable file produces `service_inventory_unavailable` at most every five minutes during negotiated reporting. Check the service journal, file group, clocks and sync capacity. Only the latest report is retained. The next sync after 24 hours prunes old reports. Revocation removes the probe's inventory.
+
+### Disable and roll back
+
+Stop the timer and service with `sudo systemctl disable --now mojatinysec-services.timer` and `sudo systemctl stop mojatinysec-services.service`. Remove `fleet.report_services` through the normal policy workflow before reverting to older probe binaries. Confirm that ordinary sync and the original policy remain active. Remove any dedicated drop-in and the runtime snapshot if retiring collection. The previous report ages out on Fleet.

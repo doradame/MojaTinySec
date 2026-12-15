@@ -10,6 +10,7 @@
 !mojatinysec_response.py
 !mojatinysec_pulse.py
 !mojatinysec_console.py
+!mojatinysec_services.py
 !examples/
 !examples/fleet.Dockerfile
 !examples/fleet-sso/

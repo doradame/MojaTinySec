@@ -71,6 +71,7 @@ class TLSCheckTests(unittest.TestCase):
                 worker.start()
                 try:
                     report = sec.check_tls_endpoint("127.0.0.1", server.server_port, cert)
+                    self.assertTrue(report["cipher"])
                     self.assertTrue(report["verified"])
                     self.assertEqual(report["protocol"], "TLSv1.3")
                     self.assertEqual(report["certificate"]["curve"], "P-256")

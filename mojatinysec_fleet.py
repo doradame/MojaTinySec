@@ -91,8 +91,9 @@ LOCAL_BANS = "local-ban-history-v1"
 WATCHDOG = "watchdog-exposure-v1"
 WATCHDOG_ACTIONS = response_gate.ACTION_CAPABILITY
 PULSE = "pulse-v1"
+SERVICES = "services-v1"
 CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK,
-                QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS, PULSE)
+                QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS, PULSE, SERVICES)
 CAPABILITY_LABELS = {
     "quarantines-v1": "Fleet quarantines",
     "signals-v1": "Rule votes",
@@ -100,6 +101,7 @@ CAPABILITY_LABELS = {
     LOCAL_BANS: "Local ban history",
     WATCHDOG: "Exposure watchdog",
     PULSE: "Pulse resource monitoring support",
+    SERVICES: "VPS services and TLS",
     WATCHDOG_ACTIONS: "Signed watchdog response support",
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
@@ -123,9 +125,9 @@ def build_version():
     for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
                  folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py",
                  folder / "mojatinysec_shadow.py", folder / "mojatinysec_response.py", folder / "mojatinysec_pulse.py",
-                 folder / "mojatinysec_console.py"):
+                 folder / "mojatinysec_console.py", folder / "mojatinysec_services.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
-    return "0.3.0-rc.1+" + build.hexdigest()[:12]
+    return "0.3.0-rc.2.dev+" + build.hexdigest()[:12]
 
 
 VERSION = build_version()
@@ -439,6 +441,8 @@ HISTORY_SCHEMA = (
 
 
 def ensure_history(db):
+    db.execute("CREATE TABLE IF NOT EXISTS service_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
+               "summary TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS pulse_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
                "summary TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS watchdog_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
@@ -627,6 +631,7 @@ def revoke(path, probe, now=None):
         db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM pulse_reports WHERE probe=?", (probe,))
+        db.execute("DELETE FROM service_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM watchdog_reports WHERE probe=?", (probe,))
         db.execute("UPDATE watchdog_response SET outcome='withdrawn' WHERE probe=? AND outcome='queued'", (probe,))
         return withdraw_votes(db, probe, now, "probe revoked")
@@ -649,7 +654,7 @@ def release(path, ip, now=None, *, expected_created=None):
 
 def validated_sync(payload, now):
     if (not isinstance(payload, dict) or set(payload) - {
-            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action", "pulse"} != {
+            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action", "pulse", "services"} != {
             "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
@@ -779,6 +784,12 @@ def sync(path, node_token, payload, now, *, optional_reply=None):
         events, guards, info = validated_sync(payload, now)
         snapshot = watchdog.validate_summary(payload["watchdog"]) if "watchdog" in payload else None
         sample = pulse.validate(payload["pulse"], now) if "pulse" in payload else None
+        if "services" in payload:
+            import mojatinysec_services as services
+
+            report = services.validate(payload["services"], now)
+            if report["sampled"] < now - services.TTL:
+                raise ValueError("stale service inventory")
         if snapshot is not None and snapshot["observed_at"] > now + 30:
             raise ValueError("exposure observation is ahead of coordinator clock")
         reports = payload.get("local_bans", [])
@@ -793,6 +804,12 @@ def sync(path, node_token, payload, now, *, optional_reply=None):
                 local_bans.append((entry["stamp"], public_ip(entry["ip"]), name(entry["source"]), name(entry["rule"])))
         db.execute("BEGIN IMMEDIATE")
         probe = authorized_probe(db, digest)
+        if "services" in payload:
+            db.execute("INSERT INTO service_reports VALUES (?,?,?) ON CONFLICT(probe) DO UPDATE SET "
+                       "sampled=excluded.sampled,summary=excluded.summary WHERE excluded.sampled > service_reports.sampled",
+                       (probe, report["sampled"], services.encode(report).decode()))
+            if optional_reply is not None:
+                optional_reply["services_ack"] = signal_receipt(report)
         if sample is not None:
             db.execute("INSERT INTO pulse_reports VALUES (?,?,?) ON CONFLICT(probe) DO UPDATE SET "
                        "sampled=excluded.sampled,summary=excluded.summary WHERE excluded.sampled > pulse_reports.sampled",
@@ -803,6 +820,7 @@ def sync(path, node_token, payload, now, *, optional_reply=None):
             db.execute("INSERT INTO watchdog_reports VALUES (?,?,?) ON CONFLICT(probe) DO UPDATE SET "
                        "sampled=excluded.sampled,summary=excluded.summary WHERE excluded.sampled > watchdog_reports.sampled",
                        (probe, snapshot["observed_at"], json.dumps(snapshot, separators=(",", ":"))))
+        db.execute("DELETE FROM service_reports WHERE sampled<?", (now - 86400,))
         db.execute("DELETE FROM local_ban_history WHERE seen<?", (now - HISTORY_SECONDS,))
         if local_bans:
             db.executemany("INSERT OR IGNORE INTO local_ban_history (probe,seen,ip,source,rule) VALUES (?,?,?,?,?)",
@@ -966,6 +984,9 @@ def dashboard_data(path, now, days=1, *, probe="", ip="", rule=""):
             "SELECT seen,probe,ip,source,rule FROM local_ban_history WHERE seen BETWEEN :since AND :now"
             + event_filter + " ORDER BY seen DESC,probe DESC,ip DESC,source DESC,rule DESC LIMIT 101", args)]
         receipt = db.execute("SELECT probe,expires,outcome FROM watchdog_response WHERE slot=1").fetchone()
+        service_reports = [(row["probe"], json.loads(row["summary"])) for row in db.execute(
+            "SELECT probe,summary FROM service_reports JOIN probes ON probe=name WHERE revoked=0 "
+            "AND (?='' OR probe=?) ORDER BY probe", (probe, probe))]
         pulses = [(row["probe"], json.loads(row["summary"])) for row in db.execute(
             "SELECT probe,summary FROM pulse_reports JOIN probes ON probe=name WHERE revoked=0 ORDER BY probe")]
         watchdogs = [(row["probe"], json.loads(row["summary"])) for row in db.execute(
@@ -992,7 +1013,7 @@ def dashboard_data(path, now, days=1, *, probe="", ip="", rule=""):
             "names": names, "filters": {"probe": probe, "ip": ip, "rule": rule}, "capped": capped,
             "receipt": dict(receipt) if receipt else None,
             "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived[:100],
-            "http_guards": guards, "local_bans": local_bans[:100], "watchdogs": watchdogs, "pulses": pulses, **meta}
+            "http_guards": guards, "local_bans": local_bans[:100], "watchdogs": watchdogs, "pulses": pulses, "services": service_reports, **meta}
 
 
 def dashboard(data, now, **options):
@@ -1621,7 +1642,8 @@ class SnapshotBudget:
 
 class Probe:
     def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None,
-                 limits=None, quorum_proof=None, budget=None, vote_guard=None, watchdog_snapshot=None, watchdog_actions=False):
+                 limits=None, quorum_proof=None, budget=None, vote_guard=None, watchdog_snapshot=None, watchdog_actions=False,
+                 report_services=False):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -1630,6 +1652,9 @@ class Probe:
         self.audit = audit_log
         self.http_guards = http_guards
         self.pulse = self.pulse_ack = None
+        self.report_services = report_services
+        self.services_ack = None
+        self.services_warn_at = 0
         self.watchdog_snapshot = watchdog_snapshot
         self.watchdog_ack = None
         self.watchdog_warn_at = 0
@@ -1759,6 +1784,18 @@ class Probe:
             return None
         return snapshot
 
+    def service_inventory(self):
+        import mojatinysec_services as services
+
+        try:
+            return services.read(int(time.time()))
+        except (OSError, ValueError, RecursionError):
+            now = time.monotonic()
+            if now >= self.services_warn_at:
+                self.services_warn_at = now + 300
+                self.audit.emit("service_inventory_unavailable", 4)
+            return None
+
     def exchange(self, base, guards):
         base = self.vote_payload(base)
         extensions = {}
@@ -1803,6 +1840,12 @@ class Probe:
                 and sample["sampled"] >= int(time.time()) - pulse.TTL and signal_receipt(sample) != self.pulse_ack
                 and len(json.dumps(base | extensions | {"pulse": sample}, separators=(",", ":")).encode()) <= MAX_REQUEST):
             extensions["pulse"] = sample
+        if (self.report_services and self.coordinator and self.coordinator["protocol"] == PROTOCOL
+                and SERVICES in self.coordinator["capabilities"] and time.monotonic() >= self.retry_extensions_at):
+            inventory = self.service_inventory()
+            if (inventory and signal_receipt(inventory) != self.services_ack
+                    and len(json.dumps(base | extensions | {"services": inventory}, separators=(",", ":")).encode()) <= MAX_REQUEST):
+                extensions["services"] = inventory
         signatures = extensions.get("vote_signatures")
         if signatures:
             self.vote_signature_ack_required = True
@@ -1838,6 +1881,8 @@ class Probe:
                     self.local_bans.popleft()
         if "pulse" in extensions and response.get("pulse_ack") == signal_receipt(sample):
             self.pulse_ack = response["pulse_ack"]
+        if "services" in extensions and response.get("services_ack") == signal_receipt(extensions["services"]):
+            self.services_ack = response["services_ack"]
         if exposure_receipt and response.get("watchdog_ack") == exposure_receipt:
             self.watchdog_ack = exposure_receipt
         signatures_confirmed = bool(signatures and response.get("vote_signatures_ack") == signal_receipt(signatures))
@@ -1849,7 +1894,7 @@ class Probe:
         if not self.coordinator_seen or self.coordinator != coordinator:
             self.coordinator_seen = True
             self.coordinator = coordinator
-            self.watchdog_ack = self.pulse_ack = None
+            self.services_ack = self.watchdog_ack = self.pulse_ack = None
             self.retry_extensions_at = 0
             if coordinator is not None:
                 self.legacy_guards = True

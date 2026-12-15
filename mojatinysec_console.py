@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
 import mojatinysec_pulse as pulse
+import mojatinysec_services as services
 import mojatinysec_watchdog as watchdog
 
 
@@ -40,7 +41,7 @@ def query(path, header):
     if (len(options) != len(fields) or options.keys() - {"range", "lang", "probe", "ip", "rule", "view", "export"}
             or options.get("lang", "en") not in ("it", "en")
             or options.get("range", "24h") not in ("24h", "7d")
-            or options.get("view", "all") not in ("all", "nodes", "events", "health", "history")
+            or options.get("view", "all") not in ("all", "nodes", "events", "health", "history", "services")
             or options.get("export", "json") != "json"):
         raise ValueError
     for field in ("probe", "rule"):
@@ -83,7 +84,7 @@ IT = {
     "ReportedIP snapshots": "Istantanee ReportedIP", "Local ban history": "Storico blocchi locali",
     "Exposure watchdog": "Controllo esposizione", "Pulse resource monitoring support": "Monitoraggio Pulse",
     "Signed watchdog response support": "Interventi firmati Watchdog", "HTTP guard reports": "Protezioni HTTP",
-    "Monitoring inventory": "Inventario monitoraggio", "Signal acknowledgments": "Conferme delle segnalazioni",
+    "VPS services and TLS": "Servizi VPS e TLS", "Monitoring inventory": "Inventario monitoraggio", "Signal acknowledgments": "Conferme delle segnalazioni",
     "Signed quorum evidence": "Prove firmate del quorum", "Probe": "Sonda", "Status": "Stato",
     "Time": "Ora", "Rule": "Regola", "Address": "Indirizzo", "Source": "Sorgente", "Witnesses": "Conferme",
     "Started": "Inizio", "Expires": "Scadenza", "Outcome": "Esito", "Ended": "Fine", "Quarantines applied": "Quarantene applicate",
@@ -91,6 +92,12 @@ IT = {
     "Revision": "Revisione", "Request": "Richiesta", "Health": "Salute", "Sample": "Campione", "Findings": "Riscontri",
     "Actions": "Azioni", "Growth": "Crescita", "Root": "Disco", "Local policy": "Modalità locale",
     "Fleet mode": "Modalità Fleet", "Remaining": "Residuo", "Comparison": "Confronto", "Sources": "Sorgenti",
+    "active": "Attivo", "trial": "In prova", "unverified": "Non verificato", "outside": "Fuori ambito",
+    "restricted": "Destinazioni limitate", "selected": "Inclusa", "classical": "Classico",
+    "hybrid": "Ibrido", "post-quantum": "Post-quantistico", "Controls": "Controlli", "Scope": "Ambito",
+    "Binding": "Indirizzo e porta", "Interfaces": "Interfacce", "Destinations": "Destinazioni",
+    "Local addresses": "Indirizzi locali", "Key exchange": "Scambio chiavi", "Leaf key": "Chiave certificato",
+    "Issuer signature": "Firma emittente", "Certificate": "Certificato", "Services": "Servizi",
     "Firewall": "Firewall", "Engine": "Motore", "Logs": "Log", "Feed age": "Età liste",
 }
 METRICS = dict(zip(pulse.LIMITS, ("CPU", "RAM", "Swap", "Root", "Growth", "I/O", "RX", "TX"), strict=True))
@@ -193,7 +200,7 @@ def render(data, now, *, lang="en", view="all", action_form=None):
     choices = "".join(f'<option value="{esc(n)}"{" selected" if n == filters["probe"] else ""}>{esc(txt)}</option>'
                       for n, txt in names)
     views = [("all", t("Overview", "Panoramica")), ("nodes", t("Probes", "Sonde")),
-             ("health", t("Health & exposure", "Salute ed esposizione")),
+             ("services", t("VPS & TLS", "VPS e TLS")), ("health", t("Health & exposure", "Salute ed esposizione")),
              ("events", t("Investigate", "Indaga")), ("history", t("History", "Storico"))]
     nav = "".join(button(txt, view == key, view=key) for key, txt in views)
     role = t("Operator", "Operatore") if action_form else t("Read only", "Sola lettura")
@@ -213,6 +220,7 @@ def render(data, now, *, lang="en", view="all", action_form=None):
 
 
     # Keep missing coverage distinct from an actual healthy sample.
+    service_reports = dict(data.get("services", []))
     reports = dict(data["pulses"])
     watches = dict(data["watchdogs"])
     states = Counter()
@@ -234,7 +242,10 @@ def render(data, now, *, lang="en", view="all", action_form=None):
         actions = ""
         if action_form and not row["revoked"]:
             actions = action_form("pause" if row["can_vote"] else "resume", name, row["joined"])
-        probe_rows.append((node(name), pill(tr(state), color), version, label(inv.get("policy_mode", "—")),
+        inspect = ""
+        if name in service_reports:
+            inspect = f'<small><a class=term href="{link(view="services", probe=name)}">VPS · TLS →</a></small>'
+        probe_rows.append((node(name) + inspect, pill(tr(state), color), version, label(inv.get("policy_mode", "—")),
                            label(row["mode"]), votes + actions, inventory(info),
                            clock(row["seen"]) + (f'<small>{duration(now-row["seen"])}</small>' if row["seen"] else ""),
                            row["applied"] if row["seen"] else "—"))
@@ -243,6 +254,16 @@ def render(data, now, *, lang="en", view="all", action_form=None):
         issues = []
         if state != "Online":
             issues.append(t("No recent sync", "Contatto assente") if row["seen"] else t("First sync pending", "In attesa del primo contatto"))
+        if service := service_reports.get(name):
+            if not fresh(service["sampled"], now, services.TTL):
+                issues.append("VPS · " + tr("Stale"))
+            elif state == "Online":
+                if service["firewall"] in ("degraded", "unverified"):
+                    issues.append("Firewall · " + tr(service["firewall"]))
+                for cert in service["tls"]:
+                    if not cert["verified"] or cert["expiry"] <= now + 30 * 86400:
+                        issues.append(t("Review TLS", "Verifica TLS"))
+                        break
         sample = reports.get(name)
         if sample:
             current = fresh(sample["sampled"], now, pulse.TTL)
@@ -340,6 +361,73 @@ def render(data, now, *, lang="en", view="all", action_form=None):
                               "Probe|Status|Version|Local policy|Fleet mode|Voting|Monitoring|Last sync|Quarantines applied", probe_rows,
                               intro="<p>" + t("Select a probe to inspect its reports. Applied counts are from the last sync.",
                                               "Seleziona una sonda per esaminarne i dati. I conteggi si riferiscono all’ultimo contatto.") + "</p>"))
+    if view == "services" or (view == "all" and service_reports):
+        systems, bindings, certs = [], [], []
+        controls = {"allow": t("Exemptions", "Esenzioni"), "geo_allow": t("Geo allow", "Paesi ammessi"),
+                    "geo_deny": t("Geo deny", "Paesi esclusi"), "local_bans": t("Ban sets", "Set dei blocchi"),
+                    "reputation": t("Local reputation", "Reputazione locale"), "reportedip": "ReportedIP",
+                    "spamhaus_drop": "Spamhaus DROP", "crowdsec": "CrowdSec", "fleet": "Fleet",
+                    "fleetrep": "Fleet ReportedIP"}
+        for row in data["probes"]:
+            if row["revoked"]:
+                continue
+            name = row["name"]
+            title = f'<a class=term href="{link(view="services", probe=name)}">{esc(name)} →</a>'
+            report = service_reports.get(name)
+            if not report:
+                systems.append((title, label("Unreported"), *["—"] * 6))
+                continue
+            current = fresh(report["sampled"], now, services.TTL) and fresh(row["seen"], now, fleet.ONLINE_AGE)
+            mode = report["firewall"] if current else "Stale"
+            status = pill(tr(mode), "ok" if mode == "active" else "warn" if mode != "observe" else "")
+            observed = "<br>".join(f"{label(k)} · {label(v)}" for k, v in report["sources"].items())
+            addresses = "<br>".join(map(esc, report["addresses"])) or "—"
+            if report["address_state"] != "complete":
+                addresses += "<br>" + label(report["address_state"])
+            limits = f'{len(report["bindings"])} / {report["total"]}'
+            if len(report["bindings"]) < report["total"]:
+                limits += " · " + t("Limited", "Parziale")
+            checks = "<br>".join(f"{label(k)} · {label(report[v])}" for k, v in
+                                  (("Logs", "logs"), ("Engine", "engine"), ("Publish Lock", "publish_lock")))
+            systems.append((title, clock(report["sampled"]), addresses, status, checks if current else "—",
+                            observed, limits, len(report["tls"])))
+            if not filters["probe"]:
+                continue
+            interfaces = ", ".join(map(esc, report["interfaces"])) or "—"
+            destinations = ", ".join(map(esc, report["destinations"])) or t("All", "Tutte")
+            for kind, proto, port, bind, target, scope, selected in report["bindings"]:
+                host = f"[{bind}]" if ":" in bind else bind
+                endpoint = f"{esc(host)}:{port}/{esc(proto)}" + (f" → {target}" if target else "")
+                actual = status if selected else "—"
+                bindings.append((label(kind), f"<code>{endpoint}</code>", label(scope), interfaces, destinations,
+                                 actual, "<br>".join(controls[c] for c in selected) or "—"))
+            for tls in report["tls"]:
+                host = tls["host"]
+                endpoint = esc(f'[{host}]' if ":" in host else host) + f':{tls["port"]}'
+                if not tls["verified"]:
+                    certs.append((endpoint, pill(t("Check failed", "Verifica fallita") if current else tr("Stale"), "warn"),
+                                  *["—"] * 5))
+                    continue
+                expires = tls["expiry"]
+                state = "Stale" if not current else "Expired" if expires <= now else "verified"
+                badge = pill(tr(state), "ok" if state == "verified" and expires > now + 30 * 86400 else "warn")
+                leaf = tls["key"] if tls["curve"] == "unknown" else tls["curve"]
+                certs.append((endpoint, badge, esc(tls["protocol"]) + "<br>" + esc(tls["cipher"]), label(tls["exchange"]) + "<br>" + esc(tls["group"]),
+                              label(tls["authentication"]) + "<br>" + esc(leaf), esc(tls["signature"]), clock(expires)))
+        sections.append(table(t("VPS services", "Servizi VPS"),
+                              "Probe|Sample|Local addresses|Firewall|Health|Sources|Services|TLS", systems,
+                              intro="<p>" + t("Select a probe for bindings and TLS. Addresses are local. Stale rows are historical.",
+                                              "Seleziona una sonda per porte e TLS. Gli indirizzi sono locali. I dati scaduti sono storici.") + "</p>"))
+        if filters["probe"] in service_reports:
+            sections.append(table(t("Ingress by port", "Ingresso per porta"),
+                                  "Source|Binding|Scope|Interfaces|Destinations|Firewall|Controls", bindings,
+                                  intro="<p>" + t("Controls describe policy on matching ingress paths only. A listener does not prove public reachability.",
+                                                  "I controlli valgono solo sui percorsi di ingresso indicati. Un servizio in ascolto non prova la raggiungibilità pubblica.") + "</p>"))
+            sections.append(table(t("TLS checks from the probe", "Verifiche TLS dalla sonda"),
+                                  "Endpoint|Certificate|TLS|Key exchange|Leaf key|Issuer signature|Expires", certs,
+                                  t("No TLS endpoints checked.", "Nessun endpoint TLS verificato."),
+                                  "<p>" + t("Session key exchange and certificate authentication are separate. A proxy may terminate TLS.",
+                                            "Scambio chiavi e autenticazione del certificato sono distinti. Il TLS può terminare su un proxy.") + "</p>"))
     if view in ("all", "health"):
         sections.append(table("Pulse", "Probe|Sample|Status|CPU|RAM|Swap|Root|Growth|I/O|RX|TX", pulse_rows,
                               t("No Pulse reports received.", "Nessun rapporto Pulse ricevuto."),
