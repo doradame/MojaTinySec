@@ -32,6 +32,8 @@ After an intentional rollback to a coordinator without receipts, a probe restart
 
 For a dashboard protected by Authelia with verification email through Resend, use the [Authelia deployment](fleet-sso.md).
 
+Exposure Watchdog summaries and signed responses negotiate separate capabilities on the existing authenticated probe sync. The optional MCP server reads a local exported view over stdio. Follow the [Watchdog setup and rollback guide](watchdog.md) for observations, Shadow, and signed holds.
+
 ## Public HTTPS deployments
 
 Fleet Guard supports direct TLS and public TLS termination at a reverse proxy. The coordinator bounds the TLS handshake to five seconds and gives HTTP parsing and response I/O a shared eight-second deadline. It accepts a 32 KiB JSON body within a 64 KiB total input budget. The direct TLS listener has 16 connection slots and permits up to eight connections from one IPv4 address or IPv6 /64. The bundled Caddy gateway supplies the connection's source address, and the coordinator permits up to 12 requests from that source in parallel. Each source shares a rate of 40 admissions per second with a burst of 80, including probes behind the same NAT or IPv6 /64. The coordinator reports the first admission limit immediately. It counts additional limits by reason in `fleet_admission_limited` events and emits pending counts after the 30-second reporting interval, even if traffic has subsided.

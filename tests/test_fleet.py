@@ -954,6 +954,123 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(nft.call_count, 2)  # Initial empty sets, then the lease.
         self.assertEqual(probe.applied, 1)
 
+    def exposure_summary(self):
+        return {"observed_at": self.now, "desired_revision": "a" * 64, "state": "drift", "confirmed": 1,
+                "tracking_partial": False, "sources": {"host_ipv4": "complete", "host_ipv6": "partial", "docker": "disabled"},
+                "findings": [{"finding": "unexpected", "current": True, "kind": "host", "protocol": "tcp", "port": 5173, "bind": "0.0.0.0"}]}
+
+    def test_pulse_latest_only_schema_revocation_and_no_votes(self):
+        _, node = self.enroll("alpha")
+        sample = {"sampled": self.now, "metrics": {"cpu_pct": 96}, "active": ["cpu_pct"],
+                  "unknown": sorted(set(fleet.pulse.LIMITS) - {"cpu_pct"})}
+        payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        with fleet.Coordinator(0, self.state) as server:
+            answer = self.sync_http(server, node, dict(payload, pulse=sample))
+        self.assertEqual(answer["pulse_ack"], fleet.signal_receipt(sample))
+        for bad in (dict(sample, metrics={"cpu_pct": False}), dict(sample, sampled=self.now - 91),
+                    dict(sample, sampled=self.now + 31), dict(sample, active=[{}]), dict(sample, workloads={}),
+                    dict(sample, unknown=[]), dict(sample, active=["cpu_pct", "cpu_pct"])):
+            with self.assertRaises(ValueError):
+                fleet.sync(self.state, node, dict(payload, pulse=bad), self.now)
+        fleet.sync(self.state, node, dict(payload, pulse=dict(sample, sampled=self.now-1, active=[])), self.now)
+        data = fleet.dashboard_data(self.state, self.now)
+        self.assertEqual(data["pulses"], [("alpha", sample)])
+        self.assertEqual(data["signals"], [])
+        self.assertEqual(data["leases"], [])
+        self.assertIn("cpu_pct", fleet.dashboard(data, self.now))
+        self.assertIn("Stale", fleet.dashboard(data, self.now + 91))
+        fleet.revoke(self.state, "alpha", self.now + 200)
+        self.assertEqual(fleet.dashboard_data(self.state, self.now + 200)["pulses"], [])
+
+    def test_pulse_negotiation_and_idempotent_ack(self):
+        probe = fleet.Probe(self.url, "secret", "observe", False, None, Mock())
+        payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        probe.pulse = {"sampled": self.now, "metrics": {}, "active": [], "unknown": list(fleet.pulse.LIMITS)}
+        identity = fleet.identity()
+        with patch.object(fleet, "request", return_value={"coordinator": dict(identity, capabilities=[])}) as request:
+            probe.exchange(payload, None)
+            self.assertNotIn("pulse", request.call_args.args[2])
+            request.return_value = {"coordinator": identity}
+            probe.exchange(payload, None)
+            self.assertNotIn("pulse", request.call_args.args[2])
+            probe.exchange(payload, None)
+            self.assertEqual(request.call_args.args[2]["pulse"], probe.pulse)
+            request.return_value = {"coordinator": identity, "pulse_ack": fleet.signal_receipt(probe.pulse)}
+            probe.exchange(payload, None)
+            self.assertEqual(request.call_args.args[2]["pulse"], probe.pulse)
+            probe.exchange(payload, None)
+            self.assertNotIn("pulse", request.call_args.args[2])
+
+    def test_watchdog_snapshot_is_acknowledged_and_never_used_for_voting(self):
+        _, node = self.enroll("alpha")
+        snapshot = self.exposure_summary()
+        payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        with fleet.Coordinator(0, self.state) as server:
+            answer = self.sync_http(server, node, dict(payload, watchdog=snapshot))
+        self.assertEqual(answer["watchdog_ack"], fleet.signal_receipt(snapshot))
+        older = dict(snapshot, observed_at=self.now - 1, findings=[], confirmed=0)
+        fleet.sync(self.state, node, dict(payload, watchdog=older), self.now + 2)
+        fleet.sync(self.state, node, payload, self.now + 3)
+        data = fleet.dashboard_data(self.state, self.now + fleet.watchdog.SUMMARY_TTL + 1)
+        self.assertEqual(data["watchdogs"], [("alpha", snapshot)])
+        self.assertEqual(data["signals"], [])
+        self.assertEqual(data["leases"], [])
+        dashboard = fleet.dashboard(data, self.now + fleet.watchdog.SUMMARY_TTL + 1)
+        self.assertIn("Stale", dashboard)
+        self.assertIn("tcp/5173", dashboard)
+        fleet.revoke(self.state, "alpha", self.now + 200)
+        self.assertEqual(fleet.dashboard_data(self.state, self.now + 200)["watchdogs"], [])
+
+    def test_watchdog_summary_negotiation_and_idempotent_receipt(self):
+        path = self.path / "watchdog.json"
+        snapshot = self.exposure_summary()
+        path.write_text(json.dumps(snapshot))
+        probe = fleet.Probe(self.url, "secret", "observe", False, None, sec.Audit({}), watchdog_snapshot=path)
+        payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        identity = fleet.identity()
+        with patch.object(fleet, "request", return_value={"coordinator": identity}) as request:
+            probe.exchange(payload, None)
+            self.assertNotIn("watchdog", request.call_args.args[2])
+            probe.exchange(payload, None)
+            self.assertEqual(request.call_args.args[2]["watchdog"], snapshot)
+            request.return_value = {"coordinator": identity, "watchdog_ack": fleet.signal_receipt(snapshot)}
+            probe.exchange(payload, None)
+            self.assertEqual(request.call_args.args[2]["watchdog"], snapshot)
+            probe.exchange(payload, None)
+            self.assertNotIn("watchdog", request.call_args.args[2])
+
+    def test_watchdog_action_reaches_only_enrolled_opt_in_probe_with_a_bounded_receipt(self):
+        summary = self.exposure_summary()
+        endpoint, = fleet.watchdog.confirmed_exposures(summary)
+        evidence, _ = fleet.watchdog.exposure_evidence("alpha", summary["desired_revision"], endpoint)
+        action = {"action": "hold_port", "id": "1" * 32, "probe": "alpha", "target": "dev-app",
+                  "revision": "b" * 64, "evidence": evidence, "issued_at": self.now, "expires_at": self.now + 60,
+                  "signature": "a" * 128}
+        _, enrolled = self.enroll("alpha")
+        _, another = self.enroll("other")
+        payload = {"mode": "enforce", "signals": [], "applied": 0, "feed_version": None}
+        with fleet.Coordinator(0, self.state) as server:
+            self.sync_http(server, enrolled, dict(payload, watchdog=summary))
+            with self.assertRaisesRegex(ValueError, "matching the approval"):
+                fleet.schedule_watchdog_action(self.state, dict(action, evidence="c" * 64), self.now)
+            self.assertEqual(fleet.schedule_watchdog_action(self.state, action, self.now), "queued")
+            self.assertEqual(fleet.schedule_watchdog_action(self.state, action, self.now), "queued")
+            with self.assertRaisesRegex(ValueError, "budget"):
+                fleet.schedule_watchdog_action(self.state, dict(action, id="2" * 32), self.now)
+            opt_in = dict(payload, watchdog_action=True)
+            self.assertNotIn("watchdog_action", self.sync_http(server, enrolled, payload))
+            self.assertNotIn("watchdog_action", self.sync_http(server, another, opt_in))
+            self.assertEqual(self.sync_http(server, enrolled, opt_in)["watchdog_action"], action)
+            receipt = {"id": action["id"], "state": "applied"}
+            self.sync_http(server, another, dict(payload, watchdog_action=receipt))
+            self.assertEqual(fleet.watchdog_action_status(self.state, self.now)["state"], "queued")
+            self.sync_http(server, enrolled, dict(payload, watchdog_action=receipt))
+            self.assertEqual(fleet.watchdog_action_status(self.state, self.now)["state"], "applied")
+            self.assertEqual(fleet.watchdog_action_status(self.state, self.now + 60)["state"], "deadline_elapsed")
+            self.assertNotIn("watchdog_action", self.sync_http(server, enrolled, opt_in))
+            self.sync_http(server, enrolled, dict(payload, watchdog_action=dict(receipt, state="cancelled")))
+            self.assertEqual(fleet.watchdog_action_status(self.state, self.now)["state"], "cancelled")
+
     def test_local_bans_survive_vote_expiry_without_creating_votes(self):
         _, node = self.enroll("alpha")
         report = {"ip": "8.8.8.8", "stamp": self.now, "source": "edge", "rule": "login"}

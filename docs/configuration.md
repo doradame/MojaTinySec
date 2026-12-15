@@ -21,6 +21,8 @@ mojatinysec -c ./examples/config.json check
 | `refresh_limits` | Omitted | Optional change budgets for managed feed updates and live reloads. |
 | `rules` | `[]` | Match access-log events and issue temporary bans. |
 | `graylog` | Omitted | Forward audit events to Graylog via GELF UDP or TLS. |
+| `fleet.watchdog_snapshot` | Omitted | Publish a bounded local exposure summary after Fleet capability negotiation. |
+| `watchdog_response` | Omitted | Approve exact optional ingress responses and protect local management ports. See the [Watchdog configuration](watchdog.md#preview-a-response-policy). |
 
 ## Traffic scope
 

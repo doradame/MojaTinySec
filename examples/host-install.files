@@ -2,6 +2,11 @@
 0644 mojatinysec_http.py /usr/local/sbin/mojatinysec_http.py
 0644 mojatinysec_engine.py /usr/local/sbin/mojatinysec_engine.py
 0644 mojatinysec_files.py /usr/local/sbin/mojatinysec_files.py
+0644 mojatinysec_watchdog.py /usr/local/sbin/mojatinysec_watchdog.py
+0644 mojatinysec_mcp.py /usr/local/sbin/mojatinysec_mcp.py
+0644 mojatinysec_shadow.py /usr/local/sbin/mojatinysec_shadow.py
+0644 mojatinysec_response.py /usr/local/sbin/mojatinysec_response.py
+0644 mojatinysec_pulse.py /usr/local/sbin/mojatinysec_pulse.py
 0755 mojatinysec.py /usr/local/sbin/mojatinysec
 0755 examples/update-abuseipdb /usr/local/sbin/mojatinysec-update-abuseipdb
 0755 examples/prepare-release /usr/local/sbin/mojatinysec-prepare-release
@@ -23,3 +28,5 @@
 0644 examples/systemd/mojatinysec-engine.sysusers /usr/local/share/mojatinysec/mojatinysec-engine.sysusers
 0644 LICENSE /usr/local/share/mojatinysec/LICENSE
 0644 THIRD_PARTY.md /usr/local/share/mojatinysec/THIRD_PARTY.md
+0644 examples/systemd/mojatinysec-watchdog.service /etc/systemd/system/mojatinysec-watchdog.service
+0644 examples/systemd/mojatinysec-watchdog.timer /etc/systemd/system/mojatinysec-watchdog.timer

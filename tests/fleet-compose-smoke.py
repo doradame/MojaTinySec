@@ -285,8 +285,12 @@ def smoke(images, work):
             if time.monotonic() >= deadline:
                 raise RuntimeError("The dashboard did not redirect to Authelia")
             time.sleep(0.5)
-        if request(portal, "/")[0] != 200:
-            raise RuntimeError("The Authelia login page did not load")
+        status, _, page = request(portal, "/")
+        if status != 200 or 'name="application-name" content="MojaTinySec Fleet Guard"' not in page:
+            raise RuntimeError("The Fleet Guard branded Authelia page did not load")
+        styles = re.findall(r'href="([^"]*static/css/[^"]+\.css)"', page)
+        if not any(".fleet-portal" in request(portal, "/" + path.lstrip("./"))[2] for path in styles):
+            raise RuntimeError("The Fleet Guard portal stylesheet did not load")
         key, registration_counter = register_totp()
         compose("stop", "smtp")
         previous_counter = sign_in(key, registration_counter)
