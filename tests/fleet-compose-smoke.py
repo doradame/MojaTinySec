@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import Parser
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mojatinysec_fleet import PROBE_REQUEST_TIMEOUT, decode_invite, identity, signal_receipt
@@ -105,7 +105,7 @@ def smoke(images, work):
         "FLEET_MAIL_FROM": "fleet-verify@example.test", "FLEET_BIND_IP": "127.0.0.1",
         "FLEET_HTTPS_PORT": str(port), "FLEET_CERT_DIR": str(tls), "FLEET_STATE_DIR": str(state),
         "FLEET_AUTH_STATE_DIR": str(auth_state), "FLEET_AUTH_SECRET_DIR": str(auth_private),
-        "FLEET_REPORTEDIP": "0",
+        "FLEET_REPORTEDIP": "0", "FLEET_DASHBOARD_OPERATORS": "fixture",
     }
 
     def compose(*args, capture=False, check=True):
@@ -115,7 +115,7 @@ def smoke(images, work):
 
     cookies = work / "browser-cookies"
 
-    def request(host, path, *, method=None, body=None, auth_header=None, session=False, save_session=False, timeout=12):
+    def request(host, path, *, method=None, body=None, form=None, auth_header=None, session=False, save_session=False, timeout=12):
         command = [
             "curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", str(timeout),
             "--cacert", str(client_ca), "--resolve", f"{host}:{port}:127.0.0.1",
@@ -123,6 +123,9 @@ def smoke(images, work):
         ]
         if body is not None:
             command += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
+        if form is not None:
+            command += ["--header", "Content-Type: application/x-www-form-urlencoded", "--header", f"Origin: {fleet_url}",
+                        "--data-binary", "@-"]
         if method:
             command += ["--request", method]
         if auth_header is not None:
@@ -131,7 +134,7 @@ def smoke(images, work):
             command += ["--cookie", str(cookies)]
         if save_session:
             command += ["--cookie-jar", str(cookies)]
-        response = subprocess.run(command, input=json.dumps(body), check=True, capture_output=True, text=True).stdout
+        response = subprocess.run(command, input=urlencode(form) if form is not None else json.dumps(body), check=True, capture_output=True, text=True).stdout
         headers, _, content = response.partition("\n\n")
         return int(headers.splitlines()[0].split()[1]), headers, content
 
@@ -289,7 +292,8 @@ def smoke(images, work):
         if status != 200 or 'name="application-name" content="MojaTinySec Fleet Guard"' not in page:
             raise RuntimeError("The Fleet Guard branded Authelia page did not load")
         styles = re.findall(r'href="([^"]*static/css/[^"]+\.css)"', page)
-        if not any(".fleet-portal" in request(portal, "/" + path.lstrip("./"))[2] for path in styles):
+        css = "\n".join(request(portal, "/" + path.lstrip("./"))[2] for path in styles)
+        if ".fleet-portal" not in css or ".fleet-languages" not in css:
             raise RuntimeError("The Fleet Guard portal stylesheet did not load")
         key, registration_counter = register_totp()
         compose("stop", "smtp")
@@ -304,6 +308,18 @@ def smoke(images, work):
         sign_in(key, previous_counter)
         recovered_at = int(time.time())
         sync_round("Authelia recovered", 200)
+        # Exercise the actual gateway identity and CSRF checks with a disposable operator.
+        for language, action, heading in (("it", "pause", "Sonde online"), ("en", "resume", "Online probes")):
+            status, _, page = request(fleet, f"/?lang={language}&probe=legacy-1", session=True)
+            if status != 200 or heading not in page:
+                raise RuntimeError("The localized dashboard did not load")
+            for stage in ("review", "apply"):
+                forms = re.findall("<form class=action.*?</form>", page)
+                fields = [dict(re.findall('name="([^"]+)" value="([^"]*)"', item)) for item in forms]
+                form = next(f for f in fields if f["action"] == action and f["stage"] == stage and f["target"] == "legacy-1")
+                status, _, page = request(fleet, "/admin/action", form=form, session=True)
+                if status != 200:
+                    raise RuntimeError("Dashboard confirmation failed")
         probe_dump = compose("exec", "-T", "coordinator", "python3", "-c", """
 import json
 import time

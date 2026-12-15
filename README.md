@@ -105,8 +105,8 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Proxy and application logs](docs/logging.md) | Apache HTTP Server, Caddy, Nginx, Docker volumes, and JSON Lines |
 | [Operations](docs/operations.md) | Commands, trial workflow, Graylog, rollback, and troubleshooting |
 | [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
-| [Fleet Guard](docs/fleet.md) | Private fleet quarantines, probe enrollment, HTTPS dashboard, and Wazuh coexistence |
-| [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor admin sign-in and email verification for authenticator enrollment |
+| [Fleet Guard](docs/fleet.md) | Private quarantines, probe enrollment, [English and Italian console](docs/fleet.md#fleet-console), and Wazuh coexistence |
+| [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor sign-in, email verification, and [optional console actions](docs/fleet-sso.md#optional-console-actions) |
 | [Temporary HTTP guards](docs/http-guard.md) | Preview and pause one HTTP operation on Caddy, Nginx, or Apache until a UTC expiry |
 | [Pulse](docs/pulse.md) | Spot sustained resource anomalies locally and optionally share aggregate readings with Fleet |
 | [Exposure Watchdog](docs/watchdog.md) | Detect unexpected bindings, review Fleet evidence over MCP, and test temporary responses in a lab |

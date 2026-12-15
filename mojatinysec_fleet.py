@@ -5,7 +5,6 @@ import base64
 import csv
 import hashlib
 import hmac
-import html
 import io
 import ipaddress
 import itertools
@@ -23,7 +22,6 @@ import sys
 import time
 from collections import Counter, OrderedDict, deque
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -124,7 +122,8 @@ def build_version():
     build = hashlib.sha256()
     for path in (entry, Path(__file__), Path(http_guard.__file__), folder / "mojatinysec_engine.py",
                  folder / "mojatinysec_files.py", folder / "mojatinysec_watchdog.py", folder / "mojatinysec_mcp.py",
-                 folder / "mojatinysec_shadow.py", folder / "mojatinysec_response.py", folder / "mojatinysec_pulse.py"):
+                 folder / "mojatinysec_shadow.py", folder / "mojatinysec_response.py", folder / "mojatinysec_pulse.py",
+                 folder / "mojatinysec_console.py"):
         build.update(hashlib.sha256(path.read_bytes()).digest())
     return "0.3.0-rc.1+" + build.hexdigest()[:12]
 
@@ -578,22 +577,33 @@ def invite_row(db, digest, now):
     return row
 
 
-def withdraw_votes(db, probe, now, reason):
+def vote_impact(db, probe, now):
+    leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>? ORDER BY ip", (now,))
+    return [(row["ip"], row["created"]) for row in leases
+            if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
+
+
+def withdraw_votes(db, probe, now, reason, expected_impact=None):
+    retract = vote_impact(db, probe, now)
+    if expected_impact is not None and signal_receipt(retract) != expected_impact:
+        raise ValueError("affected quarantines changed")
     db.execute("DELETE FROM signals WHERE probe=?", (probe,))
-    leases = db.execute("SELECT ip,created,evidence FROM leases WHERE expires>?", (now,))
-    retract = [(row["ip"], row["created"]) for row in leases
-               if any(item["probe"] == probe for item in json.loads(row["evidence"]))]
     db.executemany("UPDATE quarantine_history SET ended=?, reason=? WHERE ip=? AND created=? AND ended IS NULL",
                    ((now, reason, ip, created) for ip, created in retract))
     db.executemany("DELETE FROM leases WHERE ip=? AND created=?", retract)
     return len(retract)
 
 
-def set_vote_permission(path, probe, allowed, now=None):
+def set_vote_permission(path, probe, allowed, now=None, *, expected_joined=None, expected_impact=None):
     with database(path) as db:
         db.execute("BEGIN IMMEDIATE")
         now = int(time.time()) if now is None else now
         ensure_history(db)
+        if expected_joined is not None:
+            current = db.execute("SELECT joined,NOT EXISTS (SELECT 1 FROM probe_vote_blocks WHERE probe=name) "
+                                 "FROM probes WHERE name=? AND revoked=0", (probe,)).fetchone()
+            if current is None or current[0] != expected_joined or bool(current[1]) == allowed:
+                raise ValueError("probe or voting status changed")
         if db.execute("SELECT 1 FROM probes WHERE name=? UNION ALL "
                       "SELECT 1 FROM invites WHERE name=? AND expires>?", (name(probe), probe, now)).fetchone() is None:
             raise ValueError("unknown probe")
@@ -603,7 +613,7 @@ def set_vote_permission(path, probe, allowed, now=None):
                            "SET granted=MAX(probe_vote_since.granted,excluded.granted)", (probe, now))
             return 0
         db.execute("INSERT OR IGNORE INTO probe_vote_blocks VALUES (?)", (probe,))
-        return withdraw_votes(db, probe, now, "voting disabled")
+        return withdraw_votes(db, probe, now, "voting disabled", expected_impact)
 
 
 def revoke(path, probe, now=None):
@@ -622,12 +632,15 @@ def revoke(path, probe, now=None):
         return withdraw_votes(db, probe, now, "probe revoked")
 
 
-def release(path, ip, now=None):
+def release(path, ip, now=None, *, expected_created=None):
     ip = public_ip(ip)
     now = int(time.time()) if now is None else now
     with database(path) as db:
         db.execute("BEGIN IMMEDIATE")
         ensure_history(db)
+        if expected_created is not None and not db.execute(
+                "SELECT 1 FROM leases WHERE ip=? AND created=? AND expires>?", (ip, expected_created, now)).fetchone():
+            raise ValueError("quarantine changed or expired")
         db.execute("DELETE FROM signals WHERE ip=?", (ip,))
         db.execute("UPDATE quarantine_history SET ended=?, reason='released' WHERE ip=? AND ended IS NULL AND created=("
                    "SELECT created FROM leases WHERE ip=? AND expires>?)", (now, ip, ip, now))
@@ -907,7 +920,19 @@ def exposure_view_worker(state, output, audit_log, stop):
         stop.wait(15)
 
 
-def dashboard_data(path, now, days=1):
+def dashboard_data(path, now, days=1, *, probe="", ip="", rule=""):
+    # Filter before the display cap so an older match is still discoverable.
+    args = {"probe": probe, "ip": ip, "rule": rule, "now": now, "since": now - days * 86400,
+            "hour": now - SIGNAL_LIFETIME, "week": now - HISTORY_SECONDS}
+    event_filter = "".join(" AND " + field + "=:" + field for field in ("probe", "ip", "rule") if args[field])
+    lease_filter = " AND ip=:ip" if ip else ""
+    if probe or rule:
+        lease_filter += " AND EXISTS (SELECT 1 FROM json_each(evidence) WHERE 1"
+        for field in ("probe", "rule"):
+            if args[field]:
+                lease_filter += f" AND json_extract(value,'$.{field}')=:{field}"
+        lease_filter += ")"
+
     interval = 3600 if days == 1 else 86400
     columns = 24 if days == 1 else 7
     first = now // interval * interval - (columns - 1) * interval
@@ -915,15 +940,17 @@ def dashboard_data(path, now, days=1):
     with database(path) as db:
         db.execute("BEGIN")
         probes = [dict(row) for row in db.execute(
-            "SELECT name,seen,mode,applied,revoked,info,"
+            "SELECT name,joined,seen,mode,applied,revoked,info,"
             "NOT EXISTS (SELECT 1 FROM probe_vote_blocks WHERE probe=name) AS can_vote "
             "FROM probes LEFT JOIN probe_info_reports ON name=probe "
             "ORDER BY (revoked!=0),name LIMIT 256")]
         active = [dict(row) for row in db.execute(
-            "SELECT ip,created,expires,evidence FROM leases WHERE expires>? ORDER BY created DESC,ip LIMIT 100", (now,))]
+            "SELECT ip,created,expires,evidence FROM leases WHERE expires>:now" + lease_filter
+            + " ORDER BY created DESC,ip LIMIT 100", args)]
         signals = [dict(row) for row in db.execute(
-            "SELECT probe,ip,rule,seen FROM signals WHERE seen>=? ORDER BY seen DESC,probe,ip LIMIT 100", (now - SIGNAL_LIFETIME,))]
-        total = db.execute("SELECT COUNT(*) FROM leases WHERE expires>?", (now,)).fetchone()[0]
+            "SELECT probe,ip,rule,seen FROM signals WHERE seen>=:hour" + event_filter
+            + " ORDER BY seen DESC,probe,ip LIMIT 101", args)]
+        total = db.execute("SELECT COUNT(*) FROM leases WHERE expires>:now" + lease_filter, args).fetchone()[0]
         meta = dict(db.execute("SELECT quorum,window,ttl FROM metadata").fetchone())
         heartbeats = {(row["probe"], row["period"]): (row["samples"], row["enforcing"], row["applied"])
                       for row in db.execute(
@@ -933,12 +960,12 @@ def dashboard_data(path, now, days=1):
                           (interval, interval, first, now))}
         archived = [dict(row) for row in db.execute(
             "SELECT ip,evidence,created,COALESCE(ended,expires) AS finished,COALESCE(reason,'expired') AS reason "
-            "FROM quarantine_history WHERE (ended IS NOT NULL OR expires<=?) AND expires>=? AND "
-            "COALESCE(ended,expires)>=? ORDER BY finished DESC,id DESC LIMIT 100",
-            (now, now - HISTORY_SECONDS, first))]
+            "FROM quarantine_history WHERE (ended IS NOT NULL OR expires<=:now) AND expires>=:week AND "
+            "COALESCE(ended,expires)>=:since" + lease_filter + " ORDER BY finished DESC,id DESC LIMIT 101", args)]
         local_bans = [dict(row) for row in db.execute(
-            "SELECT seen,probe,ip,source,rule FROM local_ban_history WHERE seen BETWEEN ? AND ? "
-            "ORDER BY seen DESC,probe DESC,ip DESC,source DESC,rule DESC LIMIT 100", (now - days * 86400, now))]
+            "SELECT seen,probe,ip,source,rule FROM local_ban_history WHERE seen BETWEEN :since AND :now"
+            + event_filter + " ORDER BY seen DESC,probe DESC,ip DESC,source DESC,rule DESC LIMIT 101", args)]
+        receipt = db.execute("SELECT probe,expires,outcome FROM watchdog_response WHERE slot=1").fetchone()
         pulses = [(row["probe"], json.loads(row["summary"])) for row in db.execute(
             "SELECT probe,summary FROM pulse_reports JOIN probes ON probe=name WHERE revoked=0 ORDER BY probe")]
         watchdogs = [(row["probe"], json.loads(row["summary"])) for row in db.execute(
@@ -946,208 +973,32 @@ def dashboard_data(path, now, days=1):
         guard_reports = db.execute(
             "SELECT probe,seen,guards FROM http_guard_reports JOIN probes ON probe=name "
             "WHERE revoked=0 ORDER BY probe").fetchall()
-    for probe in probes:
-        probe["info"] = json.loads(probe["info"]) if probe["info"] is not None else None
+    names = [row["name"] for row in probes]
+    if probe:
+        probes = [row for row in probes if row["name"] == probe]
+        heartbeats = {k: v for k, v in heartbeats.items() if k[0] == probe}
+        pulses = [row for row in pulses if row[0] == probe]
+        watchdogs = [row for row in watchdogs if row[0] == probe]
+        guard_reports = [row for row in guard_reports if row["probe"] == probe]
+        if receipt and receipt["probe"] != probe:
+            receipt = None
+    for row in probes:
+        row["info"] = json.loads(row["info"]) if row["info"] is not None else None
     guards = [(row["probe"], row["seen"], guard) for row in guard_reports for guard in json.loads(row["guards"])]
-    return {"probes": probes, "leases": active, "signals": signals, "total": total, "days": days,
-            "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived,
-            "http_guards": guards, "local_bans": local_bans, "watchdogs": watchdogs, "pulses": pulses, **meta}
+    capped = [k for k, rows in (("signals", signals), ("archived", archived), ("local_bans", local_bans)) if len(rows) > 100]
+    if total > len(active):
+        capped.append("leases")
+    return {"probes": probes, "leases": active, "signals": signals[:100], "total": total, "days": days,
+            "names": names, "filters": {"probe": probe, "ip": ip, "rule": rule}, "capped": capped,
+            "receipt": dict(receipt) if receipt else None,
+            "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived[:100],
+            "http_guards": guards, "local_bans": local_bans[:100], "watchdogs": watchdogs, "pulses": pulses, **meta}
 
 
-def dashboard(data, now):
-    def esc(value):
-        return html.escape(str(value), quote=True)
+def dashboard(data, now, **options):
+    from mojatinysec_console import render
 
-    def clock(stamp):
-        if not stamp:
-            return "—"
-        moment = datetime.fromtimestamp(stamp, timezone.utc)
-        return f'<time datetime="{moment.isoformat()}">{moment:%b %d, %H:%M:%S}</time>'
-
-    def table(title, headings, rows, empty):
-        headers = "".join(f"<th scope=col>{esc(value)}</th>" for value in headings)
-        entries = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
-        if not entries:
-            entries = f"<tr><td colspan={len(headings)}>{esc(empty)}</td></tr>"
-        return f"<section><h2>{esc(title)}</h2><div class=scroll><table><thead><tr>{headers}</tr></thead><tbody>{entries}</tbody></table></div></section>"
-
-    def evidence(row):
-        return "<br>".join(f'{esc(item["probe"])} · {esc(item["rule"])}' for item in json.loads(row["evidence"]))
-
-    def address_cell(row):
-        return f'<code>{esc(row["ip"])}</code>'
-
-    def inventory_cell(info):
-        if info is None:
-            return "—"
-        peer = info["identity"]
-        inv = info["inventory"]
-        common = set(peer["capabilities"]).intersection(CAPABILITIES) if peer["protocol"] == PROTOCOL else set()
-        supported = ", ".join(label for feature, label in CAPABILITY_LABELS.items() if feature in common) or "Basic sync"
-        sources = [f'{esc(source["name"])} · {esc(source["format"])} · {esc(source["ingress"])}'
-                   for source in inv["sources"]]
-        rules = [esc(rule) for rule in inv["local_rules"]]
-        votes = [esc(rule) for rule in inv["vote_rules"]]
-        for values, total in ((sources, inv["source_count"]), (rules, inv["local_rule_count"]), (votes, inv["vote_rule_count"])):
-            if total > len(values):
-                values.append(f"{total - len(values)} more")
-        return (f'<details class=inventory><summary>{inv["source_count"]} log sources · {inv["vote_rule_count"]} vote rules</summary>'
-                f'<p><strong>Fleet v{peer["protocol"]}</strong><br>{esc(supported)}</p>'
-                f'<p><strong>Log policy</strong><br>{esc(inv["policy_mode"])}</p>'
-                f'<p><strong>Log sources</strong><br>{"<br>".join(sources) or "None"}</p>'
-                f'<p><strong>Local rules</strong><br>{"<br>".join(rules) or "None"}</p>'
-                f'<p><strong>Fleet vote rules</strong><br>{"Paused for trial<br>" if inv["trial"] else ""}'
-                f'{"<br>".join(votes) or "None"}</p>'
-                f'<p><strong>ReportedIP</strong><br>{"Requested" if inv["reportedip"] else "Off"}</p>'
-                f'<p><strong>HTTP guard reporting</strong><br>'
-                f'{inv["http_guard_sources"]} configured inputs</p></details>')
-
-    probes = []
-    online = 0
-    active_probes = 0
-    for row in data["probes"]:
-        if row["revoked"]:
-            state = "Revoked"
-        elif not row["seen"]:
-            state = "Pending"
-        else:
-            state = "Online" if row["seen"] >= now - ONLINE_AGE else "Offline"
-        active_probes += not row["revoked"]
-        online += state == "Online"
-        info = row.get("info")
-        version = f'<code>{esc(info["identity"]["version"])}</code>' if info else "Unreported"
-        votes = "Enabled" if row.get("can_vote", True) and not row["revoked"] else "Disabled"
-        probes.append((esc(row["name"]), f'<span class="state {state.lower()}">{state}</span>',
-                       version, esc(row["mode"]), votes, inventory_cell(info), clock(row["seen"]), esc(row["applied"])))
-    leases = [(address_cell(row), evidence(row), clock(row["created"]), clock(row["expires"])) for row in data["leases"]]
-    archive = [(address_cell(row), esc(row["reason"].capitalize()), clock(row["created"]), clock(row["finished"]), evidence(row))
-               for row in data["archived"]]
-    signals = [(clock(row["seen"]), esc(row["probe"]), address_cell(row), esc(row["rule"]))
-               for row in data["signals"]]
-    guards = []
-    for probe, seen, detail in data["http_guards"]:
-        expiry = http_guard.expiry_epoch(detail["expires_at"])
-        state = "Expired" if expiry <= now else "Last report stale" if seen < now - ONLINE_AGE else "Configured"
-        revision = hashlib.sha256(json.dumps(detail, sort_keys=True).encode()).hexdigest()[:10]
-        guards.append((esc(probe), esc(detail["proxy"]), esc(detail["id"]), f"<code>{revision}</code>",
-                       esc(f'{detail["host"]} · {detail["method"]} {detail["path"]}'), state, clock(expiry)))
-    path = "/" if data["days"] == 1 else "/?range=7d"
-    content = dashboard_heartbeats(data, now)
-    content += table("Probes", ("Probe", "Status", "Version", "Fleet mode", "Voting", "Monitoring", "Last sync UTC", "Fleet bans applied"),
-                    probes, "No probes enrolled.")
-    exposures = []
-    for probe, summary in data["watchdogs"]:
-        seen = summary["observed_at"]
-        health = ", ".join(f"{source}: {status}" for source, status in summary["sources"].items())
-        status = "Stale" if seen < now - watchdog.SUMMARY_TTL else summary["state"].capitalize()
-        if status != "Stale" and (core := summary.get("health")):
-            health += f'; Firewall: {core["firewall"]}; Logs: {core["logs"]}; Engine: {core["engine"]}'
-        findings = []
-        for item in summary["findings"]:
-            mapping = f' → {item["target_port"]}' if item["kind"] == "docker" else ""
-            freshness = "" if item["current"] else " (last confirmed)"
-            findings.append(f'{item["finding"]} {item["kind"]} {item["protocol"]}/{item["port"]} '
-                            f'({item["bind"]}){mapping}{freshness}')
-        text = f'{summary["confirmed"]} confirmed'
-        if len(findings) < summary["confirmed"] or summary["tracking_partial"]:
-            text += f', showing {len(findings)} (limited)'
-        details = f"<details><summary>{esc(text)}</summary>{'<br>'.join(map(esc, findings))}</details>" if findings else text
-        exposures.append((esc(probe), clock(seen), status, esc(health), details))
-    if exposures:
-        content += table("Exposure watchdog", ("Probe", "Observed UTC", "Comparison", "Sources", "Findings"),
-                         exposures, "No exposure snapshots.")
-    if data.get("pulses"):
-        rows = []
-        for probe, sample in data["pulses"]:
-            fresh = -30 <= now - sample["sampled"] <= pulse.TTL
-            flags = ", ".join(sample["active"]) or "No alerts"
-            if sample["unknown"]:
-                flags += " · Unknown: " + ", ".join(sample["unknown"])
-            rows.append((esc(probe), clock(sample["sampled"]), esc(flags) if fresh else "Stale",
-                         *(esc(sample["metrics"].get(k, "—")) if fresh else "—" for k in pulse.LIMITS)))
-        content += table("Pulse", ("Probe", "Sample UTC", "Status", "CPU %", "RAM %", "Swap %", "Root %",
-                                   "Growth KiB/s", "I/O PSI %", "RX KiB/s", "TX KiB/s"), rows, "")
-    content += table("Temporary HTTP guards", ("Probe", "Proxy", "Guard", "Revision", "Request", "Status", "Expires UTC"),
-                     guards, "No HTTP guard configuration reported by probes.")
-    content += table("Active quarantines", ("Address", "Confirmed by", "Started UTC", "Expires UTC"),
-                     leases, "No active quarantines.")
-    content += table("Local ban history", ("Applied UTC", "Probe", "Client address", "Log source", "Local rule"),
-                     [(clock(row["seen"]), esc(row["probe"]), address_cell(row), esc(row["source"]), esc(row["rule"]))
-                      for row in data["local_bans"]], "No local bans reported in this period.")
-    content += table("Recent probe signals", ("Time UTC", "Probe", "Address", "Local rule"),
-                     signals, "No probe signals in the last hour.")
-    content += table("Quarantine history", ("Address", "Outcome", "Started UTC", "Ended UTC", "Confirmed by"),
-                     archive, "No quarantines ended in this period.")
-    return f"""<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
-<title>Fleet Guard · MojaTinySec</title><style>
-:root{{color-scheme:dark;--base:#101716;--surface:#182220;--edge:#354541;--muted:#a9bfba;
---accent:#a9ebd0;background:var(--base);color:#eaf1ee;font:15px system-ui,sans-serif}}
-body{{margin:0}}main{{max-width:1200px;margin:auto;padding:36px clamp(16px,4vw,52px)}}
-header,.section-title{{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}}
-h1{{font-size:clamp(34px,6vw,49px);margin:0;letter-spacing:-.055em;line-height:1.04}}
-h2{{font-size:18px;margin:0 0 14px;letter-spacing:-.02em}}.section-title h2{{margin:0}}
-header p{{color:var(--muted);margin:0 0 7px;font-size:13px;font-weight:600}}
-a{{display:inline-block;color:var(--accent);text-decoration:none;border:1px solid var(--edge);
-padding:8px 13px;border-radius:7px}}a:hover,a[aria-current]{{background:#294439}}
-a:focus-visible,.scroll:focus-visible{{outline:2px solid var(--accent);outline-offset:4px}}
-dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:10px;margin:27px 0 18px}}
-dl div,section{{border:1px solid var(--edge);border-radius:11px;background:var(--surface)}}
-dl div{{padding:15px 19px}}dt{{color:var(--muted);font-size:13px}}dd{{font-size:29px;font-weight:600;margin:2px 0 0}}
-dd small{{font-size:16px;color:var(--muted);font-weight:400}}dd,time{{font-variant-numeric:tabular-nums}}
-section{{padding:clamp(13px,3vw,21px);margin:14px 0}}.scroll{{overflow-x:auto}}
-table{{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}}
-th,td{{padding:10px 14px 10px 0;border-bottom:1px solid var(--edge);vertical-align:top}}
-tbody tr:last-child>*{{border-bottom:0}}th{{font-size:13px;color:var(--muted);font-weight:600}}
-code{{color:var(--accent)}}.state{{display:inline-block;border:1px solid currentColor;border-radius:99px;
-padding:2px 8px;font-size:12px}}.online{{color:var(--accent)}}.offline,.pending{{color:#f2d394}}.revoked{{color:#ffb5a9}}
-.inventory summary{{cursor:pointer;color:var(--accent)}}.inventory p{{margin:8px 0;white-space:normal}}
-.timeline{{width:100%;border-collapse:separate;border-spacing:3px;letter-spacing:0}}
-.timeline th,.timeline td{{border:0;padding:2px 1px}}.timeline thead th{{text-align:center;font-size:11px}}
-.timeline thead th:first-child{{text-align:left}}
-.timeline tr>:first-child{{position:sticky;left:0;background:var(--surface);z-index:1}}
-.timeline tbody th{{min-width:100px;max-width:200px;overflow:hidden;text-overflow:ellipsis;padding-right:10px}}
-.sample{{position:relative;display:block;min-width:21px;height:20px;border-radius:4px;background:#283330;border:1px solid #374743}}
-.partial{{background:#677952;border-color:#839b66}}.regular{{background:#34795f;border-color:#4d9b7c}}
-.legend{{margin:8px 0 14px;color:var(--muted);font-size:13px}}.legend span{{white-space:nowrap;margin-right:12px}}
-.legend i{{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:4px}}
-.legend .missing{{background:#384944}}
-.sr-only{{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}}
-@media(max-width:500px){{dl{{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}}
-dl div{{display:flex;flex-direction:column;justify-content:space-between;padding:10px}}dt{{font-size:12px}}dd{{font-size:24px}}}}
-</style><main><header><div><p>Coordinator {esc(VERSION)} · Fleet v{PROTOCOL}</p><h1>Fleet Guard</h1></div><a href="{path}">Refresh</a></header>
-<dl><div><dt>Probes online</dt><dd>{online} <small>/ {active_probes}</small></dd></div>
-<div><dt>Active quarantines</dt><dd>{data["total"]}</dd></div>
-<div><dt>Probe quorum</dt><dd>{data["quorum"]}</dd></div></dl>{content}</main></html>"""
-
-
-def dashboard_heartbeats(data, now):
-    hourly = data["days"] == 1
-    day_link = ' aria-current="page"' if hourly else ""
-    week_link = "" if hourly else ' aria-current="page"'
-    intro = f"""<section><div class=section-title><h2>Probe heartbeat history</h2>
-<nav aria-label="History range"><a href="/"{day_link}>24 hours</a> <a href="/?range=7d"{week_link}>7 days</a></nav></div>"""
-    if not data["heartbeats"]:
-        return intro + '<p class=legend>No probe heartbeat recorded in this period.</p></section>'
-    legend = """<p class=legend>UTC · Five-minute samples &nbsp; <span><i class=regular></i>Complete</span>
-<span><i class=partial></i>Partial</span><span><i class=missing></i>No heartbeat recorded</span></p>"""
-    labels = [datetime.fromtimestamp(period, timezone.utc) for period in data["periods"]]
-    headings = "".join(f'<th scope=col title="{label:%b %d, %H:%M} UTC">{label.strftime("%H" if hourly else "%b %d")}</th>'
-                       for label in labels)
-    rows = []
-    for probe in data["probes"]:
-        label = html.escape(probe["name"], quote=True)
-        cells = []
-        for period in data["periods"]:
-            samples, enforcing, applied = data["heartbeats"].get((probe["name"], period), (0, 0, 0))
-            expected = (min(now, period + data["interval"] - 1) - period) // HEARTBEAT_BUCKET + 1
-            state = "missing" if not samples else "regular" if samples == expected else "partial"
-            title = (f"{samples} of {expected} intervals reported · {enforcing} in enforce mode · "
-                     f"peak fleet bans applied in samples {applied}") if samples else "No heartbeat recorded"
-            cells.append(f'<td title="{title}"><span class="sample {state}"><span class=sr-only>{title}</span></span></td>')
-        rows.append(f'<tr><th scope=row title="{label}">{label}</th>{"".join(cells)}</tr>')
-    return (intro + legend + '<div class=scroll role=region aria-label="Probe history table" tabindex=0>'
-            '<table class=timeline><thead><tr><th scope=col>Probe</th>'
-            + headings + '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div></section>')
+    return render(data, now, **options)
 
 
 def peer_network(value):
@@ -1194,6 +1045,15 @@ class Coordinator(ThreadingHTTPServer):
         self.tls = tls
         self.dashboard_auth = dashboard_auth
         self.trusted_edge_peer = trusted_edge_peer
+        self.actions = None
+        if operators := os.environ.get("FLEET_DASHBOARD_OPERATORS", ""):
+            from mojatinysec_console import Actions
+
+            if dashboard_auth != "authelia" or not trusted_edge_peer:
+                raise ValueError("dashboard actions require the private Authelia gateway")
+            with database(path) as db:
+                url = db.execute("SELECT url FROM metadata").fetchone()[0]
+            self.actions = Actions(operators, url)
         self.emit = emit or audit
         self.slots = BoundedSemaphore(MAX_CONNECTIONS)
         self.peer_lock = Lock()
@@ -1389,9 +1249,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
+            console = mime.startswith("text/html")
+            self.send_header("Referrer-Policy", "same-origin" if console and self.server.actions else "no-referrer")
             self.send_header("Strict-Transport-Security", "max-age=31536000")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            forms = "'self'" if console else "'none'"
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                             "frame-ancestors 'none'; base-uri 'none'; form-action " + forms)
             for key, value in headers:
                 self.send_header(key, value)
             self.end_headers()
@@ -1400,26 +1263,72 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionError, ssl.SSLError):
             self.close_connection = True
 
+    def dashboard_identity(self):
+        if self.server.dashboard_auth != "authelia":
+            return "admin" if self.basic_dashboard_auth() else None
+        identities = self.headers.get_all(ADMIN_PROXY_HEADER) or []
+        if (not ipaddress.ip_address(self.client_address[0]).is_loopback
+                or len(identities) != 1 or not ADMIN_IDENTITY.fullmatch(identities[0])):
+            self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0], gateway=True)
+            self.respond(403, {"error": "dashboard requires the authenticated gateway"})
+            return None
+        return identities[0]
+
     def do_GET(self):
-        if self.path not in ("/", "/?range=7d"):
+        from mojatinysec_console import export, query
+
+        try:
+            options = query(self.path, self.headers.get("Accept-Language", ""))
+        except ValueError:
             self.respond(404, {"error": "not found"})
             return
-        if self.server.dashboard_auth == "authelia":
-            identities = self.headers.get_all(ADMIN_PROXY_HEADER) or []
-            if (not ipaddress.ip_address(self.client_address[0]).is_loopback
-                    or len(identities) != 1 or not ADMIN_IDENTITY.fullmatch(identities[0])):
-                self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0], gateway=True)
-                self.respond(403, {"error": "dashboard requires the authenticated gateway"})
-                return
-        elif not self.basic_dashboard_auth():
+        actor = self.dashboard_identity()
+        if actor is None:
             return
         now = int(time.time())
         try:
-            content = dashboard(dashboard_data(self.server.path, now, days=7 if self.path.endswith("7d") else 1), now)
-        except sqlite3.Error:
+            actions = self.server.actions
+            form = actions.forms(actor, now, options["lang"]) if actions else None
+            data = dashboard_data(self.server.path, now, days=7 if options.get("range") == "7d" else 1,
+                                  **{k: options[k] for k in ("probe", "ip", "rule") if k in options})
+            if options.get("export"):
+                self.server.emit("fleet_dashboard_export", actor=actor, days=data["days"])
+                self.respond(200, export(data, now), headers=(("Content-Disposition", 'attachment; filename="fleet.json"'),))
+                return
+            content = dashboard(data, now, lang=options["lang"], view=options.get("view", "all"), action_form=form)
+        except (OSError, sqlite3.Error):
             self.respond(503, {"error": "coordinator unavailable"})
             return
         self.respond(200, content, "text/html; charset=utf-8")
+
+    def dashboard_post(self):
+        actions = self.server.actions
+        if actions is None:
+            self.respond(404, {"error": "not found"})
+            return
+        actor = self.dashboard_identity()
+        if actor is None:
+            return
+        try:
+            if (actor not in actions.operators or self.headers.get_all("Origin") != [actions.origin]
+                    or self.headers.get_all("Sec-Fetch-Site", ["same-origin"]) != ["same-origin"]
+                    or self.headers.get_all("Content-Type") != ["application/x-www-form-urlencoded"]
+                    or self.headers.get_all("Transfer-Encoding")):
+                raise ValueError
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 1 <= int(lengths[0]) <= 1024:
+                raise ValueError
+            raw = self.rfile.read(int(lengths[0]))
+            if len(raw) != int(lengths[0]):
+                raise ValueError
+            content = actions.submit(self.server, actor, raw.decode("ascii"), int(time.time()))
+        except ValueError:
+            self.server.emit("fleet_action_denied", actor=actor)
+            self.respond(403, {"error": "Action unavailable. Refresh Fleet Guard. / Aggiorna Fleet Guard e riprova."})
+        except (sqlite3.Error, OSError):
+            self.respond(503, {"error": "coordinator unavailable"})
+        else:
+            self.respond(200, content, "text/html; charset=utf-8")
 
     def basic_dashboard_auth(self):
         headers = self.headers.get_all("Authorization") or []
@@ -1462,6 +1371,9 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_POST(self):
+        if self.path == "/admin/action":
+            self.dashboard_post()
+            return
         if self.path not in ("/v1/join", "/v1/sync"):
             self.respond(404, {"error": "not found"})
             return

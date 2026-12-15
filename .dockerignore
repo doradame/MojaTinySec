@@ -9,6 +9,7 @@
 !mojatinysec_shadow.py
 !mojatinysec_response.py
 !mojatinysec_pulse.py
+!mojatinysec_console.py
 !examples/
 !examples/fleet.Dockerfile
 !examples/fleet-sso/
@@ -19,3 +20,4 @@
 !examples/fleet-sso/portal/*.svg
 !examples/fleet-sso/portal/apply.mjs
 !examples/fleet-sso/portal/fleet.css
+!examples/fleet-sso/portal/FleetLanguages.tsx

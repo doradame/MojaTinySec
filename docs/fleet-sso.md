@@ -77,9 +77,9 @@ Store these files outside the checkout. Preserve the session secret and storage 
 
 ## Fleet Guard sign-in
 
-The bundled Authelia image includes a dark Fleet Guard sign-in page. The logo, background and styles ship with the frontend. The browser does not need a third-party font or image service. Authelia still renders the password fields, localized text, language selector, verification prompts and account settings. The existing cookie scope, access policy and two-factor requirement are unchanged.
+The bundled Authelia image includes a dark Fleet Guard sign-in page. The logo, background and styles ship with the frontend. The browser does not need a third-party font or image service. Choose **Italiano** or **English** at the top of the portal. The buttons use Authelia’s own translations and saved browser preference. Authelia still renders the password fields, verification prompts and account settings. The [Fleet console](fleet.md#fleet-console) has a separate selector on the dashboard hostname. The existing cookie scope, access policy and two-factor requirement are unchanged.
 
-For an existing SSO stack, use the same Compose project, environment and mounts. Rebuild and recreate Authelia to pick up a presentation-only change. Restarting the old image keeps its old frontend.
+For an existing SSO stack, use the same Compose project, environment and mounts. To update only the portal, rebuild and recreate Authelia. To update the dashboard as well, use the full upgrade below. Restarting the old image keeps its old frontend.
 
 ```sh
 fleet_sso build authelia
@@ -113,3 +113,30 @@ fleet_sso up -d gateway coordinator
 ```
 
 Use a Certbot deploy hook to copy the renewed fullchain and private key with the same modes and owner and then restart `gateway` in this Compose project. [Certbot deploy hooks](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)
+
+## Optional console actions
+
+Leave `FLEET_DASHBOARD_OPERATORS` unset for read-only access. This is the default even for members of `fleet-admins`. Basic authentication is always read-only. For the bundled SSO stack, select individual users who should be able to change Fleet decisions. Add their exact, case-sensitive Authelia usernames to the existing private Compose environment file, separated by commas without spaces.
+
+```dotenv
+FLEET_DASHBOARD_OPERATORS=alice,bob
+```
+
+This list grants no login rights. The users must already pass the gateway policy and two-factor authentication. Keep the coordinator private on loopback behind the authenticated gateway. The coordinator checks the browser's HTTPS origin against the public URL stored at initialization, including a nonstandard port. Ensure that address matches the one operators visit.
+
+After upgrading both images, apply an environment-only change with the same project and environment file.
+
+```sh
+fleet_sso config --quiet
+fleet_sso up -d --no-deps --force-recreate coordinator
+```
+
+Check the **Operator** badge with a listed account and **Read only** with a different administrator. Use a disposable test probe for a full exercise. The review page shows the exact target and the consequences before confirmation.
+
+- **Pause voting** discards the probe’s votes and withdraws every active quarantine that used its evidence. Review the affected count first. If the set changes before confirmation, the operation fails and you must review it again. Enrollment and synchronization continue.
+- **Enable voting** accepts new votes after the grant. Previous decisions are not restored.
+- **Release IP** removes the active Fleet quarantine and its votes. Probes pick up the change at sync. Local bans remain in place and new evidence can reach quorum again.
+
+Each form expires after three minutes and is bound to the authenticated user. After any successful browser change or coordinator restart, refresh other open tabs before use. If a form is rejected, check current state before retrying. Look for `fleet_vote_permission_changed`, `fleet_quarantine_released`, `fleet_action_denied` and `fleet_dashboard_export` in the coordinator audit stream.
+
+To disable actions, remove the variable from the environment, recreate the coordinator and verify **Read only**. This does not undo decisions already applied. Review voting permissions before leaving the deployment.

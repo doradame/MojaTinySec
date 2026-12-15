@@ -161,3 +161,27 @@
     .fleet-portal :focus-visible { outline-color: Highlight; }
     .fleet-stage #sign-in-button { border: 1px solid ButtonText; }
 }
+
+.fleet-languages {
+    display: flex;
+    gap: .125rem;
+    padding: .2rem;
+    border: 1px solid var(--border);
+    border-radius: .8rem;
+    background: var(--background);
+}
+.fleet-languages button {
+    cursor: pointer;
+    min-height: 2.45rem;
+    padding-inline: .8rem;
+    border-radius: .6rem;
+    color: var(--muted-foreground);
+    font-size: .9rem;
+    font-weight: 600;
+}
+.fleet-languages button:hover { color: var(--foreground); }
+.fleet-languages [aria-pressed="true"] { background: var(--accent); color: var(--primary); }
+@media (max-width: 26rem) {
+    .fleet-languages button { padding-inline: .55rem; }
+    .fleet-portal > header > div { justify-content: center; }
+}

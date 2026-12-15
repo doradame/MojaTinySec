@@ -1,0 +1,576 @@
+# SPDX-License-Identifier: MIT
+"""Server-rendered Fleet views. Only the coordinator loads this module."""
+
+import hashlib
+import hmac
+import html
+import json
+import re
+import secrets
+from collections import Counter
+from datetime import datetime, timezone
+from threading import Lock
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+import mojatinysec_fleet as fleet
+import mojatinysec_http as http_guard
+import mojatinysec_pulse as pulse
+import mojatinysec_watchdog as watchdog
+
+
+def esc(value):
+    return html.escape(str(value), quote=True)
+
+
+def language(header):
+    choices = []
+    for item in header[:512].lower().split(","):
+        match = re.fullmatch(r"\s*(it|en)(?:-[a-z0-9-]+)?(?:\s*;\s*q=(0(?:\.\d{1,3})?|1(?:\.0{1,3})?))?\s*", item)
+        if match and (weight := float(match[2] or 1)):
+            choices.append((weight, match[1]))
+    return max(choices, key=lambda x: x[0])[1] if choices else "en"
+
+
+def query(path, header):
+    route, _, raw = path.partition("?")
+    if route != "/" or len(raw) > 512 or "#" in raw:
+        raise ValueError
+    fields = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=7, errors="strict")
+    options = dict(fields)
+    if (len(options) != len(fields) or options.keys() - {"range", "lang", "probe", "ip", "rule", "view", "export"}
+            or options.get("lang", "en") not in ("it", "en")
+            or options.get("range", "24h") not in ("24h", "7d")
+            or options.get("view", "all") not in ("all", "nodes", "events", "health", "history")
+            or options.get("export", "json") != "json"):
+        raise ValueError
+    for field in ("probe", "rule"):
+        if options.get(field):
+            fleet.name(options[field])
+    if options.get("ip"):
+        options["ip"] = fleet.public_ip(options["ip"])
+    options.setdefault("lang", language(header))
+    return options
+
+
+def export(data, now):
+    # No verifier, token, signed command, internal request fields or invite.
+    result = {key: data[key] for key in ("days", "filters", "capped", "total", "probes", "signals", "local_bans",
+                                        "watchdogs", "pulses", "receipt", "http_guards", "quorum", "window", "ttl")}
+    for key in ("leases", "archived"):
+        result[key] = [dict(row, evidence=json.loads(row["evidence"])) for row in data[key]]
+    result["sampled"] = now
+    result["coordinator"] = fleet.VERSION
+    result["interval_seconds"] = data["interval"]
+    result["history"] = [{"probe": name, "period": stamp, "samples": n, "enforcing": count, "peak": peak}
+                         for (name, stamp), (n, count, peak) in data["heartbeats"].items()]
+    return result
+
+
+IT = {
+    "Online": "Online", "Offline": "Offline", "Pending": "In attesa", "Revoked": "Revocata",
+    "Enabled": "Abilitato", "Disabled": "Disabilitato", "Stale": "Dati scaduti", "Expired": "Scaduta",
+    "Configured": "Configurata", "Last report stale": "Rapporto scaduto", "Unreported": "Non comunicata",
+    "observe": "Osservazione", "enforce": "Protezione", "healthy": "Regolare", "disabled": "Disattivato",
+    "degraded": "Degradato", "unknown": "Sconosciuto", "connected": "Connesso", "disconnected": "Disconnesso",
+    "matches": "Conforme", "drift": "Variazione", "enforcing": "Attivo", "observing": "Osservazione",
+    "not_configured": "Non configurato", "verified": "Verificato", "unexpected": "Inatteso", "missing": "Assente",
+    "complete": "Completo", "partial": "Parziale", "unavailable": "Non disponibile", "host": "Host",
+    "host_ipv4": "Host IPv4", "host_ipv6": "Host IPv6", "docker": "Docker", "released": "Revocata",
+    "expired": "Scaduta", "probe revoked": "Sonda revocata", "voting disabled": "Voto sospeso",
+    "failed": "Fallito", "queued": "In coda", "withdrawn": "Ritirato", "applied": "Applicato", "cancelled": "Annullato",
+    "pending": "In attesa", "deadline_elapsed": "Tempo scaduto", "rejected": "Rifiutato", "direct": "diretto",
+    "proxied": "tramite proxy", "Fleet quarantines": "Quarantene Fleet", "Rule votes": "Voti delle regole",
+    "ReportedIP snapshots": "Istantanee ReportedIP", "Local ban history": "Storico blocchi locali",
+    "Exposure watchdog": "Controllo esposizione", "Pulse resource monitoring support": "Monitoraggio Pulse",
+    "Signed watchdog response support": "Interventi firmati Watchdog", "HTTP guard reports": "Protezioni HTTP",
+    "Monitoring inventory": "Inventario monitoraggio", "Signal acknowledgments": "Conferme delle segnalazioni",
+    "Signed quorum evidence": "Prove firmate del quorum", "Probe": "Sonda", "Status": "Stato",
+    "Time": "Ora", "Rule": "Regola", "Address": "Indirizzo", "Source": "Sorgente", "Witnesses": "Conferme",
+    "Started": "Inizio", "Expires": "Scadenza", "Outcome": "Esito", "Ended": "Fine", "Quarantines applied": "Quarantene applicate",
+    "Version": "Versione", "Voting": "Voto", "Monitoring": "Monitoraggio", "Last sync": "Ultimo contatto",
+    "Revision": "Revisione", "Request": "Richiesta", "Health": "Salute", "Sample": "Campione", "Findings": "Riscontri",
+    "Actions": "Azioni", "Growth": "Crescita", "Root": "Disco", "Local policy": "Modalità locale",
+    "Fleet mode": "Modalità Fleet", "Remaining": "Residuo", "Comparison": "Confronto", "Sources": "Sorgenti",
+    "Firewall": "Firewall", "Engine": "Motore", "Logs": "Log", "Feed age": "Età liste",
+}
+METRICS = dict(zip(pulse.LIMITS, ("CPU", "RAM", "Swap", "Root", "Growth", "I/O", "RX", "TX"), strict=True))
+
+
+def clock(stamp):
+    if not stamp:
+        return "—"
+    dt = datetime.fromtimestamp(stamp, timezone.utc)
+    return f'<time datetime="{dt.isoformat()}">{dt:%Y-%m-%d %H:%M:%S}</time>'
+
+
+def duration(seconds):
+    if seconds < 0:
+        return "—"
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds//60}m {seconds%60:02}s"
+    if seconds < 86400:
+        return f"{seconds//3600}h {seconds//60%60:02}m"
+    return f"{seconds//86400}d {seconds//3600%24}h"
+
+
+def pill(text, color=""):
+    return f'<span class="pill {color}">{esc(text)}</span>'
+
+
+def fresh(stamp, now, ttl):
+    return -30 <= now - stamp <= ttl
+
+
+def render(data, now, *, lang="en", view="all", action_form=None):
+    it = lang == "it"
+
+    def t(en, italian):
+        return italian if it else en
+
+    def tr(value):
+        return IT.get(value, value) if it else {"host_ipv4": "Host IPv4", "host_ipv6": "Host IPv6",
+                                                 "not_configured": "Not configured", "deadline_elapsed": "Deadline elapsed"}.get(value, value)
+
+    def label(value):
+        return esc(tr(value))
+
+    def link(**change):
+        pairs = {"lang": lang, "range": period, "view": view, **filters, **change}
+        return "/?" + esc(urlencode({k: v for k, v in pairs.items() if v}))
+
+    def button(title, selected=False, **change):
+        current = ' aria-current="page"' if selected else ""
+        return f'<a href="{link(**change)}"{current}>{esc(title)}</a>'
+
+    def field(name, value):
+        return f'<input type=hidden name="{name}" value="{esc(value)}">'
+
+    def node(name):
+        return f'<a class=term href="{link(probe=name, view="all")}">{esc(name)}</a>'
+
+    def address(ip):
+        return f'<a class=term href="{link(ip=ip, view="events")}"><code>{esc(ip)}</code></a>'
+
+    def table(title, columns, rows, empty="", intro=""):
+        titles = "".join(f"<th scope=col>{label(c)}</th>" for c in columns.split("|"))
+        body = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in rows)
+        grid = (f'<div class=scroll tabindex=0 role=region aria-label="{esc(title)}"><table><thead><tr>{titles}</tr></thead>'
+                f'<tbody>{body}</tbody></table></div>') if body else f'<p class=empty>{empty or no_data}</p>'
+        return f'<section><h2>{title}</h2>{intro}{grid}</section>'
+
+    def fold(title, body):
+        return f'<details><summary>{title}</summary>{body}</details>'
+
+    def inventory(info):
+        if not info:
+            return t("Unreported", "Non comunicato")
+        peer, inv = info["identity"], info["inventory"]
+        common = set(peer["capabilities"]).intersection(fleet.CAPABILITIES) if peer["protocol"] == fleet.PROTOCOL else set()
+        features = ", ".join(label(v) for k, v in fleet.CAPABILITY_LABELS.items() if k in common)
+        source_label = t("source", "sorgente") if inv["source_count"] == 1 else t("sources", "sorgenti")
+        rule_label = t("rule", "regola") if inv["local_rule_count"] == 1 else t("rules", "regole")
+        title = f'{inv["source_count"]} {source_label} · {inv["local_rule_count"]} {rule_label}'
+        body = f'<p>Fleet v{peer["protocol"]} · {features or t("Basic sync", "Sync di base")}</p>'
+        for heading, key, count in [(t("Log sources", "Sorgenti log"), "sources", "source_count"),
+                                    (t("Local rules", "Regole locali"), "local_rules", "local_rule_count"),
+                                    (t("Fleet vote rules", "Regole di voto"), "vote_rules", "vote_rule_count")]:
+            lines = [f'{esc(v["name"])} · {esc(v["format"])} · {label(v["ingress"])}' if key == "sources"
+                     else esc(v) for v in inv[key]]
+            if inv[count] > len(lines):
+                lines.append(f'+{inv[count] - len(lines)}')
+            body += f'<p><b>{heading}</b><br>{"<br>".join(lines) or "—"}</p>'
+        body += f'<p>ReportedIP · {t("Requested", "Richiesto") if inv["reportedip"] else t("Off", "Disattivato")} · HTTP · {inv["http_guard_sources"]}</p>'
+        return fold(title, body)
+
+    period = "7d" if data["days"] == 7 else "24h"
+    filters = data["filters"]
+    no_data = t("No entries in this selection.", "Nessun dato per questa selezione.")
+    names = [("", t("All probes", "Tutte le sonde"))] + [(n, n) for n in data["names"]]
+    if filters["probe"] and filters["probe"] not in data["names"]:
+        names.append((filters["probe"], filters["probe"]))
+    choices = "".join(f'<option value="{esc(n)}"{" selected" if n == filters["probe"] else ""}>{esc(txt)}</option>'
+                      for n, txt in names)
+    views = [("all", t("Overview", "Panoramica")), ("nodes", t("Probes", "Sonde")),
+             ("health", t("Health & exposure", "Salute ed esposizione")),
+             ("events", t("Investigate", "Indaga")), ("history", t("History", "Storico"))]
+    nav = "".join(button(txt, view == key, view=key) for key, txt in views)
+    role = t("Operator", "Operatore") if action_form else t("Read only", "Sola lettura")
+    header = f"""<header><div class=bar><div class=brand><i></i>MojaTinySec</div>
+    <div class=seg>{button("Italiano", it, lang="it")}{button("English", not it, lang="en")}</div></div></header>
+    <main><div class=bar><div><h1>Fleet Guard</h1>
+    <p>{t("Coordinator","Coordinatore")} <code>{esc(fleet.VERSION)}</code> · Fleet v{fleet.PROTOCOL} · {clock(now)} UTC</p></div>
+    <div class=tools>{pill(role, "ok" if action_form else "")}{button(t("Refresh","Aggiorna"))}{button(t("Export JSON","Esporta JSON"), export="json")}</div></div>
+    <nav class=bar><div class=tabs>{nav}</div><div class=seg>{button("24h", period=="24h", range="24h")}{button("7d", period=="7d", range="7d")}</div></nav>
+    <form class=filters method=get action="/">{field("lang",lang)}{field("range",period)}{field("view",view)}
+    <label>{label("Probe")}<select name=probe>{choices}</select></label>
+    <label>{t("Client IP","IP client")}<input name=ip maxlength=45 value="{esc(filters["ip"])}" placeholder="IPv4 / IPv6"></label>
+    <label>{label("Rule")}<input name=rule maxlength=64 value="{esc(filters["rule"])}" placeholder="{t("Exact name","Nome esatto")}"></label>
+    <button>{t("Apply filters","Filtra")}</button>{button(t("Clear","Azzera"),probe="",ip="",rule="")}</form>"""
+    if filters["ip"] or filters["rule"]:
+        header += "<p>" + t("IP and rule filters apply to event tables only.", "I filtri IP e regola valgono solo per gli eventi.") + "</p>"
+
+
+    # Keep missing coverage distinct from an actual healthy sample.
+    reports = dict(data["pulses"])
+    watches = dict(data["watchdogs"])
+    states = Counter()
+    problems, probe_rows, exposure_rows, pulse_rows = [], [], [], []
+    observed, alerting, sampled = 0, 0, 0
+    for row in data["probes"]:
+        name = row["name"]
+        state = ("Revoked" if row["revoked"] else "Pending" if not row["seen"]
+                 else "Online" if fresh(row["seen"], now, fleet.ONLINE_AGE) else "Offline")
+        states[state] += 1
+        color = {"Online": "ok", "Offline": "bad", "Pending": "warn"}.get(state, "")
+        info = row.get("info")
+        version = f'<code>{esc(info["identity"]["version"])}</code>' if info else label("Unreported")
+        inv = info["inventory"] if info else {}
+        trial = inv.get("trial")
+        votes = label("Enabled" if row.get("can_vote", True) and not row["revoked"] else "Disabled")
+        if trial:
+            votes += "<br>" + t("Paused for trial", "Sospeso durante la prova")
+        actions = ""
+        if action_form and not row["revoked"]:
+            actions = action_form("pause" if row["can_vote"] else "resume", name, row["joined"])
+        probe_rows.append((node(name), pill(tr(state), color), version, label(inv.get("policy_mode", "—")),
+                           label(row["mode"]), votes + actions, inventory(info),
+                           clock(row["seen"]) + (f'<small>{duration(now-row["seen"])}</small>' if row["seen"] else ""),
+                           row["applied"] if row["seen"] else "—"))
+        if row["revoked"]:
+            continue
+        issues = []
+        if state != "Online":
+            issues.append(t("No recent sync", "Contatto assente") if row["seen"] else t("First sync pending", "In attesa del primo contatto"))
+        sample = reports.get(name)
+        if sample:
+            current = fresh(sample["sampled"], now, pulse.TTL)
+            sampled += current
+            active = [label(METRICS[k]) for k in sample["active"]]
+            missing = [label(METRICS[k]) for k in sample["unknown"]]
+            flags = pill(tr("Stale"), "warn") if not current else (
+                pill(", ".join(active), "bad") if active else pill(t("No alerts", "Nessun allarme"), "" if missing else "ok"))
+            if current and active:
+                flags = f'<span title="{esc(", ".join(sample["active"]))}">{flags}</span>'
+            if not current:
+                issues.append("Pulse · " + tr("Stale"))
+            elif active:
+                alerting += 1
+                issues.append("Pulse · " + ", ".join(active))
+            if missing and current:
+                flags += "<small>" + t("Unknown", "Senza dati") + " · " + ", ".join(missing) + "</small>"
+                issues.append(t("Pulse incomplete", "Pulse incompleto"))
+            cells = []
+            for key in METRICS:
+                v = sample["metrics"].get(key)
+                if v is None or not current:
+                    cells.append("—")
+                elif key.endswith("_pct"):
+                    tone = "high" if key in sample["active"] else ""
+                    cells.append(f'{v}%<meter class="{tone}" min="0" max="100" value="{v}">{v}%</meter>')
+                else:
+                    cells.append(str(v))
+            pulse_rows.append((node(name), clock(sample["sampled"]), flags, *cells))
+        summary = watches.get(name)
+        if summary:
+            stamp = summary["observed_at"]
+            current = fresh(stamp, now, watchdog.SUMMARY_TTL)
+            observed += current
+            status = summary["state"] if current else "Stale"
+            health = [f'{label(k)} · {label(v)}' for k, v in summary["sources"].items()]
+            if not current or status != "matches" or summary["tracking_partial"] or summary["confirmed"]:
+                issues.append("Watchdog · " + (tr(status) if status != "matches" else t("Review findings", "Verifica esiti")))
+            if core := summary.get("health"):
+                health += [f'{label(k.capitalize())} · {label(core[k])}' for k in ("firewall", "logs", "engine")]
+                health.append("Publish Lock · " + label(core["publish_lock"]))
+                if current:
+                    issues.extend(f"{tr(k)} · {tr(core[key])}" for k, key in
+                                  (("Firewall", "firewall"), ("Logs", "logs"), ("Engine", "engine"), ("Publish Lock", "publish_lock"))
+                                  if core[key] in ("degraded", "disconnected", "drift"))
+                if "drop_packets" in core:
+                    health.append(t("Drop counter", "Contatore scarti") + f' · {core["drop_packets"]}')
+                for k, v in core["feed_file_age_seconds"].items():
+                    health.append(f'{label("Feed age")} · {esc(k)} · {duration(v) if v is not None else "—"}')
+            findings = []
+            for item in summary["findings"]:
+                mapping = f' → {item["target_port"]}' if item["kind"] == "docker" else ""
+                suffix = "" if item["current"] else t(" (last confirmed)", " (ultima conferma)")
+                findings.append(f'{label(item["finding"])} {label(item["kind"])} {esc(item["protocol"])}/{item["port"]} '
+                                f'({esc(item["bind"])}){mapping}{suffix}')
+            count = f'{summary["confirmed"]} {t("confirmed", "confermati")}'
+            if len(findings) < summary["confirmed"] or summary["tracking_partial"]:
+                count += t(" · Limited", " · Parziale")
+            exposure_rows.append((node(name), clock(stamp), pill(tr(status), "ok" if status == "matches" else "warn"),
+                                  fold(t("Inspect", "Dettagli"), "<br>".join(health)),
+                                  fold(count, "<br>".join(findings)) if findings else count,
+                                  f'<code>{esc(summary["desired_revision"][:12])}</code>'))
+        if issues:
+            problems.append(f'<li>{node(name)}<span>{esc(" · ".join(issues))}</span></li>')
+
+    enrolled = sum(states.values()) - states["Revoked"]
+    def kpi(title, value, note, tone=""):
+        return f'<div class="{tone}"><dt>{title}</dt><dd>{value}</dd><small>{note}</small></div>'
+
+    overview = '<dl>' + kpi(t("Online probes", "Sonde online"), f'{states["Online"]} / {enrolled}',
+                           f'{states["Offline"]} offline · {states["Pending"]} {t("pending", "in attesa")}',
+                           "warn" if states["Offline"] else "ok")
+    overview += kpi(t("Active quarantines", "Quarantene attive"), data["total"],
+                    f'Quorum {data["quorum"]} · {duration(data["window"])} · TTL {duration(data["ttl"])}')
+    overview += kpi(t("Probes with Pulse alerts", "Sonde in allarme Pulse"), alerting if sampled else "—", f'{sampled} / {enrolled} {t("fresh reports", "dati recenti")}',
+                    "bad" if alerting else "")
+    overview += kpi(t("Watchdog coverage", "Copertura Watchdog"), f"{observed} / {enrolled}",
+                    t("Fresh observations", "Osservazioni recenti")) + "</dl>"
+    if problems:
+        overview += f'<section class=attention><h2>{t("Needs attention","Da verificare")} · {len(problems)}</h2><ul>{"".join(problems)}</ul></section>'
+    elif not enrolled:
+        overview += f'<section>{t("No enrolled probes in this selection.", "Nessuna sonda registrata in questa selezione.")}</section>'
+    sections = []
+    if view in ("all", "nodes"):
+        sections.append(table(t("Probes", "Sonde"),
+                              "Probe|Status|Version|Local policy|Fleet mode|Voting|Monitoring|Last sync|Quarantines applied", probe_rows,
+                              intro="<p>" + t("Select a probe to inspect its reports. Applied counts are from the last sync.",
+                                              "Seleziona una sonda per esaminarne i dati. I conteggi si riferiscono all’ultimo contatto.") + "</p>"))
+    if view in ("all", "health"):
+        sections.append(table("Pulse", "Probe|Sample|Status|CPU|RAM|Swap|Root|Growth|I/O|RX|TX", pulse_rows,
+                              t("No Pulse reports received.", "Nessun rapporto Pulse ricevuto."),
+                              '<p>' + t("Root filesystem growth and network traffic in KiB/s. I/O shows stall pressure.",
+                                        "Crescita del filesystem radice e traffico in KiB/s. I/O indica la pressione di attesa.") + "</p>" if pulse_rows else ""))
+        sections.append(table(t("Exposure Watchdog", "Watchdog delle esposizioni"),
+                              "Probe|Sample|Comparison|Health|Findings|Revision", exposure_rows,
+                              t("No Watchdog reports received.", "Nessun rapporto Watchdog ricevuto.")))
+        if receipt := data.get("receipt"):
+            state = receipt["outcome"]
+            if state in ("queued", "applied", "pending") and receipt["expires"] <= now:
+                state = "deadline_elapsed"
+            sections.append(table(t("Last Watchdog action", "Ultimo intervento Watchdog"), "Probe|Outcome|Expires",
+                                  [(node(receipt["probe"]), label(state), clock(receipt["expires"]))]))
+        guards = []
+        for name, seen, detail in data["http_guards"]:
+            expiry = http_guard.expiry_epoch(detail["expires_at"])
+            state = "Expired" if expiry <= now else "Last report stale" if seen < now - fleet.ONLINE_AGE else "Configured"
+            revision = hashlib.sha256(json.dumps(detail, sort_keys=True).encode()).hexdigest()[:10]
+            guards.append((node(name), esc(detail["proxy"]), esc(detail["id"]), f"<code>{revision}</code>",
+                           esc(f'{detail["host"]} · {detail["method"]} {detail["path"]}'), label(state), clock(expiry)))
+        if guards or view == "health":
+            sections.append(table(t("Temporary HTTP guards", "Protezioni HTTP temporanee"),
+                                  "Probe|Proxy|ID|Revision|Request|Status|Expires", guards))
+
+    def evidence(row):
+        return "<br>".join(f'{node(item["probe"])} · {esc(item["rule"])}' for item in json.loads(row["evidence"]))
+
+    if view in ("all", "events", "history"):
+        if data["capped"]:
+            sections.append("<p>" + t("Up to 100 matches per list. Narrow your filters to see older entries.",
+                                      "Massimo 100 risultati per elenco. Restringi i filtri per vedere gli eventi precedenti.") + "</p>")
+        if view != "history":
+            leases = [(address(r["ip"]), evidence(r), clock(r["created"]), clock(r["expires"]), duration(r["expires"] - now),
+                       *((action_form("release", r["ip"], r["created"]),) if action_form else ())) for r in data["leases"]]
+            sections.append(table(t("Active quarantines", "Quarantene attive"),
+                                  "Address|Witnesses|Started|Expires|Remaining" + ("|Actions" if action_form else ""), leases))
+            signals = [(clock(r["seen"]), node(r["probe"]), address(r["ip"]), esc(r["rule"]),
+                        pill(t("In window", "In finestra"), "ok") if r["seen"] >= now - data["window"]
+                        else pill(t("Outside window", "Fuori finestra"))) for r in data["signals"]]
+            sections.append(table(t("Signals · last hour", "Segnalazioni · ultima ora"), "Time|Probe|Address|Rule|Status", signals))
+        bans = [(clock(r["seen"]), node(r["probe"]), address(r["ip"]), esc(r["source"]), esc(r["rule"])) for r in data["local_bans"]]
+        sections.append(table(t("Local ban history", "Storico blocchi locali"), "Time|Probe|Address|Source|Rule", bans,
+                              intro="<p>" + t("Confirmed at the time shown. A local block may have expired.",
+                                              "Confermati all’ora indicata. Un blocco locale potrebbe essere già scaduto.") + "</p>"))
+        archive = [(address(r["ip"]), label(r["reason"]), clock(r["created"]), clock(r["finished"]), evidence(r))
+                   for r in data["archived"]]
+        sections.append(table(t("Quarantine history", "Storico quarantene"), "Address|Outcome|Started|Ended|Witnesses", archive))
+
+    if view in ("all", "nodes", "history"):
+        sections.append(heartbeat(data, now, t))
+    return page(lang, header + overview + "".join(sections) + "</main>")
+
+
+def heartbeat(data, now, t):
+    hourly = data["days"] == 1
+    headings = "".join(f'<th>{datetime.fromtimestamp(p, timezone.utc).strftime("%H" if hourly else "%d/%m")}</th>'
+                       for p in data["periods"])
+    title = t("Heartbeat history", "Storico contatti")
+    rows = []
+    for row in data["probes"]:
+        name = row["name"]
+        cells = []
+        for period in data["periods"]:
+            samples, enforcing, applied = data["heartbeats"].get((name, period), (0, 0, 0))
+            expected = (min(now, period + data["interval"] - 1) - period) // fleet.HEARTBEAT_BUCKET + 1
+            color = "missing" if not samples else "regular" if samples == expected else "partial"
+            tip = t(f"{samples} of {expected} intervals reported · {enforcing} in enforce mode · peak {applied}",
+                    f"{samples} su {expected} intervalli · {enforcing} in protezione · massimo {applied} quarantene")
+            cells.append(f'<td title="{tip}"><span class="{color}" role=img aria-label="{tip}"></span></td>')
+        rows.append(f'<tr><th scope=row>{esc(name)}</th>{"".join(cells)}</tr>')
+    if not rows:
+        return ""
+    return (f'<section><h2>{title}</h2><p>UTC · ' + t("Five-minute samples", "Campioni ogni cinque minuti") +
+            ' · <i class=regular></i> ' + t("Complete", "Completo") + ' · <i class=partial></i> ' +
+            t("Partial", "Parziale") + ' · <i class=missing></i> ' + t("Absent", "Assente") +
+            f'</p><div class=scroll tabindex=0 role=region aria-label="{title}"><table class=timeline>'
+            f'<thead><tr><th>{t("Probe", "Sonda")}</th>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table></div></section>')
+
+
+def page(lang, content):
+    return (f'<!doctype html><html lang="{lang}"><head><meta charset=utf-8>'
+            '<meta name=viewport content="width=device-width, initial-scale=1">'
+            f'<title>Fleet Guard · MojaTinySec</title><style>{STYLE}</style></head><body>{content}</body></html>')
+
+
+STYLE = """
+:root{color-scheme:dark;--bg:#0c1616;--surface:#142422;--edge:#304641;--text:#effaf6;--muted:#a9c2ba;
+--mint:#9af0cd;--amber:#fbd190;--red:#ffa59a;font:15px/1.5 system-ui,"Liberation Sans",sans-serif;
+background:var(--bg);color:var(--text);font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 75% 0,#17332c66,transparent 58rem)}
+main,header>.bar{width:min(94%,1380px);margin:auto}main{padding:30px 0 75px}
+header{background:#101f1e;border-bottom:1px solid var(--edge);padding:14px 0}
+.bar,.brand,.tools,.seg,.tabs,li{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.bar{justify-content:space-between}.brand{font-size:19px;font-weight:700;letter-spacing:-.05em;gap:9px}
+.brand i{width:24px;height:24px;background:var(--mint);clip-path:polygon(0 80%,16% 12%,50% 48%,84% 12%,100% 80%,84% 94%,74% 52%,50% 80%,26% 52%,16% 94%)}
+h1,h2,p,dl,dd,ul{margin:0}h1{font-size:clamp(34px,4vw,47px);letter-spacing:-.055em;line-height:1.15}
+h2{font-size:19px;letter-spacing:-.03em}p,small,dt,th,label,.empty{color:var(--muted);font-size:13px}
+p{margin-top:5px}small{display:block}code{color:#c3efdf;font:13px ui-monospace,monospace}
+a,button,input,select{border:1px solid var(--edge);border-radius:9px;font:inherit;color:inherit;
+background:var(--bg);padding:9px 14px;min-height:42px}
+a,button,summary{cursor:pointer;text-decoration:none;font-weight:600;font-size:14px}
+a:hover,button:hover,summary:hover{color:white;background:#2c4d45}
+a:focus-visible,button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,.scroll:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+.seg,.tabs{gap:4px}.seg{padding:3px;border-radius:11px;background:var(--bg);border:1px solid var(--edge)}
+.seg a,.tabs a{border:0;background:transparent;color:var(--muted);padding:7px 12px;min-height:34px}
+.seg a:hover,.tabs a:hover,.seg a[aria-current],.tabs a[aria-current]{background:#244039;color:var(--mint)}
+nav{margin:24px 0 16px}.tabs a{padding:10px 14px}
+.filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) auto auto;gap:12px;align-items:end}
+.filters label{font-weight:500;min-width:0}input,select{width:100%;margin-top:5px;color:var(--text);font-size:15px;padding:8px 11px}
+button{color:#08241c;background:var(--mint);border-color:transparent;padding-inline:22px}
+.filters a{text-align:center}.tools a:first-child{color:var(--mint)}
+dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin:21px 0}
+dl>div,section{background:var(--surface);border:1px solid var(--edge);border-radius:16px;padding:20px}
+dl>div{background:linear-gradient(125deg,#1b322e,var(--surface))}dt{font-weight:600}
+dd{font-size:32px;font-weight:650;letter-spacing:-.045em;margin:3px 0}
+.ok{color:var(--mint)}.warn{color:var(--amber)}.bad{color:var(--red)}
+section{margin-top:16px}.attention{border-color:#705c3c;background:#24261e}
+.attention h2,.danger{color:var(--amber)}ul{padding:0}li{margin-top:8px;font-size:14px}
+.scroll{overflow:auto;max-height:70vh;margin-top:12px}
+table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;white-space:nowrap;font-size:14px}
+td,th{padding:12px 16px 12px 1px;border-bottom:1px solid var(--edge);vertical-align:top}
+th{font-weight:550}thead th{position:sticky;top:0;background:var(--surface);z-index:2}
+tbody tr:last-child>*{border-bottom:0}tbody tr:hover{background:#213833}
+.term,summary{color:var(--mint)}.term{border:0;background:none;padding:0;min-height:0}
+.term:hover{text-decoration:underline}details[open]{min-width:14rem;white-space:normal;overflow-wrap:anywhere;max-width:30rem}
+details p{margin-top:12px}details b{color:var(--text)}.empty{padding:18px 0 4px}
+.pill{display:inline-block;font-size:12px;border:1px solid currentColor;border-radius:1rem;padding:2px 9px}
+meter{display:block;width:60px;height:10px;accent-color:var(--mint)}meter.high{accent-color:var(--red)}
+meter::-webkit-meter-optimum-value{background:var(--mint)}meter.high::-webkit-meter-optimum-value{background:var(--red)}
+.timeline{border-spacing:3px}.timeline td,.timeline th{padding:1px;border:0;text-align:center;font-size:12px}
+.timeline tr>:first-child{position:sticky;left:0;text-align:left;background:var(--surface);max-width:180px;overflow:hidden;text-overflow:ellipsis}
+.timeline span{display:block;min-width:22px;height:20px;border-radius:4px}
+.regular{background:#5fc8a0}.partial{background:#c59f61}.missing{background:#324641}
+p i{display:inline-block;width:10px;height:10px;border-radius:2px}
+.confirm{max-width:34rem;padding-top:10vh;overflow-wrap:anywhere}.confirm section{margin:28px 0;padding:24px}
+.confirm code,.confirm strong{display:block;color:var(--amber);font-size:16px;margin:12px 0}
+.confirm p{font-size:15px;margin-bottom:20px}.action{margin:8px 0}.action button{font-size:13px;padding:7px 10px;min-height:36px}
+td .action button{color:var(--amber);background:var(--bg);border-color:#80693d}td .action button:hover{background:#403521}
+@media(max-width:850px){dl{grid-template-columns:repeat(2,minmax(0,1fr))}
+.filters{grid-template-columns:repeat(2,minmax(0,1fr))}.filters label:first-of-type{grid-column:1/-1}
+.tabs{width:100%;flex-wrap:wrap}.tabs a{white-space:nowrap;font-size:13px;padding:7px 9px}input,select{font-size:16px}}
+@media(max-width:550px){main{padding-top:22px}.bar{gap:10px}.brand{font-size:17px}
+.seg a{padding:7px 9px;font-size:13px}dl{gap:8px}dl>div,section{padding:13px;border-radius:13px}
+dt,small{font-size:12px}dd{font-size:26px}.filters{gap:8px}nav{margin:12px 0}
+.tools{gap:7px}.tools a{padding:9px 10px;font-size:13px}td,th{padding:10px 12px 10px 1px}table:not(.timeline) tr>:first-child{position:sticky;left:0;background:var(--surface);
+max-width:9rem;white-space:normal;overflow-wrap:anywhere}}
+"""
+
+
+class Actions:
+    """An explicit operator allowlist. No credentials or commands cross the UI."""
+
+    def __init__(self, names, url):
+        self.operators = set(names.split(","))
+        if any(not fleet.ADMIN_IDENTITY.fullmatch(n) for n in self.operators):
+            raise ValueError("use comma-separated Authelia usernames in FLEET_DASHBOARD_OPERATORS")
+        parsed = urlsplit(fleet.hub_url(url))
+        host = parsed.hostname
+        self.origin = "https://" + (f"[{host}]" if ":" in host else host)
+        if parsed.port not in (443, None):
+            self.origin += f":{parsed.port}"
+        self.lock = Lock()
+        self.key = secrets.token_bytes(32)
+
+    @staticmethod
+    def signature(key, actor, fields):
+        payload = json.dumps([actor, fields], sort_keys=True).encode()
+        return hmac.digest(key, payload, "sha256").hex()
+
+    def forms(self, actor, now, lang):
+        if actor not in self.operators:
+            return None
+        key = self.key
+
+        def form(action, target, version, *, confirm=False, impact=''):
+            labels = {"release": ("Release IP", "Revoca quarantena"), "pause": ("Pause voting", "Sospendi voto"),
+                      "resume": ("Enable voting", "Riabilita voto")}
+            text = labels[action][lang == "it"]
+            if confirm:
+                text = ("Conferma · " if lang == "it" else "Confirm · ") + text
+            fields = {"stage": "apply" if confirm else "review", "action": action, "target": target,
+                      "version": str(version), "impact": impact, "lang": lang, "deadline": str(now + 180)}
+            fields["signature"] = self.signature(key, actor, fields)
+            hidden = "".join(f'<input type=hidden name="{k}" value="{esc(v)}">' for k, v in fields.items())
+            return f'<form class=action method=post action="/admin/action">{hidden}<button>{text}</button></form>'
+
+        return form
+
+    def submit(self, server, actor, body, now):
+        pairs = parse_qsl(body, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
+        fields = dict(pairs)
+        if (actor not in self.operators or len(fields) != 8 or set(fields) != {
+                "stage", "action", "target", "version", "impact", "lang", "deadline", "signature"}):
+            raise ValueError
+        signature = fields.pop("signature")
+        with self.lock:
+            if (not signature.isascii() or not hmac.compare_digest(signature, self.signature(self.key, actor, fields))
+                    or not now <= int(fields["deadline"]) <= now + 180):
+                raise ValueError
+            action, target = fields["action"], fields["target"]
+            version, lang = int(fields["version"]), fields["lang"]
+            it = lang == "it"
+            back = f'<a href="/?lang={lang}">{"Torna a Fleet Guard" if it else "Back to Fleet Guard"}</a>'
+            if fields["stage"] == "review":
+                warning = {
+                    "release": ("Clear this Fleet quarantine and its votes. Local bans remain in place.",
+                                "Revoca la quarantena Fleet e cancella i voti per questo IP. I blocchi locali restano attivi."),
+                    "pause": ("Discards this probe’s votes and withdraws every active quarantine it helped confirm.",
+                              "Elimina i voti della sonda e ritira tutte le quarantene attive che ha contribuito a confermare."),
+                    "resume": ("Allow new votes from this probe to contribute to the quorum.",
+                               "Consenti ai nuovi voti della sonda di contribuire al quorum."),
+                }[action][it]
+                impact = ""
+                if action == "pause":
+                    with fleet.database(server.path) as db:
+                        affected = fleet.vote_impact(db, target, now)
+                    impact = fleet.signal_receipt(affected)
+                    label = "Quarantene interessate" if it else "Affected quarantines"
+                    warning += f'<strong>{label} · {len(affected)}</strong>'
+                form = self.forms(actor, now, lang)(action, target, version, confirm=True, impact=impact)
+                heading = "Verifica intervento" if it else "Review action"
+                return page(lang, f'<main class=confirm>{back}<section><h2>{heading}</h2><code>{esc(target)}</code>'
+                                  f'<p>{warning}</p>{form}</section></main>')
+            if fields["stage"] != "apply":
+                raise ValueError
+            if action == "release":
+                fleet.release(server.path, target, now, expected_created=version)
+                self.key = secrets.token_bytes(32)
+                server.emit("fleet_quarantine_released", actor=actor, ip=target, removed=True)
+                result = "Quarantena Fleet revocata" if it else "Fleet quarantine released"
+            elif action in ("pause", "resume"):
+                allowed = action == "resume"
+                count = fleet.set_vote_permission(server.path, target, allowed, now, expected_joined=version,
+                                                  expected_impact=fields["impact"] if not allowed else None)
+                self.key = secrets.token_bytes(32)
+                server.emit("fleet_vote_permission_changed", actor=actor, probe=target,
+                            allowed=allowed, quarantines_removed=count)
+                result = (("Voto riabilitato" if it else "Voting enabled") if allowed else
+                          (f"Voto sospeso · Quarantene ritirate {count}" if it else f"Voting paused · Quarantines withdrawn {count}"))
+            else:
+                raise ValueError
+            return page(lang, f'<main class=confirm><section><h2>{result}</h2><p>{esc(target)} · {clock(now)} UTC</p></section>{back}</main>')

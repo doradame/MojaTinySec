@@ -2,7 +2,25 @@
 
 Fleet Guard correlates selected log-triggered rules across MojaTinySec probes. The default quorum is two distinct probes in ten minutes. A confirmed public IP is quarantined for 15 minutes and can be dropped on the receiving nodes' configured ingress ports. Each decision applies to one IPv4 or IPv6 address. Existing local allow rules retain precedence.
 
-The read-only coordinator dashboard shows probe health, last sync, mode, applied quarantine counts, and the witnesses behind a decision. Switch between the 24-hour and 7-day views for heartbeat and quarantine history. Enrollment, revocation, and release use the coordinator CLI.
+## Fleet console
+
+Open the coordinator URL after signing in. The console starts in the browser's preferred supported language and falls back to English. Choose **Italiano** or **English** in the header. Bookmark `/?lang=it` or `/?lang=en` to keep that preference. Links carry the language, filters and time range. Authelia stores its own language preference on the login hostname.
+
+The console is read-only by default. **Refresh** requests a new snapshot. Times are UTC. The coordinator renders the page without browser scripts or extra requests to probes.
+
+| View | What to check |
+| --- | --- |
+| Overview | Start with **Needs attention**. Check recent syncs, active quarantines, Pulse alerts and Watchdog coverage. Missing or stale measurements do not count as fresh. |
+| Probes | Choose a name to isolate one probe. Expand **Monitoring** to compare its version, negotiated features, sources, local rules and voting rules. Local policy and Fleet mode are independent. |
+| Health & exposure | Compare fresh Pulse samples, open Watchdog health and findings, inspect the latest action outcome and check temporary HTTP guards. Older probes may provide only part of this information. |
+| Investigate | Follow an address from a signal to its witnesses and active quarantine. Signals cover the last hour. The quorum window may be shorter. A reported local ban records a past event and may have expired. |
+| History | Switch between 24 hours and seven days. Compare gaps in heartbeat coverage with quarantine outcomes and reported local bans. |
+
+For example, select a probe, open **Investigate**, and enter a public IPv4 or IPv6 address and the exact rule name. IP and rule filters apply to event lists. A quarantine matches a probe and rule together only if the same witness reported both. Filters run before the 100-row limit per event list. The active quarantine count includes all matches.
+
+**Export JSON** downloads the filtered snapshot across all views. The `capped` field identifies truncated lists. Treat downloads and filtered URLs as operational data. They can identify clients, hosts, ports and rule names. Keep them out of public issues. This export is separate from the redacted MCP view.
+
+With [explicit SSO operator access](fleet-sso.md#optional-console-actions), an administrator can also pause or restore voting and release a Fleet quarantine after reviewing the target. Enrollment, revocation and signed Watchdog responses remain CLI operations.
 
 An enrolled probe can report its locally configured [temporary HTTP guards](http-guard.md), including the exact request scope, revision, and expiry.
 

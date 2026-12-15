@@ -26,6 +26,14 @@ for (const file of ["src/layouts/LoginLayout.tsx", "src/layouts/MinimalLayout.ts
 
 const header = "src/components/AppBarLoginPortal.tsx";
 edit(header, "import AppBarItemAccountSettings", "// Fleet Guard presentation by MojaTinySec.\nimport AppBarItemAccountSettings");
+copyFileSync(asset("FleetLanguages.tsx"), "src/components/FleetLanguages.tsx");
+edit(header, 'import AppBarItemLanguage from "@components/AppBarItemLanguage";',
+    'import FleetLanguages from "@components/FleetLanguages";');
+edit(header, `<AppBarItemLanguage
+                    localeCurrent={props.localeCurrent}
+                    localeList={props.localeList}
+                    onChange={props.onLocaleChange}
+                />`, "<FleetLanguages />");
 edit(header, '<div className="grow" />', '<div className="fleet-wordmark">MojaTinySec</div>');
 edit("index.html", '<meta name="theme-color" content="#000000" />', `<!-- Fleet Guard presentation by MojaTinySec -->
         <meta name="theme-color" content="#0c1616" />
