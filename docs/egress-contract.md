@@ -1,0 +1,45 @@
+# Outbound evidence and decisions v1
+
+The versioned interfaces have three owners. A probe reports observations, Inspector prepares advice and Fleet Guard records authenticated human decisions. Ingress filtering can run with all three outbound features disabled.
+
+| Pair | Compatible behavior |
+| --- | --- |
+| Older probe and new coordinator | Existing sync contract, no inferred outbound visibility |
+| New probe and older coordinator | No outbound field until the authenticated peer advertises `egress-v1` under Fleet protocol 1 |
+| New coordinator and no Inspector | Ingestion, local enrichment, history, change detection and comparison with published revisions continue |
+| Exposure-only MCP reader | Exposure cases only. An unavailable outbound tool leaves the request incomplete |
+| MojaTinySec `6bda4cc` and MojaAgent `3db4584` | Read-only `egress_evidence`, private API under `/v1/inspector/`, profile `inspector/egress-v1` |
+
+## Probe to Fleet
+
+The optional `egress` field travels in the authenticated `POST /v1/sync` request after the higher-priority extensions fit. The whole request is bounded at 32 KiB. Each batch contains integer `v=1`, a random 24-digit lowercase hex `window`, UTC epoch seconds `start` and `end`, zero-based `part`, total `parts`, identical `quality` across parts and up to 32 `rows`. The window can have one to eight parts. A part may occupy up to 8192 encoded bytes.
+
+Each row contains these values in order.
+
+| Index | Content |
+| --- | --- |
+| 0–2 | Workload label, opaque instance ID, method of `unit`, `container` or `unknown` |
+| 3–6 | Transport, normalized peer IP, destination port, network class |
+| 7–9 | First and last observed Unix second and count of new tracked flows |
+
+Quality includes `records`, `lost`, `ambiguous`, `excluded`, `evicted`, `partial` and `unattributed`. Kernel activity counters for TCP and UDP per address family can include nonlocal initiators. Missing or zero activity cannot prove protocol coverage. Loss counters count detected problems and can understate actual loss. Unknown owners have workload `unknown` and instance `-`.
+
+The receipt key is the authenticated probe, window and part. The coordinator returns `egress_ack` equal to SHA-256 of compact key-sorted JSON for that part. It verifies all rows before committing a receipt and its effects. A repeated identical receipt succeeds, conflicting content receives no acknowledgement. The sender removes only a matching acknowledged part. The coordinator accepts at most 16 new parts per probe in a rolling minute. Retention and queue limits are in the [operations guide](egress.md).
+
+## Fleet to Inspector
+
+Fleet creates a content-addressed, atomic, mode 0640 snapshot in the dedicated view directory. One snapshot selects one authorized probe, an interval, the current plan and base revision, relevant prior decisions and approved expectations, coverage, filters, role, time zone and up to 128 distinct subjects. An evidence key is the first 24 lowercase hex characters of SHA-256 over compact JSON of the workload, method, protocol, IP and port array. A changed instance remains visible in Fleet. The expectation applies across instances of the same stable workload label.
+
+The reader accepts only `probe`, `snapshot` and an optional integer `offset` in the fixed tool `egress_evidence`. It checks the SHA-256 digest and a lifetime of 1800 seconds, then returns at most eight rows with `next` or null. A review scans up to 32768 matching hourly records, prioritizing flagged, conflicting and low-frequency observations. A cap produces a truncation flag. Time bands use the first timestamp of each hourly aggregate and a six-hour interval in the chosen zone. These are approximate around maintenance boundaries. Fleet includes only aggregates wholly inside the requested interval.
+
+The Unix API uses a dedicated Bearer credential and the backend's verified `X-Operator`. The request to `POST /v1/inspector/egress` contains just `probe`, `snapshot`, `offset`, `language`, `mode`, `text` and a request `key`. An accepted request returns a job and case ID. The backend polls `GET /v1/inspector/jobs/{id}` as the same actor. Requests are idempotent per actor. The model cannot select another probe, amend the query, read files or invoke tools.
+
+A plan response contains examined evidence keys, coverage, truncation, plan, base, offset, continuation, model name and items. Each item cites the observed tuple and one of `expected`, `alert`, `ask` or `investigate`, a controlled reason and an ordinal confidence label. A question selects one observation from the first page and a bounded suggested verification step. Narrow broad questions with filters. The backend compares returned evidence with the immutable page. Missing inputs or an invalid result leave analysis incomplete.
+
+## Publication
+
+Only an authorized Fleet operator can submit a signed form. Each change checks the current study ID, active revision, operator and scope, and validates the exact observed tuple. The operator chooses a single expectation or defers, rejects or removes a proposal and records a reason. Publication and the revision log share a SQLite transaction. Rejecting or deferring alone does not publish a revision. The history preserves an earlier deferral after a later decision.
+
+A changed revision invalidates stale forms. Reload and request a new comparison of undecided entries. Reassessing the same study suppresses decisions already made, including rejections. An explicit new study starts a new decision scope. Rollback creates a new revision with the selected earlier policy. The role and private-only constraints belong to the current study. Review those separately when restoring a policy.
+
+The observation, proposal and approval stages can be reused for a different domain by defining its own evidence selector, validator and publisher. This version only publishes monitoring expectations for outbound traffic.

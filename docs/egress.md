@@ -2,6 +2,8 @@
 
 This is a development feature. Test on a disposable host before considering a pilot. The observer subscribes to connection tracking events. It has no enforcement logic, does not submit ban votes and does not run inference. All collection and transmission are opt-in. The collector, coordinator storage and review workflow have separate failure modes.
 
+[Desktop dashboard](images/egress-desktop.png) · [Mobile dashboard](images/egress-mobile.png) · [Versioned contract](egress-contract.md) · [Lab results](pilot-validation.md)
+
 ## Understand the evidence
 
 | Capability | What the observer measures | What remains unknown |
@@ -28,6 +30,18 @@ For the native coordinator, run `sudo sh examples/install-egress.sh coordinator`
 
 A separate SQLite database with the suffix `.egress.sqlite3` sits alongside the Fleet database. Protect the whole directory and include the side database in consistent SQLite backups. Do not copy just the main file during a running WAL transaction. The database is limited to 131072 pages (512 MiB at 4096 bytes per page), plus SQLite auxiliary files. Reserve space for the main Fleet database and monitor free space. A full history store withholds acknowledgements. Keep the queue and ingestion warnings visible.
 
+### Choose the dashboard audience
+
+Append `-f fleet.egress.compose.yml` to the existing Fleet Compose invocation. Keep the existing project, profile, environment file, published addresses and other overrides. Add the following entry to the private deployment environment and replace the example identities and probe names.
+
+```dotenv
+FLEET_EGRESS_VIEWERS='{"alice":["demo-03"],"bob":["demo-03"]}'
+```
+
+With a native coordinator set the same variable to the JSON object. No mapping grants no outbound access. For shared Basic authentication explicitly map `basic-reader` if desired. All Basic sessions share that same read-only access. Authelia writes also require a named `FLEET_DASHBOARD_OPERATORS` entry. That existing role includes other Fleet controls. Review those rights before granting it. The outbound map limits only outbound views. Ordinary Fleet readers can still see the standard dashboard and any enabled service inventory.
+
+Validate Compose with `config --quiet` and recreate the coordinator from the matching image. Log in as a viewer and check access to an allowed probe. Check a denied probe separately. Starting with an empty map is a valid ingestion-only configuration.
+
 ### Probe
 
 Install the native probe first. The default installation does not include this add-on. On a disposable test host, run the commands below from the repository root.
@@ -38,6 +52,8 @@ sudo systemctl daemon-reload
 sudo systemctl cat mojatinysec-egress.service
 sudo systemctl cat mojatinysec.service
 ```
+
+For an existing [isolated engine](privilege-separation.md), use `sudo sh examples/install-egress.sh probe-isolated` in place of the probe command. Confirm the dedicated `mojatinysec-engine` account and group first. This stages three extra drop-ins. The observer retains its own user and writes new files as root with the worker group and mode 0640. The worker can remove acknowledged batches in the group-writable queue. The service report directory also uses the worker group. These reports cannot authorize a signed firewall response. Keep the trusted response snapshot separate and root-owned. Do not put unrelated users in the group. Preserve pre-existing private batches separately when converting between profiles. The installer does not migrate old ownership or make earlier mode 0600 batches readable.
 
 Create `/etc/mojatinysec/egress.json` as a root-owned regular file with mode 0600. The minimal configuration is `{}`. Corporate ranges and container mappings are optional. The following values illustrate the format.
 
@@ -90,11 +106,30 @@ The coordinator targets 35 days of observations, windows and alert history. Clea
 
 Each row gives prefix, network country or `-`, ASN or 0, and a label of `flagged`, `unlisted` or `unknown`. Longest prefix wins. Expired and absent matches yield unknown. Use a distinct version on each update. An unlisted destination may still violate a private-only constraint. Newly flagged destinations can warrant review even when an approved expectation matches.
 
+## Read the map and investigate a change
+
+Open **Outbound** and expand **Filters**. Select a probe and a rolling UTC interval of 1, 7, 14 or 30 days. Choose flows or unique IP addresses. A country link scopes the table and subsequent question. The map retains the other countries for comparison. The table beside it offers keyboard access. Check network classes and unknown geography separately. Internal traffic can lack a country. The map uses only local assets.
+
+Start with rare destinations. Inspect the workload, method, instance, first and last times, matched dataset and baseline revision. The history shows the latest 168 active UTC hours. Empty hours can result from missing observations. Relate each alert to its evidence and collection quality. A first-seen peer, new country, new ASN, private-only violation, flagged network and change from an approved profile have different meanings. Reputation and baseline evaluation are independent. Refreshing a dataset affects subsequent ingestion.
+
+A completed hour can be compared after five minutes against three comparable hours in the last fourteen days. Comparisons use the same UTC hour and distinguish weekdays from weekends. The scanner requires good coverage, at least 58 minutes per hour, no unattributed flows and the same tuple in each comparison. It skips overly large windows. A volume alert requires at least 30 flows and four times the median. A cadence alert requires at least 24 active minute slots and three times the median. A slot uses the first time in each reported aggregate. These conservative checks can miss changes, especially on hosts with unconnected UDP.
+
+## Learn and review one server
+
+1. Connect [Inspector](inspector.md#add-outbound-evidence) for advice. Choose the probe in **Outbound** and open **Learn this server**. Supply the purpose, time zone and any verified private-only workload labels. Use UTC for both ends of each maintenance window. Choose 7, 14 or 30 days. A short study can miss a monthly job or an infrequent deployment.
+2. Check covered hours, gaps, unassigned flows and the deadline. The prior approved expectations remain active. Private-only constraints apply immediately. A model outage does not pause collection or deterministic checks. Starting another study replaces the role, constraints and window.
+3. At the deadline the backend queues a review. Check **Inspector** in the same page. Treat incomplete analysis, truncated evidence and sparse ownership as reasons to collect more evidence. Confirm dependencies independently. A flagged destination remains a concern even when frequently observed.
+4. Review the exact peer, workload, protocol and port. Select **Expected**, **Alert**, **Reject** or **Defer** and supply a reason. An operator can override the suggestion within local validation limits. Unknown ownership cannot be approved. A public peer cannot be accepted for a private-only workload. A published decision changes the revision. Reassess remaining entries against the new revision. Reload after a conflict.
+5. For later changes use **Review selected changes since learning ended**. This reviews the selected interval after the original study. For a question select the relevant country and workload first. **Open a case** checks now or after the selected delay in minutes, up to seven days. The window ends at the scheduled time. An answer cites one observation and suggests a verification step. Questions are private to the submitting operator. Plan results and approved decisions are shared in the authorized probe scope.
+6. In **Decision log** confirm the actor and reason. In **Revision history** compare changes and restore an earlier policy as a new revision if needed. Revision zero is empty. Earlier observations keep their original interpretation. Keep a separate record of approved constraints and study dates.
+
+The coordinator prunes completed review records after 35 days from creation while the review worker is enabled. Current plans, decisions, deferral history and published revisions persist independently of observation retention. A decision can retain its cited proposal. Backups and MojaAgent have independent retention. A revoked probe loses dashboard access to its outbound view. Follow the operator's data policy for retained evidence.
+
 ## Disable and roll back
 
 1. Turn off `fleet.report_egress` and verify normal Fleet sync. Remove the key completely before using a parser that predates this feature.
 2. Disable and stop `mojatinysec-egress.service`. Preserve the protected queue pending the operator's retention decision.
-3. Restore prior unit overrides, reload systemd and verify the ordinary service. Check ingress status, Watchdog, Pulse and audit forwarding.
+3. Restore prior unit overrides, including the optional `egress-queue.conf` and any `egress-reporting.conf` drop-ins, reload systemd and verify the ordinary service. Check ingress status, Watchdog, Pulse and audit forwarding.
 4. Disable the coordinator setting after migrating the senders. Preserve the side database and backups. Never delete or rebuild the ingress database to reset outbound learning.
 
 No firewall change is part of these steps. Record the last confirmed sample and any observation gap.

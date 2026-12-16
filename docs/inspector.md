@@ -54,8 +54,37 @@ Check the dashboard as the selected actor. Follow **Analyze** for the test probe
 
 If the panel is unavailable, inspect the IPC directory traversal permissions, socket group, token copies, allowed users and agent process. If observations are stale, check the exported timestamp, the mounted directory and the actual probe's Watchdog timer. Look for `fleet_watchdog_view_unavailable` and `fleet_inspector_request`. Never paste conversation text, credentials or raw view files into a public report.
 
+## Add outbound evidence
+
+The [outbound workflow](egress.md) requires its own access map and an upgraded reader. Keep the existing view and append the following steps on the coordinator host. This example assumes the same Compose identities as above.
+
+```sh
+sudo install -d -o root -g 10004 -m 0750 "$INSPECTOR_ROOT/reader/mojatinysec_egress"
+sudo install -m 0644 mojatinysec_egress/__init__.py mojatinysec_egress/wire.py \
+  mojatinysec_egress/baseline.py mojatinysec_egress/evidence.py \
+  "$INSPECTOR_ROOT/reader/mojatinysec_egress/"
+```
+
+Append `"--egress-dir", "/views"` to the existing `mcp` argument array in the agent config. Add `FLEET_EGRESS_DIR=/views` to the private Fleet environment file. Use both overrides, `-f fleet.inspector.compose.yml -f fleet.egress.compose.yml`. Validate and recreate the affected services. The coordinator writes selected evidence beside `exposure.json` and removes expired snapshots there. Reserve this directory for these exports. In a native deployment substitute the actual shared directory in both arguments.
+
+The actor needs the probe in the outbound access map, the Fleet operator role and MojaAgent write permission on that probe to request analysis. A Basic login can only view authorized data. The bundled offline agent can collect exposure cases. Outbound proposals additionally need a configured local advisor. Use the native agent on the same host as a trusted loopback chat-completions server. An example configuration fragment follows.
+
+```json
+{"model":{"host":"127.0.0.1","port":8080,"model":"your-local-model","tokens":512}}
+```
+
+Verify the server's structured JSON support with synthetic data. A host loopback address is unreachable inside the offline Compose container. Preserve that isolation. Do not publish a model or Inspector listener to make the example work.
+
+The agent reads only an immutable evidence page over MCP. The case and job store is private to the agent. Fleet owns approval, the study and the versioned policy. Review the [wire contract](egress-contract.md) and [pilot checks](pilot-validation.md) before enabling real data.
+
 ## Roll back
 
-Stop the separate agent. Recreate the existing Fleet coordinator without the Inspector override. Remove only the new native environment settings on native deployments. Keep any earlier MCP export that another service requires. Verify ordinary dashboard authentication and a fresh probe heartbeat. Preserve the private case store for a later upgrade. No probe policy changes are needed to disconnect Inspector.
+Stop the separate agent. If retaining outbound collection, unset `FLEET_EGRESS_DIR` before removing the shared view mount. Recreate the existing Fleet coordinator without the Inspector override. Remove only the new native environment settings on native deployments. Keep any earlier MCP export that another service requires. Verify ordinary dashboard authentication and a fresh probe heartbeat. Preserve the private case store for a later upgrade. No probe policy changes are needed to disconnect Inspector.
 
 For a synthetic integration check from a checkout, run `MOJAAGENT_DIR=/path/to/MojaAgent python3 -B -m unittest discover -s tests -p test_inspector.py` with Python 3.12 or later. This exercises the real socket API, CLI reader, coordinator and HTML forms with a simulated gateway identity. Test the deployed two-factor gateway separately.
+
+## Use the dashboard
+
+The overview shows the latest successful acquisition, current coverage, personal pending work and model state. Expand a recent case to ask a question or follow **Analyze** on the probe. A GET request does not enqueue a model call. The morning report counts case openings and resolutions in the previous completed interval from 08:00 to 08:00 Europe/Rome. It uses retained events and needs no model. Missing observations can hide transitions. The report is available on demand.
+
+Open the case, select an evidence number and expand the Watchdog entry for the original source, time and baseline. Review a deadline using the form or send an explicit message such as “Check again in 10 minutes” or “Ricontrolla tra 10 minuti”. Scheduling is deterministic. Reload and verify the deadline. The original observation time is UTC. Deadlines use Europe/Rome with a time zone abbreviation when local zone data is installed. Other questions stay advisory. Conversations and personal deadlines remain scoped to the requester. The service can shorten private message retention separately using `conversation_days`.

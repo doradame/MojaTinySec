@@ -5,10 +5,14 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## Unreleased
 
 ### Fixed
+- Accept a bare dashboard URL on Python 3.10 while retaining strict query validation.
 - Keep newly observed, confirmed exposures visible when many expected services disappear. Preserve previous Shadow reviews across incomplete observations.
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
+- [Outbound observation](docs/egress.md) with a separately installed Linux collector, negotiated transport, bounded history, local map, scoped access and independent change and reputation alerts.
+- Inspector can propose exact outbound expectations. Fleet records human decisions, retains previous deferrals and restores approved revisions. The default installation leaves collection, transmission and inference off.
+- The installation skill covers deployment profiles, mixed upgrades, canary checks and recovery across the optional services.
 - Optional [Inspector](docs/inspector.md) panel for private evidence review and durable follow-ups.
 - Opt-in VPS services and TLS inventory shows local IP addresses, bindings, applicable ingress controls, verification state and negotiated cryptography in Fleet.
 - Italian and English Fleet console and Authelia controls, filtered event exports and opt-in SSO operator actions.

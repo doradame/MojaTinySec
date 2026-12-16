@@ -1,0 +1,93 @@
+# Development pilot validation
+
+**Recommendation** — Use one noncritical observing canary for the next authorized pilot. Keep the existing ingress policy, preserve a recovery path and measure at least one deployment, backup and quiet period. The tests below cover development revisions. They do not qualify a stable release or authorize production changes.
+
+## Revisions and environments
+
+| Component | Revision and scope |
+| --- | --- |
+| Watchdog | `bd1d445` prioritized bounded summaries, Docker source status and Shadow review retention. `6bda4cc` tests the complete 24+1 path into the bilingual console and exported view. |
+| Fleet and services | `6ee0c71` added the opt-in inventory, `8514e28` the private Inspector client. `06fedc9` fixed a Python 3.10 rejection of the bare dashboard URL. |
+| Outbound | `da4b24e` and `d7638ad` provided collector, history and review. `5aa5a25` added isolated delivery and benchmarks. `6510a87` added subsequent comparisons, review history and calendar inputs. |
+| Inspector | Separate MojaAgent development builds `fb67849` for the local advisory trial, `c20333d` for the daily report and `3db4584` for offline recovery and retention. |
+| Guest systems | Disposable Linux guests under QEMU TCG, one emulated x86-64 CPU and 860 MiB RAM. Debian 13 with 6.12.118+deb13-cloud-amd64 and Ubuntu 24.04.5 with 6.8.0-147-generic. Networking restricted to the lab. Docker Engine 29.10.2 on Debian used the nftables backend and vfs storage. |
+
+## Results
+
+| Exercise | Evidence and limits |
+| --- | --- |
+| Summary boundary | With 24 expected listeners absent and one new TCP 5173 binding, the old summary lost the unexpected binding. The new one reports 25 confirmations and 24 displayed entries with TCP 5173 first. Repeated samples are stable. Regression cases cover below and above the limit, previous findings, incomplete sources and saturated tracking. The exported view and both dashboard languages retain the binding. |
+| Compatibility | At `6bda4cc`, Python 3.10.20 and 3.11.15 each passed 293 tests and skipped two optional cross-project integrations. Python 3.12.13 and 3.13 each passed 295 tests with MojaAgent present. Source coverage on 3.13 was 80%. Ruff and mypy passed. MojaAgent passed 20 Python 3.12 tests against both the RC.1 and extended MCP readers. |
+| Mixed versions | Loopback TLS exercised actual probe sources from v0.2.0, v0.2.1-rc.1, v0.3.0-rc.1 and the new development tree with Egress enabled at the coordinator. Old probes formed a synthetic quorum. A v0.2.0 coordinator reopened the upgraded lab state. RC.1 reopened a private SQLite backup with the enrolled identity and served two syncs to the new probe. The group-readable backup was rejected. Mode 0600 and integrity verification were required. |
+| Native observation | With the host observer from `d7638ad`, each guest produced exactly one opening and one resolution after two samples each way. A manual Docker test on Debian confirmed the published host port and container target, then resolved after two complete observations. Source loss and Shadow deduplication were exercised with fixtures. The stock timer has no Docker socket. |
+| Expiry and cancellation | In disposable namespaces on both guests, the test hold affected new connections to the selected IPv4 port. Existing traffic, the management path, an exempt source and IPv6 remained reachable. The kernel expired the hold offline. A separate live hold was cancelled by ID. The independent baseline table survived. These tests exercised the local gate. The earlier signed delivery test is documented [separately](watchdog-validation.md). |
+| Isolated upgrade | Debian ran the RC.1 engine, the candidate worker and drop-ins captured in `5aa5a25`, then RC.1 again. The observe policy compared byte for byte. Both units were active, preflight reported zero errors and the worker had zero effective capabilities. A fresh service report, Watchdog summary and Egress queue were readable. A worker-owned summary failed the root-only trust check. The worker could acknowledge batches. A replacement observer state directory needed explicit mode 0700. This upgrade test used no live enrollment. |
+| Collector | After confirming connection tracking in each family, both guests observed 30 of 30 controlled attempts across IPv4 and IPv6. All ten long-lived TCP sockets matched the expected service. Ten already closed TCP sockets and ten unconnected UDP senders stayed unknown. The first cold guest runs lacked tracking for one or both families. A disposable counter rule activated tracking for the lab. The product never installs such a rule. |
+| Docker attribution | On Debian, one bridge workload and one host-network workload were identified by distinct configured aliases. The peers were the bridge gateway and loopback. Off-host SNAT, overlapping networks and a real Internet path were not exercised. |
+| Dashboard | The real Coordinator, Unix API and MCP subprocess handled private messaging, replay, later review, cancellation, a rejected forged origin, Basic read-only access and agent shutdown. The SSO actor was supplied by a test gateway fixture. Chromium renders at 1440 and 390 CSS pixels fit the document width. |
+| Retention and recovery | An offline copy passed SQLite integrity checks, retained an open case and scheduled work, and expired a completed private conversation independently. Simulated time tested a stale observation during a scheduled check, recovery after restart and the two Europe/Rome DST boundaries. |
+
+## Resource measurements
+
+The standard host benchmark uses the existing limits and 1,000 benign log events per second in observation mode. It includes a test detection to confirm the reader caught up. Its code inventory covers the host manifest. The five optional collector modules add 27,197 bytes separately.
+
+| Host sample | Pulse off | Pulse on |
+| --- | ---: | ---: |
+| Probe peak RSS | 45,084 KiB | 44,900 KiB |
+| Idle CPU at tick resolution | 0% | 0% |
+| Loaded CPU | 2.094% | 2.095% |
+
+The host manifest totaled 606,119 bytes against the existing 614,400-byte limit. Direct Pulse sampling used 86,660 peak traced bytes and about 0.00067% amortized CPU. With optional workload accounting it used 542,775 traced bytes and 0.0412% amortized CPU. Both samples recorded zero collector write bytes. The RSS difference is too small to infer an improvement.
+
+A separate 150-second host check took six real Pulse samples during a controlled copy workload. The fixture copied, flushed and verified an 8 MiB file 45 times on a separate filesystem. Pulse opened one disk alert after three samples at 99% utilization on the root filesystem. That condition predated the copies. No CPU, RAM, swap, network, I/O or root-growth alert opened. Pulse currently measures root capacity. This short run cannot establish coverage of the separate backup volume or a production backup schedule.
+
+### Paired outbound run
+
+The Debian guest ran a probe with Pulse enabled, the Watchdog timer active and Fleet disconnected during both phases. Each workload used the same generator on loopback with different destination ports per phase. The run lasted 220.72 seconds including startup and a warm-up window. An earlier run checked too soon after startup and obtained zero files. The benchmark now waits for an actual completed window. Percentages below use one CPU and exclude the separately scheduled Watchdog process.
+
+| Workload | Probe CPU off | Probe CPU on | Observer CPU | Driver CPU off / on |
+| --- | ---: | ---: | ---: | ---: |
+| Idle, 10 s | 0.498% | 0.899% | 0.300% | 0.299% / 0.100% |
+| Ten held TCP sockets, 10 s | 0.596% | 0.497% | 0.597% | 0.696% / 0.497% |
+| Eighty distinct UDP peers, 10 s | 1.094% | 0.497% | 0.795% | 0.497% / 0.497% |
+| Thirty short TCP sockets, 10 s | 0.497% | 1.189% | 0.495% | 0.596% / 0.693% |
+| Disconnected queue flush, 25 s | 0.680% | 0.719% | 0.360% | 0.040% / 0% |
+
+The probe reached 51,252 KiB peak RSS. The separate observer reached 19,028 KiB. It wrote 12,288 bytes by process accounting. Three parts held 7,892 payload bytes. The measured p95 from the first observed second of each aggregate to file publication, weighted by flow count, was 50.36 seconds. This is a conservative approximation for grouped flows. All 120 attempts were observed. Ten of ten held TCP sockets were correctly attributed. The other 110 were left unknown. A separate Watchdog invocation under emulation consumed 4.39 CPU seconds and about 40.4 MiB of cgroup peak memory. Kernel connection tracking memory is shared. No incremental kernel memory claim is made.
+
+The repeatable smoke budgets in `tests/benchmark_egress.py` require all generated flows, at least ten correct attributions and zero wrong attributions. Limits of 1.5% idle CPU, 5% busy CPU, 32 MiB RSS, eight parts, 64 KiB writes and payload and 75 seconds p95 leave room for emulation jitter and one full observation window. These are regression gates for the fixture. The installed service has separate 48 MiB and 10% hard limits. Extended load, kernel buffer pressure and real sync lag require independent measurements.
+
+### Transport
+
+A separate native loopback TLS benchmark used a temporary certificate and a real coordinator. Thirteen syncs delivered twelve unique parts and one replay. The 35,224 unique bytes and 3,468 retried bytes exclude TLS and heartbeat framing. The history contained exactly 320 observations. The p95 sync duration was 99.91 ms. Coordinator and driver used 0.118 CPU seconds together, and HTTPS subprocesses used 0.840 CPU seconds. These timings do not predict production network latency.
+
+## Reproduce the checks
+
+Use a verified checkout and Python 3.12 or later for the two-project tests. The standard test server binds only loopback. The TLS benchmark generates ephemeral credentials. The last command below requires OpenSSL.
+
+```sh
+export MOJAAGENT_DIR=/opt/MojaAgent
+python3 -B -m unittest discover -s tests
+PYTHONPATH=. python3 -B tests/benchmark_pulse.py
+PYTHONPATH=. python3 -B tests/benchmark_egress_sync.py
+```
+
+For the systemd measurement use only a disposable guest with active connection tracking, the installed probe, a configured Watchdog timer, a valid observer settings file and an inactive Egress service. Leave normal probes stopped in that VM. This fixture starts and stops the optional observer, starts a local observe-mode probe and generates loopback traffic. Run from the checkout.
+
+```sh
+sudo systemd-run --collect --wait --pipe --unit=mts-bench \
+  --working-directory="$PWD" --setenv=PYTHONPATH=. \
+  /usr/bin/python3 -B tests/benchmark_egress.py --isolated-lab
+```
+
+## Outbound review demonstration
+
+The cross-project test in `tests/test_egress_desk.py` uses synthetic subjects and a simulated study period. It invokes the actual coordinator, API and MCP subprocess. By default it supplies deterministic local model responses. For the separate real inference run we used a verified Q4_K_M quantization of [Qwen2.5 0.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) on CPU through a local llama.cpp adapter. No model weights are distributed.
+
+A sparse week triggered a request for confirmation. An operator accepted one dependency on TCP 443. A concurrent stale decision failed. TCP 8443 to another test network produced both a reputation alert and a change against revision one. A filtered question cited exactly that second tuple. Restoring the empty policy created revision two. The two real responses were structured. A separate forced tool-format test emitted one valid empty-argument request. The runtime keeps tool selection in trusted code. A correctly formatted response cannot establish the quality of an assessment.
+
+[Desktop example](images/egress-desktop.png) · [Mobile example](images/egress-mobile.png) · [Data contract](egress-contract.md)
+
+## Before a stable release
+
+Repeat the final signed artifacts on both target distributions. Include the real SSO gateway and MFA, the selected Graylog receiver, a production-like backup and deployment cycle, Docker traffic crossing a real NAT boundary, a longer disconnected queue, an exhausted history volume and an agreed recovery window. Confirm the deployment's own model endpoint and memory budget if enabled. A GPU-backed vLLM service, separate-host relay and a real 7–30 day study were unavailable in this lab. Keep new capabilities opt-in and stop the pilot if access, ingress, accuracy or heartbeat cadence regresses.

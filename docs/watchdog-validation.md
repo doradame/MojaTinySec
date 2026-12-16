@@ -1,5 +1,9 @@
 # Watchdog validation
 
+See the [current development validation report](pilot-validation.md) for the 24+1 regression, RC.1 upgrade and rollback, observer tests and outbound pilot. The results below describe earlier builds.
+
+## Earlier development builds
+
 The automated suite and Docker observation test ran against development build `0.3.0-dev+7990886febd3` at commit `ef5bd28222679503e0da05194bb8e3257d4991c7`. The signed delivery and packet-path lab ran on the preceding feature build `0.3.0-dev+4725aac42722` at commit `e75ab7a1eb9ad7f6244f0cc83cfa3136eb7baaec`. The kernel scenarios used disposable Debian and Ubuntu guests with isolated client namespaces. The default installation keeps the Watchdog timer, model and response grants disabled.
 
 | Area | Result |
