@@ -114,6 +114,14 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(new[0]["quality"]["evicted"], 1)
         self.assertLessEqual(sum(p.stat().st_size for p in wire.pending(self.root)), 8*wire.MAX_BYTES)
 
+    def test_corrupt_head_cannot_starve_later_windows(self):
+        for i in range(10):
+            (self.root / f"{self.now:012d}-{i:024x}-0.json").write_text("bad")
+        (self.root / f"{self.now:012d}-{10:024x}-0.json").symlink_to("/dev/null")
+        batch = self.window.batches(self.now+60)
+        wire.publish(self.root, batch, self.now+60)
+        self.assertEqual(wire.read(self.now+60, self.root)[1], batch[0])
+
     def test_network_class_and_bad_wire(self):
         _, nets = owners.config({"corporate": ["192.0.2.0/24"]})
         for ip, group in zip(["127.0.0.1", "192.0.2.1", "fe80::2", "10.0.1.1", "ff00::", "100.64.0.1"],

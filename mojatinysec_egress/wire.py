@@ -67,7 +67,14 @@ def validate(batch, now):
 
 
 def pending(folder):
-    return sorted(p for p in folder.iterdir() if re.fullmatch(r"[0-9]{12}-[0-9a-f]{24}-[0-7]\.json", p.name))
+    files = []
+    with os.scandir(folder) as entries:
+        for index, item in enumerate(entries):
+            if index >= 2*MAX_FILES:
+                raise ValueError("unexpected egress directory size")
+            if re.fullmatch(r"[0-9]{12}-[0-9a-f]{24}-[0-7][.]json", item.name) and item.is_file(follow_symlinks=False):
+                files.append(folder / item.name)
+    return sorted(files)
 
 
 def publish(folder, batches, now, limit=MAX_FILES):
@@ -84,21 +91,26 @@ def publish(folder, batches, now, limit=MAX_FILES):
         tmp.unlink(missing_ok=True)
         with tmp.open("xb") as stream:
             stream.write(data)
+            if os.getegid() and folder.stat().st_gid == os.getegid():
+                os.fchmod(stream.fileno(), 0o640)
         tmp.replace(target)
     return removed
 
 
 def read(now, folder=OUTBOX):
-    for path in pending(folder)[:8]:
+    # Keep one scan bounded even when older entries have been damaged.
+    for path in pending(folder)[:MAX_FILES]:
+        if int(path.name[:12]) < now - MAX_AGE:
+            continue
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
                         or info.st_mode & 0o022 or info.st_size > MAX_BYTES):
                     raise ValueError("unsafe egress file")
                 return path, validate(json.load(stream), now)
-        except (ValueError, RecursionError, FileNotFoundError):
+        except (ValueError, RecursionError, OSError):
             continue
     return None, None
 

@@ -27,6 +27,18 @@ class OptionalInstallation(unittest.TestCase):
                 self.assertIn(str(modules.relative_to(root).parent), unit.read_text())
                 self.assertFalse(any(f.is_symlink() for f in root.rglob("*")))
 
+    def test_isolated_queue_requires_explicit_profile(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            self.assertEqual(self.stage(root, "probe-isolated").returncode, 0)
+            folder = root / "etc/systemd/system"
+            drops = list(folder.glob("*.service.d/egress-reporting.conf"))
+            self.assertEqual(len(drops), 3)
+            for path in drops:
+                self.assertNotIn("CAP_", path.read_text())
+                self.assertNotIn("User=", path.read_text())
+            self.assertFalse((root / "usr/local/sbin/mojatinysec_egress/store.py").exists())
+
     def test_coordinator_needs_no_privileged_unit_and_unknown_profiles_fail(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
