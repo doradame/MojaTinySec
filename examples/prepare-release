@@ -245,7 +245,7 @@ def prepare(args):
         git("the release tag is invalid", "check-ref-format", ref)
         git("could not initialize a private Git repository", "init", "--bare", "--template=")
         git("could not fetch the requested release tag", "-c", "fetch.fsckObjects=true",
-            "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", source_url, f"{ref}:{ref}")
+            "fetch", "--no-auto-maintenance", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", source_url, f"{ref}:{ref}")
         tag = git("the release must be an annotated Git tag", "cat-file", "tag", ref)
         header = tag.split(b"\n\n", 1)[0].splitlines()
         if len(header) < 3 or header[1:3] != [b"type commit", b"tag " + args.tag.encode("utf-8")]:

@@ -26,6 +26,7 @@ class PrepareReleaseTests(unittest.TestCase):
         self.env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         self.git("init", "--template=")
+        self.git("config", "maintenance.auto", "false")
         self.git("config", "user.name", "Release Fixture")
         self.git("config", "user.email", "release@example.test")
         self.key = self.root / "fixture-signing"
