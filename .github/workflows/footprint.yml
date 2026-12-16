@@ -22,3 +22,5 @@ jobs:
           python-version: "3.12"
       - name: Check Linux probe and Pulse budgets
         run: PYTHONPATH=. python3 tests/benchmark_pulse.py
+      - name: Replay outbound batches over isolated loopback TLS
+        run: PYTHONPATH=. python3 tests/benchmark_egress_sync.py
