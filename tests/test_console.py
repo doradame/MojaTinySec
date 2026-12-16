@@ -16,6 +16,12 @@ import mojatinysec_fleet as fleet
 
 
 class ConsoleTests(unittest.TestCase):
+    def test_empty_query_is_valid_without_relaxing_strict_parsing(self):
+        for path in ("/", "/?"):
+            self.assertEqual(console.query(path, "it-IT"), {"lang": "it"})
+        with self.assertRaises(ValueError):
+            console.query("/?view=health&", "en")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
