@@ -7,13 +7,24 @@ import json
 import re
 import secrets
 import socket
+from datetime import datetime
 from threading import BoundedSemaphore
 from urllib.parse import parse_qsl, urlencode
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mojatinysec_console import Actions, clock, esc, pill
 from mojatinysec_fleet import NAME, read_secret
 
 ID = re.compile(r"[0-9a-f]{24}")
+
+
+def local_time(stamp):
+    if not stamp:
+        return "—"
+    try:
+        return datetime.fromtimestamp(stamp, ZoneInfo("Europe/Rome")).strftime("%Y-%m-%d %H:%M %Z")
+    except ZoneInfoNotFoundError:
+        return clock(stamp)+" UTC"
 
 
 class Client:
@@ -106,11 +117,34 @@ class Client:
             high, medium = (int(data["cases"].get(k, 0)) for k in ("high", "medium"))
             current = sum(v["state"] == "fresh" for v in data["coverage"].values())
             note = t("Recent observations", "Osservazioni recenti")
-            return (heading + f'<p>{note} · {current}/{len(data["coverage"])} · {t("Last poll", "Ultima lettura")} '
+            pending = sum(data.get("queue", {}).values())
+            body = (heading + f'<p>{note} · {current}/{len(data["coverage"])} · {t("Last poll", "Ultima lettura")} '
                     f'{clock(data["last_poll"])} UTC · {t("Model", "Modello")} {esc(state(data["model"]))}</p>'
                     f'<p>{t("High", "Alta")} {high} · {t("Medium", "Media")} {medium} · '
-                    f'{t("Next review", "Prossima verifica")} {clock(data["next_review"])} UTC</p>'
-                    + link(t("Review cases →", "Esamina i casi →")) + "</section>")
+                    f'{t("Your pending jobs", "Attività personali in corso")} {pending} · '
+                    f'{t("Next review", "Prossima verifica")} {local_time(data["next_review"])}</p>')
+            missing = [(name, item) for name, item in data["coverage"].items() if item["state"] != "fresh"]
+            if missing:
+                body += "<details><summary>"+t("Which probes lack data?", "Quali sonde sono senza dati?")+"</summary>"
+                for name, item in missing:
+                    body += "<p>"+link(name, probe=name)+" · "+esc(state(item["state"]))+" · "+clock(item.get("sampled"))+" UTC</p>"
+                body += "</details>"
+            if daily := data.get("daily"):
+                body += ("<details><summary>"+t("Morning report", "Rapporto del mattino")+"</summary>"
+                         + f'<p>{local_time(daily["start"])} → {local_time(daily["end"])}</p><p>'
+                         + t("Cases opened", "Casi aperti")+f' · {int(daily["totals"].get("opened", 0))} · '
+                         + t("Resolved", "Risolti")+f' · {int(daily["totals"].get("resolved", 0))}</p><p>'
+                         + t("Earliest retained case", "Primo caso conservato")+" · "+local_time(daily["first_case"])
+                         + " · "+t("Gaps may hide changes.", "Le lacune possono nascondere variazioni.")+"</p></details>")
+            if self.trusted and data.get("write"):
+                for focus in data.get("focus", [])[:5]:
+                    case, probe = focus["case"], focus["probe"]
+                    if options.get("probe") and probe != options["probe"]:
+                        continue
+                    body += ("<details><summary>"+t("Ask Inspector", "Chiedi a Inspector")+" · "+esc(probe)+" · "
+                             +binding(focus["binding"])+"</summary>"+form("messages", t("Send", "Invia"))+"</details>")
+                probe = options.get("probe", "")
+            return body + link(t("Review cases →", "Esamina i casi →")) + "</section>"
         case = options.get("case")
         if not case:
             params = {"probe": probe} if probe else {}
@@ -159,16 +193,23 @@ class Client:
                      "assessment_deferred": t("Model budget reached", "Limite del modello raggiunto")}.get(
                          ev["kind"], state(ev["kind"]))
             body += f'<p>#{esc(ev["id"])} · {clock(ev["time"])} UTC · {esc(label)}</p>'
+            if ev["kind"] == "opened":
+                initial = ev["payload"]
+                body += (f'<details id="evidence-{int(ev["id"])}"><summary>Watchdog · '
+                         +esc(initial["binding"]["source"])+"</summary><p>"+binding(initial["binding"])
+                         +" · "+clock(initial["latest"]["sampled"])+" UTC · "
+                         + t("Baseline", "Configurazione")+" "+esc(initial["revision"])+"</p></details>")
             if answer := ev["payload"].get("result", {}).get("answer"):
                 body += f'<blockquote>{esc(answer)}</blockquote>'
         body += "<h3>" + t("Your questions and reviews", "Le tue domande e verifiche") + "</h3>"
         for job in row["conversation"]:
-            body += f'<p>{esc(job["payload"].get("text", ""))} · {pill(state(job["status"]))} · {clock(job["due"])} UTC</p>'
+            body += f'<p>{esc(job["payload"].get("text", ""))} · {pill(state(job["status"]))} · {local_time(job["due"])}</p>'
             if result := job["result"]:
+                reference = f'<a href="#evidence-{int(result["evidence"])}">#{int(result["evidence"])}</a>'
                 if result.get("answer"):
-                    body += f'<p>{esc(result["answer"])} · #{esc(result["evidence"])}</p>'
+                    body += f'<p>{esc(result["answer"])} · {reference}</p>'
                 else:
-                    body += f'<p>{t("Recorded evidence", "Evidenza registrata")} #{esc(result["evidence"])} · '
+                    body += f'<p>{t("Recorded evidence", "Evidenza registrata")} {reference} · '
                     body += f'{esc(state(result["state"]))} · {esc(state(result.get("coverage", "unknown")))}'
                     if job["kind"] == "message":
                         body += " · " + t("No model assessment", "Valutazione del modello non disponibile")
@@ -198,10 +239,15 @@ class Client:
         if kind == "cancel" and ID.fullmatch(fields["job"]):
             self.call(actor, "DELETE", "reviews/" + fields["job"])
         elif kind in ("messages", "reviews"):
+            if kind == "messages" and (match := re.fullmatch(
+                    r"(?:ricontrolla (?:tra|fra)|(?:check again|recheck) in) ([1-9][0-9]{0,4}) (?:minut[io]|minutes?)[.!]?",
+                    text.strip(), re.IGNORECASE)):
+                kind, minutes = "reviews", match[1]
             delay = int(minutes) * 60 if kind == "reviews" else 0
+            if delay and not text:
+                text = "Ricontrolla" if fields["lang"] == "it" else "Review"
             self.call(actor, "POST", f"cases/{case}/{kind}",
-                      {"key": fields["key"], "language": fields["lang"], "seconds": delay,
-                       "text": ("Ricontrolla" if fields["lang"] == "it" else "Review") if delay else text})
+                      {"key": fields["key"], "language": fields["lang"], "seconds": delay, "text": text})
         else:
             raise ValueError
         server.emit("fleet_inspector_request", actor=actor, operation=kind, case=case, probe=probe)

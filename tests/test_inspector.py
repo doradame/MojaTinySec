@@ -132,16 +132,22 @@ class InspectorTests(unittest.TestCase):
         html = fetch(url)[1]
         self.assertIn("tcp/5173", html)
         self.assertNotIn("Chiedi a Inspector", fetch(url, "reader")[1])
-        message = dict(self.form(html, "messages"), text="Quali evidenze abbiamo?")
+        main = fetch("/?lang=it")[1]
+        self.assertIn("Rapporto del mattino", main)
+        self.assertIn("Chiedi a Inspector", main)
+        self.assertNotIn("Chiedi a Inspector", fetch("/?lang=it", "reader")[1])
+        message = dict(self.form(main, "messages"), text="Quali evidenze abbiamo?")
         path = "/admin/inspector"
         self.assertEqual(fetch(path, "reader", message)[0], 403)
         self.assertEqual(fetch(path, form=message, origin="null")[0], 403)
         self.assertEqual(fetch(path, form=message)[0], 303)
         self.assertEqual(fetch(path, form=message)[0], 303)
-        review = dict(self.form(html, "reviews"), minutes=10)
+        review = dict(self.form(html, "messages"), text="Ricontrolla tra 10 minuti")
         self.assertEqual(fetch(path, form=review)[0], 303)
         html = fetch(url)[1]
         self.assertEqual(html.count(message["text"]), 1)
+        self.assertIn(review["text"], html)
+        self.assertIn("evidence-", html)
         if os.getenv("MTS_INSPECTOR_SCREEN"):
             for _ in range(40):
                 html = fetch(url)[1]

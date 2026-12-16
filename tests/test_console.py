@@ -16,6 +16,30 @@ import mojatinysec_fleet as fleet
 
 
 class ConsoleTests(unittest.TestCase):
+    def test_bounded_snapshot_preserves_unexpected_port_in_fleet_and_mcp(self):
+        import mojatinysec_watchdog as watch
+
+        desired = {watch.endpoint("host", "tcp", 8000+i, "0.0.0.0") for i in range(24)}
+        seen = {watch.endpoint("host", "tcp", 5173, "0.0.0.0")}
+        coverage = {"host_ipv4": "complete", "host_ipv6": "complete", "docker": "disabled"}
+        snapshot = self.path.parent / "watchdog"
+        for elapsed in (10, 70):
+            report = watch.compare(desired, seen, coverage, self.now-70+elapsed)
+            with patch.object(watch.time, "monotonic_ns", return_value=elapsed*watch.SECOND_NS):
+                watch.record(self.path.parent / "state", desired, seen, report, snapshot=snapshot)
+        summary = watch.read_summary(snapshot)
+        fleet.sync(self.path, self.nodes["alpha"], {"mode": "observe", "signals": [], "applied": 0,
+                                                   "feed_version": None, "watchdog": summary}, self.now)
+        self.serve()
+        for lang, count in (("en", "25 confirmed · 24 shown"), ("it", "25 confermati · 24 visibili")):
+            status, html = self.request("/?view=health&lang="+lang)
+            self.assertEqual(status, 200)
+            self.assertIn(count, html)
+            self.assertIn("tcp/5173", html)
+        view = fleet.exposure_view(self.path, self.now)
+        alpha = next(p for p in view["probes"] if p["probe"] == "alpha")
+        self.assertEqual(alpha["summary"]["findings"][0]["port"], 5173)
+
     def test_empty_query_is_valid_without_relaxing_strict_parsing(self):
         for path in ("/", "/?"):
             self.assertEqual(console.query(path, "it-IT"), {"lang": "it"})
