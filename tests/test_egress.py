@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from mojatinysec_egress import collector, owners, wire
+from mojatinysec_egress import collector, diagnostics, owners, wire
 
 
 def attr(kind, data):
@@ -53,6 +53,20 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.window.quality["lost"], 1)
         self.assertEqual(pending, {})
 
+    def test_connected_socket_cgroup_and_interrupted_dump(self):
+        body = bytearray(72)
+        body[0] = socket.AF_INET
+        struct.pack_into("!HH", body, 4, self.key[2], self.key[4])
+        body[8:12] = ipaddress.ip_address(self.key[1]).packed
+        body[24:28] = ipaddress.ip_address(self.key[3]).packed
+        body += attr(21, struct.pack("=Q", 123456))
+        data = struct.pack("=IHHII", 16+len(body), 20, 2, 1, 0)+body
+        self.assertEqual(list(diagnostics.parse(data, socket.AF_INET, "tcp")), [(self.key, 123456)])
+        bad = bytearray(data)
+        bad[6] |= 0x10
+        with self.assertRaises(ValueError):
+            list(diagnostics.parse(bad, socket.AF_INET, "tcp"))
+
     def test_owner_requires_stable_identity_and_live_socket(self):
         a = owners.identity("/system.slice/api.service", {}, 23, [1, 5], 1)
         b = owners.identity("/system.slice/worker.service", {}, 25, [1, 5], 1)
@@ -76,11 +90,11 @@ class CollectorTests(unittest.TestCase):
         before = ("23", "/system.slice/api.service", ns)
         with patch.object(owners, "socket_rows", return_value={self.key: {"783"}}):
             with patch.object(owners, "process", return_value=before):
-                self.assertEqual(who.resolve({self.key})[0][self.key][0], "api.service")
+                self.assertEqual(who.proc_owners({self.key})[0][self.key][0], "api.service")
             with patch.object(owners, "process", side_effect=[before, ("24", before[1], ns)]):
-                self.assertEqual(who.resolve({self.key})[0][self.key], owners.UNKNOWN)
+                self.assertEqual(who.proc_owners({self.key})[0][self.key], owners.UNKNOWN)
             (pid / "fd/4").unlink()
-            self.assertEqual(who.resolve({self.key})[0], {})
+            self.assertEqual(who.proc_owners({self.key})[0], {})
 
     def test_reservoir_tail_survives_and_disk_is_bounded(self):
         with patch("mojatinysec_egress.collector.secrets.randbelow", return_value=0):

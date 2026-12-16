@@ -25,3 +25,4 @@
 !examples/fleet-sso/portal/apply.mjs
 !examples/fleet-sso/portal/fleet.css
 !examples/fleet-sso/portal/FleetLanguages.tsx
+!mojatinysec_egress/world.json

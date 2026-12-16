@@ -7,7 +7,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
-from . import baseline, wire
+from . import baseline, trends, wire
 from .enrich import Dataset
 
 RETENTION = 35*86400
@@ -53,7 +53,7 @@ class Store:
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 raise ValueError("unsupported Egress database revision")
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA+baseline.SCHEMA)
+            db.executescript(SCHEMA+baseline.SCHEMA+trends.SCHEMA)
         path.chmod(0o600)
 
     @contextmanager
@@ -110,10 +110,11 @@ class Store:
                 item["country"], item["asn"], item["risk"], item["dataset"] = self.data.lookup(item["ip"], now)
                 item.update(probe=probe, revision=revision, bucket=item["first"]//3600*3600,
                             conformance=baseline.classify(item, rules, private))
+                trends.record(db, item)
                 alerts.extend(self.record(db, item))
             if self.prune_at <= now:
                 for table, field, age in (("receipts", "received", wire.MAX_AGE+120), ("windows", "end", RETENTION),
-                                          ("observations", "bucket", RETENTION+3600), ("alerts", "last", RETENTION)):
+                                          ("observations", "bucket", RETENTION+3600), ("cadence", "bucket", RETENTION+3600), ("alerts", "last", RETENTION)):
                     db.execute(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {field}<? LIMIT 512)",
                                (now-age,))
                 self.prune_at = now+5
@@ -177,6 +178,7 @@ class Store:
                 result[field] += value
         return dict(result, windows=total, seconds=seconds, latest=last, max_lag=lag,
                     gaps=missing+int(end-(last or start) > 90), uncovered=max(0, end-start-seconds),
-                    method="conntrack_new", bytes=None, state="unknown" if not last else
+                    method="conntrack_new", bytes=None, state="unknown" if not last or not (result["records"] or
+                    any(result[k] for k in wire.ACTIVITY)) else
                     "stale" if end-last > 180 else "partial" if any(result[k] for k in ("lost", "excluded", "partial", "evicted"))
                     or missing else "recent")

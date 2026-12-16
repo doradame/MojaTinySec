@@ -21,7 +21,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/mojatinysec
-COPY mojatinysec_egress/*.py ./mojatinysec_egress/
+COPY mojatinysec_egress/*.py mojatinysec_egress/world.json ./mojatinysec_egress/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY mojatinysec.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py mojatinysec_watchdog.py mojatinysec_mcp.py mojatinysec_shadow.py mojatinysec_response.py mojatinysec_pulse.py mojatinysec_console.py mojatinysec_services.py mojatinysec_inspector.py ./
 USER 10001:10001

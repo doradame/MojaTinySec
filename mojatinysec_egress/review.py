@@ -1,0 +1,234 @@
+# SPDX-License-Identifier: MIT
+"""Persistent requests for Inspector. Only authenticated Fleet operators publish decisions."""
+
+import hmac
+import json
+import re
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+from threading import Event, Thread
+from urllib.parse import parse_qsl, urlencode
+
+from mojatinysec_console import Actions
+from mojatinysec_fleet import ADMIN_IDENTITY, NAME, database
+
+from . import baseline, evidence, trends, wire
+from .baseline import note, require
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS reviews(
+ id TEXT PRIMARY KEY,probe TEXT,actor TEXT,mode TEXT,created INTEGER,due INTEGER,status TEXT,language TEXT,
+ plan TEXT,base INTEGER,question TEXT,filters TEXT,start INTEGER,end INTEGER,snapshot TEXT,
+ offset INTEGER,job TEXT,result TEXT,attempts INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS waiting ON reviews(status,due);
+CREATE INDEX IF NOT EXISTS review_subject ON reviews(probe,created);
+CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY,created INTEGER,actor TEXT,hash TEXT);
+"""
+
+
+def schedule(db, key, probe, actor, mode, now, due, lang, plan, base, question, selected, start, end):
+    require(db.execute("SELECT COUNT(*) FROM reviews WHERE status='pending'").fetchone()[0] < 256)
+    require(db.execute("SELECT COUNT(*) FROM reviews WHERE actor=? AND created>?", (actor, now-60)).fetchone()[0] < 12)
+    db.execute("""INSERT INTO reviews(id,probe,actor,mode,created,due,status,language,plan,base,question,filters,
+                start,end,snapshot,offset,job,result) VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,'',0,'','[]')""",
+               (key, probe, actor, mode, now, due, lang, plan, base, question, json.dumps(selected), start, end))
+
+
+def requested(fields):
+    require(set(fields) == {"probe", "base", "plan", "lang", "action", "target", "key", "expires", "context"})
+    require(NAME.fullmatch(fields["probe"]) and wire.ID.fullmatch(fields["key"]) and fields["lang"] in ("en", "it"))
+    return fields["probe"], int(fields["base"]), fields["plan"]
+
+
+class Desk:
+    def __init__(self, server, readers, directory=None):
+        self.server = server
+        self.store = server.egress
+        self.directory = Path(directory) if directory else None
+        self.inspector = server.inspector
+        self.policy = server.actions
+        self.key = secrets.token_bytes(32)
+        self.origin = self.policy.origin if self.policy else ""
+        self.operators = self.policy.operators if self.policy else set()
+        self.readers = json.loads(readers)
+        require(isinstance(self.readers, dict) and all(ADMIN_IDENTITY.fullmatch(k) and isinstance(v, list)
+                and len(v) <= 128 and all(isinstance(p, str) and NAME.fullmatch(p) for p in v)
+                for k, v in self.readers.items()))
+        with self.store.db(write=False) as db:
+            db.executescript(SCHEMA)
+        self.stop = Event()
+        self.thread = None
+        self.cleanup_at = 0
+        self.enabled = bool(self.inspector and self.directory and self.operators)
+
+    def start(self):
+        self.thread = Thread(target=self.run, name="egress-review", daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(timeout=3)
+
+    def authorized(self, actor):
+        user = "basic-reader" if self.server.dashboard_auth == "basic" else actor
+        return set(self.readers.get(user, []))
+
+    def check(self, actor, probe):
+        require(actor in self.operators and probe in self.authorized(actor))
+        with database(self.server.path) as db:
+            require(db.execute("SELECT 1 FROM probes WHERE name=? AND revoked=0", (probe,)).fetchone())
+
+    def submit(self, server, actor, body, now):
+        pairs = parse_qsl(body, errors="strict", keep_blank_values=True, strict_parsing=True, max_num_fields=22)
+        fields = dict(pairs)
+        require(len(fields) == len(pairs))
+        fingerprint = wire.digest(fields)
+        signature = fields.pop("sig", "")
+        args = {k: fields.pop(k) for k in ("reason", "decision", "role", "days", "timezone", "private",
+                                             "maintenance", "question", "delay", "revision") if k in fields}
+        require(signature.isascii() and hmac.compare_digest(signature, Actions.signature(self.key, actor, fields))
+                and now <= int(fields["expires"]) <= now+600)
+        probe, base, plan = requested(fields)
+        self.check(actor, probe)
+        action, key, target = fields["action"], fields["key"], fields["target"]
+        context = json.loads(fields["context"])
+        location = "/?" + urlencode({"view": "egress", "probe": probe, "lang": fields["lang"], **context})
+        with self.store.db() as db:
+            old = db.execute("SELECT hash FROM submissions WHERE id=?", (key,)).fetchone()
+            if old:
+                require(old[0] == fingerprint)
+                return location
+            require(base == baseline.active(db, probe)[0] and plan == (baseline.study(db, probe) or {}).get("id", ""))
+            db.execute("INSERT INTO submissions VALUES(?,?,?,?)", (key, now, actor, fingerprint))
+            db.execute("DELETE FROM submissions WHERE created<?", (now-3600,))
+            if action == "learn":
+                role = args.get("role", "")
+                private = [s.strip() for s in args.get("private", "").split(",") if s.strip()]
+                maintenance = json.loads(args.get("maintenance") or "[]")
+                new = baseline.learn(db, probe, actor, now, int(args.get("days", 0)), args.get("timezone", ""),
+                                     role, private, maintenance, plan)
+                db.execute("UPDATE reviews SET status='cancelled' WHERE probe=? AND mode='plan' AND status='pending'", (probe,))
+                until = baseline.study(db, probe)["end"]
+                schedule(db, key, probe, actor, "plan", now, until, fields["lang"], new, base, "", {}, now, until)
+            elif action == "analyze":
+                study = baseline.study(db, probe)
+                require(study and study["end"] <= now and study["start"] >= now-35*86400)
+                schedule(db, key, probe, actor, "plan", now, now, fields["lang"], plan, base, "", {}, study["start"], study["end"])
+            elif action == "ask":
+                question = note(args.get("question", ""), 600)
+                delay = int(args.get("delay") or 0)
+                require(0 <= delay <= 10080)
+                end = now + delay*60
+                start = end-int(context.get("days", 1))*86400
+                schedule(db, key, probe, actor, "ask", now, end, fields["lang"], plan, base, question,
+                         evidence.filters(context), start, end)
+            elif action == "cancel":
+                require(db.execute("UPDATE reviews SET status='cancelled' WHERE id=? AND actor=? AND probe=? AND status='pending' "
+                                   "AND job=''", (target, actor, probe)).rowcount)
+            elif action == "restore":
+                baseline.publish(db, probe, actor, now, base, args.get("reason"), [], "", restore=int(args.get("revision", -1)))
+            elif action == "decide":
+                review, _, ref = target.partition("/")
+                row = db.execute("""SELECT result FROM reviews WHERE id=? AND probe=? AND plan=? AND base=?
+                                AND status='done' AND mode='plan'""", (review, probe, plan, base)).fetchone()
+                require(row)
+                matches = [p for page in json.loads(row[0]) for p in page["items"] if p["evidence"] == ref]
+                require(len(matches) == 1)
+                baseline.publish(db, probe, actor, now, base, args.get("reason"),
+                                 [{"proposal": matches[0], "action": args.get("decision")}], plan)
+            else:
+                raise ValueError("unknown action")
+        server.emit("fleet_egress_decision", probe=probe, actor=actor, operation=action, request=key, base=base)
+        return location
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self.tick(int(time.time()))
+            except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError, KeyError):
+                self.server.emit("fleet_egress_review_unavailable")
+                self.stop.wait(60)
+            self.stop.wait(2)
+
+    def tick(self, now):
+        if self.cleanup_at <= now:
+            self.cleanup_at = now+60
+            with database(self.server.path) as fleet_db:
+                probes = [r[0] for r in fleet_db.execute("SELECT name FROM probes WHERE revoked=0")]
+            for probe in probes:
+                if self.stop.is_set():
+                    return
+                trends.scan(self.store, probe, now)
+            for path in self.directory.glob("egress-*.json") if self.directory else ():
+                if re.fullmatch("egress-[a-f0-9]{64}\\.json", path.name) and path.lstat().st_mtime < now-evidence.TTL:
+                    path.unlink(missing_ok=True)
+        if not self.enabled:
+            return
+        with self.store.db() as db:
+            db.execute("DELETE FROM reviews WHERE created<? AND status!='pending'", (now-35*86400,))
+            row = db.execute("SELECT * FROM reviews WHERE status='pending' AND due<=? ORDER BY due LIMIT 1", (now,)).fetchone()
+        if not row:
+            return
+        try:
+            self.check(row["actor"], row["probe"])
+            self.advance(row, now)
+        except (ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error):
+            with self.store.db() as db:
+                db.execute("UPDATE reviews SET due=?,attempts=attempts+1,status=CASE WHEN attempts>=9 THEN 'incomplete' "
+                           "ELSE 'pending' END WHERE id=? AND status='pending'", (now+min(600, 5*2**row["attempts"]), row["id"]))
+
+    def advance(self, row, now):
+        probe, actor, key = row["probe"], row["actor"], row["id"]
+        snapshot, job, offset, result = row["snapshot"], row["job"], row["offset"], json.loads(row["result"])
+        status = "pending"
+        if not snapshot:
+            with self.store.db(write=False) as db:
+                db.execute("BEGIN")
+                doc = evidence.snapshot(self.store, db, probe, row["start"], row["end"],
+                                        json.loads(row["filters"]), now, row["mode"])
+            require(doc["base"] == row["base"] and doc["plan"] == row["plan"])
+            snapshot = evidence.publish(self.directory, doc)
+            # Persist the immutable digest before attempting the idempotent API call.
+        elif not job:
+            body = {"snapshot": snapshot, "probe": probe, "offset": offset, "language": row["language"],
+                    "mode": row["mode"], "text": row["question"], "key": wire.digest([key, offset])[:24]}
+            job = self.inspector.call(actor, "POST", "egress", body)["id"]
+            require(wire.ID.fullmatch(job))
+        else:
+            reply = self.inspector.call(actor, "GET", "jobs/"+job)
+            require(now - max(row["created"], row["end"]) <= evidence.TTL)
+            if reply["status"] == "done":
+                item = reply["result"]
+                require(item["snapshot"] == snapshot and item["offset"] == offset and item["base"] == row["base"]
+                        and item["plan"] == row["plan"])
+                page = evidence.page(self.directory, {"probe": probe, "snapshot": snapshot, "offset": offset}, now)
+                observed = {r["key"]: r for r in page["records"]}
+                require(item["examined"] == list(observed) and item["next"] == page["next"]
+                        and item["coverage"] == page["coverage"] and item["truncated"] == page["truncated"])
+                if row["mode"] == "plan":
+                    require(1 <= len(item["items"]) <= 8 and [p["evidence"] for p in item["items"]] == list(observed))
+                    for p in item["items"]:
+                        require(p["probe"] == probe and p["snapshot"] == snapshot and p["base"] == row["base"]
+                                and p["plan"] == row["plan"] and p["observed"] == observed[p["evidence"]]
+                                and p["choice"] in ("ask", "expected", "alert", "investigate")
+                                and p["confidence"] in ("limited", "supported") and isinstance(p["reason"], str))
+                else:
+                    require(item["evidence"] in observed and item["observed"] == observed[item["evidence"]]
+                            and isinstance(item["check"], str))
+                result.append(item)
+                if item["next"] is None or row["mode"] == "ask":
+                    status = "done"
+                else:
+                    require(item["next"] == offset+8 and offset < 120)
+                    offset += 8
+                    job = ""
+            elif reply["status"] not in ("queued", "running"):
+                status = "incomplete"
+        with self.store.db() as db:
+            db.execute("""UPDATE reviews SET snapshot=?,job=?,offset=?,result=?,status=?,due=?,attempts=0
+                       WHERE id=? AND status='pending'""", (snapshot, job, offset, wire.encode(result).decode(), status, now+2, key))
+        if status != "pending":
+            self.server.emit("fleet_egress_review", probe=probe, request=key, state=status)

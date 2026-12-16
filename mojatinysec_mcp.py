@@ -106,7 +106,12 @@ def reply(stream, request_id, *, result=None, error=None):
     stream.flush()
 
 
-def serve(path, source, output, version):
+def serve(path, source, output, version, egress_dir=None):
+    schemas = list(TOOL_SCHEMAS)
+    if egress_dir:
+        from mojatinysec_egress import evidence
+
+        schemas.append(evidence.SCHEMA)
     initialized = ready = False
     while line := source.readline(MAX_FRAME + 1):
         if len(line) > MAX_FRAME or not line.endswith(b"\n"):
@@ -144,14 +149,17 @@ def serve(path, source, output, version):
         elif not ready:
             reply(output, request_id, error=(-32002, "Initialize the MCP session first"))
         elif method == "tools/list":
-            reply(output, request_id, result={"tools": TOOL_SCHEMAS})
+            reply(output, request_id, result={"tools": schemas})
         elif method == "tools/call":
             args = params.get("arguments", {})
             if not isinstance(args, dict):
                 reply(output, request_id, error=(-32602, "Expected tool arguments as an object"))
                 continue
             try:
-                result = query(params.get("name"), args, Path(path), int(time.time()))
+                if egress_dir and params.get("name") == "egress_evidence":
+                    result = evidence.page(egress_dir, args, int(time.time()))
+                else:
+                    result = query(params.get("name"), args, Path(path), int(time.time()))
             except (OSError, ValueError, RecursionError):
                 reply(output, request_id, result={"isError": True, "content": [
                     {"type": "text", "text": "No valid result for this read-only Fleet exposure query"}]})

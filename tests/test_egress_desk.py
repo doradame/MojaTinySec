@@ -1,0 +1,226 @@
+import html
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+import mojatinysec as sec
+import mojatinysec_fleet as fleet
+from mojatinysec_egress import baseline, evidence, wire
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        props = request["response_format"]["schema"]["properties"]
+        output = ({"reference": "1", "check": "verify_peer"} if "check" in props else
+                  {k: {"choice": "expected", "reason": "role_match"} for k in props})
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(output)}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+
+class EgressDeskTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.now = int(time.time())
+        self.state = self.root / "fleet.sqlite"
+        self.origin = "https://test.example.org:8443"
+        fleet.initialize(self.state, self.origin, 2, 600, 900)
+        _, invite = fleet.decode_invite(fleet.create_invite(self.state, "demo", self.now))
+        self.credential = secrets.token_urlsafe(32)
+        fleet.redeem(self.state, invite, self.credential, self.now)
+        self.key = self.root / "credential"
+        self.key.write_text(secrets.token_urlsafe(32))
+        self.key.chmod(0o600)
+        self.view = self.root / "view"
+        fleet.export_exposure_view(self.state, self.view)
+        self.sock = self.root / "agent.sock"
+        prefix = self.root / "prefix"
+        prefix.write_text(json.dumps({"source": "fixture", "version": "1", "expires": self.now+86400,
+                                      "networks": [["192.0.2.0/24", "IT", 64500, "unlisted"],
+                                                   ["198.51.100.0/24", "CA", 64501, "flagged"]]}))
+        with patch.dict(os.environ, FLEET_INSPECTOR_SOCKET=str(self.sock), FLEET_INSPECTOR_CREDENTIAL=str(self.key),
+                        FLEET_EGRESS="1", FLEET_EGRESS_DIR=str(self.root), FLEET_EGRESS_DATA=str(prefix),
+                        FLEET_DASHBOARD_OPERATORS="alice,bob", FLEET_EGRESS_VIEWERS=json.dumps(
+                            {"alice": ["demo"], "bob": ["demo"], "reader": ["demo"], "other": ["unrelated"]})):
+            self.server = fleet.Coordinator(0, self.state, dashboard_auth="authelia", trusted_edge_peer=True)
+        self.serve(self.server)
+        self.desk = self.server.desk
+        self.store = self.server.egress
+        self.url = "/?view=egress&lang=it&probe=demo&days=7"
+
+    def serve(self, server):
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .025})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+
+    def fetch(self, url=None, actor="alice", form=None, origin=None):
+        c = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+        try:
+            c.request("GET" if form is None else "POST", "/admin/egress" if form else (url or self.url),
+                      None if form is None else urlencode(form),
+                      {fleet.ADMIN_PROXY_HEADER: actor, "Origin": origin or self.origin,
+                       "Content-Type": "application/x-www-form-urlencoded"})
+            response = c.getresponse()
+            return response.status, response.read().decode()
+        finally:
+            c.close()
+
+    @staticmethod
+    def form(page, action):
+        for form in re.findall(r'<form class=out-inputs method=post.*?</form>', page, re.S):
+            fields = {k: html.unescape(v) for k, v in re.findall(r'type=hidden name="([^"]*)" value="([^"]*)"', form)}
+            if fields.get("action") == action:
+                return fields
+        raise AssertionError("no form "+action)
+
+    def sample(self, end, ports=(443, 8443)):
+        rows = [["shop.service", "a"*16, "unit", "tcp", "192.0.2.1" if port == 443 else "198.51.100.3", port,
+                 "internet", end-40, end-38, 2] for port in ports]
+        return wire.split(rows, end-60, end, {})[0]
+
+    def test_real_sync_egress_ack_is_independent_of_ingress(self):
+        def sync(batch, token):
+            conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+            try:
+                payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None, "egress": batch}
+                conn.request("POST", "/v1/sync", json.dumps(payload),
+                             {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                conn.close()
+
+        batch = self.sample(self.now-50)
+        self.assertIn(sync(batch, secrets.token_urlsafe(32))[0], (401, 403))
+        for _ in range(2):
+            status, result = sync(batch, self.credential)
+            self.assertEqual(status, 200)
+            self.assertIn("egress-v1", result["coordinator"]["capabilities"])
+            self.assertEqual(result["egress_ack"], wire.digest(batch))
+            self.assertEqual(result["leases"], [])
+        status, result = sync({"malformed": True}, self.credential)
+        self.assertEqual(status, 200)
+        self.assertNotIn("egress_ack", result)
+        with self.store.db(write=False) as db:
+            self.assertEqual(db.execute("SELECT SUM(count) FROM observations").fetchone()[0], 4)
+        self.assertEqual(fleet.dashboard_data(self.state, self.now)["signals"], [])
+
+    def test_map_scoping_filters_signatures_and_replay(self):
+        self.store.receive("demo", self.sample(self.now-50), self.now)
+        status, page = self.fetch()
+        self.assertEqual(status, 200)
+        self.assertIn("Impara questo server", page)
+        self.assertIn("<svg", page)
+        self.assertIn("198.51.100.3", page)
+        self.assertNotIn("198.51.100.3", self.fetch(actor="other")[1])
+        self.assertNotIn("/admin/egress", self.fetch(actor="reader")[1])
+        self.assertNotIn("198.51.100.3", self.fetch(self.url+"&country=IT")[1])
+        self.assertEqual(self.fetch(self.url+"&country=IT&country=CA")[0], 404)
+        form = dict(self.form(page, "learn"), role="<script>shop</script>", timezone="Europe/Rome", days="7")
+        self.assertEqual(self.fetch(form=form, actor="bob")[0], 403)
+        self.assertEqual(self.fetch(form=form, origin="null")[0], 403)
+        self.assertEqual(self.fetch(form=form)[0], 303)
+        self.assertEqual(self.fetch(form=form)[0], 303)
+        self.assertEqual(self.fetch(form=dict(form, role="changed"))[0], 403)
+        self.assertIn("&lt;script&gt;shop", self.fetch()[1])
+        with self.store.db(write=False) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reviews").fetchone()[0], 1)
+
+    def test_immutable_mcp_pages_scope_and_expiry(self):
+        self.store.receive("demo", self.sample(self.now-1, range(1, 21)), self.now)
+        with self.store.db(write=False) as db:
+            doc = evidence.snapshot(self.store, db, "demo", self.now-1000, self.now, {}, self.now, "ask")
+        args = {"probe": "demo", "snapshot": evidence.publish(self.root, doc)}
+        first = evidence.page(self.root, args, self.now)
+        self.assertEqual(first["next"], 8)
+        second = evidence.page(self.root, dict(args, offset=8), self.now)
+        self.assertFalse({r["key"] for r in first["records"]} & {r["key"] for r in second["records"]})
+        for mismatch in ({"probe": "other"}, {"offset": -1}, {"snapshot": "../view"}, {"query": "sql"}):
+            with self.assertRaises(ValueError):
+                evidence.page(self.root, args | mismatch, self.now)
+        with self.assertRaises(ValueError):
+            evidence.page(self.root, args, self.now+1801)
+
+    def agent(self):
+        port = os.getenv("MTS_LOCAL_MODEL_PORT")
+        if not port:
+            model = HTTPServer(("127.0.0.1", 0), Model)
+            self.serve(model)
+            port = model.server_port
+        cfg = self.root / "agent.json"
+        cfg.write_text(json.dumps({"socket": str(self.sock), "credential": str(self.key), "scope": "demo",
+                                  "state": str(self.root / "cases"), "probes": ["demo"],
+                                  "actors": {"alice": {"probes": ["demo"], "write": True}},
+                                  "model": {"host": "127.0.0.1", "port": int(port), "model": "qwen", "tokens": 512},
+                                  "mcp": [sys.executable, "-B", sec.__file__, "watchdog-mcp", "--view", str(self.view),
+                                          "--egress-dir", str(self.root)]}))
+        proc = subprocess.Popen([sys.executable, "-B", "-m", "mojaagent", "serve", "--config", str(cfg)],
+                                cwd=os.environ["MOJAAGENT_DIR"])
+        self.addCleanup(proc.wait, 6)
+        self.addCleanup(proc.terminate)
+        for _ in range(100):
+            if self.sock.exists():
+                return
+            time.sleep(.025)
+        self.fail("Inspector startup failed")
+
+    def wait_result(self, mode):
+        for _ in range(180):
+            with self.store.db(write=False) as db:
+                row = db.execute("SELECT * FROM reviews WHERE mode=? ORDER BY rowid DESC LIMIT 1", (mode,)).fetchone()
+            if row["status"] != "pending":
+                self.assertEqual(row["status"], "done")
+                return json.loads(row["result"])[0]
+            time.sleep(.25)
+        self.fail("timeout waiting for Inspector")
+
+    @unittest.skipUnless(os.getenv("MOJAAGENT_DIR"), "requires a MojaAgent checkout")
+    def test_inspector_plan_human_decision_drift_question_and_restore(self):
+        self.agent()
+        start = self.now-7*86400-30
+        with self.store.db() as db:
+            baseline.learn(db, "demo", "alice", start, 7, "Europe/Rome", "Public shop service", [], [], "")
+        self.store.receive("demo", self.sample(self.now-120, [443]), self.now)
+        self.assertEqual(self.fetch(form=self.form(self.fetch()[1], "analyze"))[0], 303)
+        result = self.wait_result("plan")
+        self.assertEqual(result["items"][0]["choice"], "ask")
+        alice = dict(self.form(self.fetch()[1], "decide"), decision="expected", reason="Verified shop API")
+        bob = dict(self.form(self.fetch(actor="bob")[1], "decide"), decision="alert", reason="stale")
+        self.assertEqual(self.fetch(form=alice)[0], 303)
+        self.assertEqual(self.fetch(form=bob, actor="bob")[0], 403)
+        self.store.receive("demo", self.sample(self.now-10, [8443]), self.now)
+        page = self.fetch()[1]
+        self.assertIn("Da valutare", page)
+        if os.getenv("MTS_EGRESS_SCREEN"):
+            Path(os.environ["MTS_EGRESS_SCREEN"]).write_text(page)
+        question = dict(self.form(self.fetch(self.url+"&country=CA")[1], "ask"), question="What warrants review?")
+        self.assertEqual(self.fetch(form=question)[0], 303)
+        reply = self.wait_result("ask")
+        self.assertEqual(reply["evidence"], wire.digest(["shop.service", "unit", "tcp", "198.51.100.3", 8443])[:24])
+        self.assertNotIn("What warrants review?", self.fetch(actor="bob")[1])
+        restore = dict(self.form(page, "restore"), revision="0", reason="Rollback test")
+        self.assertEqual(self.fetch(form=restore)[0], 303)
+        with self.store.db(write=False) as db:
+            self.assertEqual(baseline.active(db, "demo"), (2, {}))

@@ -19,10 +19,10 @@ units="$root/etc/systemd/system"
 install -d -m 0755 "$dest"
 install -m 0644 mojatinysec_egress/__init__.py mojatinysec_egress/wire.py "$dest/"
 if [ "$profile" != probe ]; then
-    install -m 0644 mojatinysec_egress/*.py "$dest/"
+    install -m 0644 mojatinysec_egress/*.py mojatinysec_egress/world.json "$dest/"
 fi
 if [ "$profile" != coordinator ]; then
-    install -m 0644 mojatinysec_egress/collector.py mojatinysec_egress/owners.py "$dest/"
+    install -m 0644 mojatinysec_egress/collector.py mojatinysec_egress/owners.py mojatinysec_egress/diagnostics.py "$dest/"
     install -d -m 0700 "$root/var/lib/mojatinysec-egress"
     install -d -m 0755 "$units/mojatinysec.service.d"
     install -m 0644 mojatinysec_egress/observer.service "$units/mojatinysec-egress.service"

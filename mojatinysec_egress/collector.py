@@ -128,7 +128,9 @@ def receive(sock, owners, pending, quality, now):
         for key in events(data):
             if key is None:
                 quality["ambiguous"] += 1
-            elif key[1] in owners.addresses:
+            else:
+                quality[key[0]+("6" if ":" in key[1] else "4")] += 1
+            if key is not None and key[1] in owners.addresses:
                 if key not in pending and len(pending) >= 1024:
                     quality["excluded"] += 1
                     continue
@@ -160,6 +162,8 @@ def run():
         if not owners.addresses:
             raise RuntimeError("no local address inventory")
         pending = {}
+        last_issue = None
+        warn_at = 0.0
         window = Window(int(time.time()), corporate)
         start = tick = refresh = time.monotonic()
         while True:
@@ -183,8 +187,15 @@ def run():
                     raise RuntimeError("Egress clock discontinuity")
                 batches = window.batches(now)
                 removed = wire.publish(wire.OUTBOX, batches, now)
-                if removed or any(window.quality[k] for k in ("lost", "excluded", "partial")):
-                    print(json.dumps({"event": "egress_incomplete", **batches[0]["quality"]}), flush=True)
+                issues = tuple(k for k in ("lost", "excluded", "partial") if window.quality[k])
+                if removed:
+                    issues += ("evicted",)
+                if not any(window.quality[k] for k in wire.ACTIVITY):
+                    issues += ("no_events",)
+                if issues and (issues != last_issue or current >= warn_at):
+                    print(json.dumps({"event": "egress_incomplete", "issues": issues, **batches[0]["quality"]}), flush=True)
+                    warn_at = current+900
+                last_issue = issues
                 window = Window(now, corporate)
                 start = current
 

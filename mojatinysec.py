@@ -5741,6 +5741,7 @@ def main():
                                   help="local Docker Unix socket")
     mcp_cmd = commands.add_parser("watchdog-mcp", help="serve a read-only Fleet exposure view over MCP stdio")
     mcp_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by fleet watchdog-export")
+    mcp_cmd.add_argument("--egress-dir", type=absolute, help="optional read-only Inspector snapshots")
     shadow_cmd = commands.add_parser("watchdog-shadow", help="review changed Fleet exposure evidence in Shadow")
     shadow_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by Fleet")
     shadow_cmd.add_argument("--state", type=absolute, required=True, help="private state file for review receipts")
@@ -5810,7 +5811,7 @@ def main():
         if args.command == "watchdog":
             return watchdog_report(args)
         if args.command == "watchdog-mcp":
-            return mcp.serve(args.view, sys.stdin.buffer, sys.stdout, fleet.VERSION)
+            return mcp.serve(args.view, sys.stdin.buffer, sys.stdout, fleet.VERSION, args.egress_dir)
         if args.command == "watchdog-shadow":
             print(json.dumps(shadow.assess(args.view, args.state, args.model_socket, int(time.time()))))
             return 0

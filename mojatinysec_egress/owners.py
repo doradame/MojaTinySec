@@ -4,11 +4,13 @@
 import ipaddress
 import os
 import re
+import struct
 import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 
+from . import diagnostics
 from .wire import NAME, digest
 
 UNKNOWN = ("unknown", "-", "unknown")
@@ -108,20 +110,47 @@ class Owners:
                 if entry.name.isdecimal():
                     yield Path(entry.path)
 
+    def container_pids(self, deadline):
+        # Cgroup v2 with Docker's systemd driver. Direct child discovery avoids
+        # reading metadata for every unrelated process every ten seconds.
+        root = Path("/sys/fs/cgroup/system.slice")
+        if not root.is_dir() or Path("/sys/fs/cgroup/docker").exists():
+            yield from self.pids(deadline)
+            return
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 4096 or time.monotonic() > deadline:
+                    raise TimeoutError
+                if not CONTAINER.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    with (Path(entry.path) / "cgroup.procs").open() as stream:
+                        pid = stream.readline(32).strip()
+                    if pid.isdecimal():
+                        yield self.proc / pid
+                except FileNotFoundError:
+                    continue
+
     def refresh(self):
-        deadline = time.monotonic() + 0.1
+        deadline = time.monotonic() + 0.85
         self.partial = False
         self.namespaces = {}
         try:
             self.namespaces[self.host] = (self.proc / "self", local(self.proc / "self/net"))
-            for pid in self.pids(deadline):
+            for pid in self.container_pids(deadline):
                 try:
-                    ns = (pid / "ns/net").stat().st_ino
-                    if ns in self.namespaces or not CONTAINER.search(process(pid)[1]):
+                    cg = (pid / "cgroup").read_text()
+                    match = CONTAINER.search(cg)
+                    if not match:
+                        continue
+                    cid = match[1]
+                    if cid in self.namespaces:
                         continue
                     if len(self.namespaces) >= 65:
                         raise TimeoutError
-                    self.namespaces[ns] = (pid, local(pid / "net"))
+                    ips = local(pid / "net") - self.namespaces[self.host][1]
+                    if ips:
+                        self.namespaces[cid] = (pid, ips)
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except PermissionError:
@@ -130,14 +159,42 @@ class Owners:
             self.partial = True
         self.addresses = set().union(*(ips for _, ips in self.namespaces.values()))
 
-    def resolve(self, keys, budget=0.075):
+    def resolve(self, keys, budget=0.75):
+        deadline = time.monotonic() + budget
+        try:
+            host_keys = {k for k in keys if k[1] in self.namespaces[self.host][1]}
+            matches = diagnostics.resolve(host_keys, self.aliases, deadline)
+            candidates = defaultdict(set)
+            for cid, (pid, ips) in self.namespaces.items():
+                if cid == self.host:
+                    continue
+                subset = {k for k in keys if k[1] in ips}
+                if not subset:
+                    continue
+                before = (pid / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                found = socket_rows(pid / "net", subset, deadline)
+                match = CONTAINER.search((pid / "cgroup").read_text())
+                after = (pid / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                if before != after or not match or match[1] != cid:
+                    raise ValueError("container changed")
+                for k, inodes in found.items():
+                    candidates[k].add(cid if len(inodes) == 1 else None)
+            for k, group in candidates.items():
+                cid = next(iter(group))
+                if len(group) == 1 and cid in self.aliases:
+                    matches[k] = (self.aliases[cid], digest([cid])[:16], "container")
+            return matches, False
+        except (OSError, ValueError, IndexError, struct.error):
+            return self.proc_owners(keys, max(0, deadline-time.monotonic()))[0], True
+
+    def proc_owners(self, keys, budget=0.075):
         deadline = time.monotonic() + budget
         matches = defaultdict(set)
         socket_ids = {}
         try:
             for ns, (pid, ips) in self.namespaces.items():
                 subset = {k for k in keys if k[1] in ips}
-                if not subset:
+                if not subset or not isinstance(ns, int):
                     continue
                 if (pid / "ns/net").stat().st_ino != ns:
                     raise ValueError("namespace changed")

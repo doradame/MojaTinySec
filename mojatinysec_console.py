@@ -36,8 +36,21 @@ def query(path, header):
     route, _, raw = path.partition("?")
     if route != "/" or len(raw) > 512 or "#" in raw:
         raise ValueError
-    fields = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=11, errors="strict")
+    fields = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=23, errors="strict")
     options = dict(fields)
+    if options.get("view") == "egress":
+        from mojatinysec_egress.evidence import FILTERS, filters
+
+        if (len(options) != len(fields) or options.keys() - FILTERS - {"view", "lang", "probe", "range", "days", "metric", "offset"}
+                or options.get("lang", "en") not in ("it", "en") or options.get("metric", "flows") not in ("flows", "destinations")
+                or options.get("days", "1") not in ("1", "7", "14", "30") or options.get("range", "24h") not in ("24h", "7d")
+                or not re.fullmatch(r"[0-9]{1,5}", options.get("offset", "0"))):
+            raise ValueError
+        if options.get("probe"):
+            fleet.name(options["probe"])
+        filters(options)
+        options.setdefault("lang", language(header))
+        return options
     if (len(options) != len(fields) or options.keys() - {"range", "lang", "probe", "ip", "rule", "view", "export", "case", "status", "before", "severity"}
             or options.get("lang", "en") not in ("it", "en")
             or options.get("range", "24h") not in ("24h", "7d")
@@ -137,7 +150,7 @@ def fresh(stamp, now, ttl):
     return -30 <= now - stamp <= ttl
 
 
-def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None):
+def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None, egress="", selection=None):
     it = lang == "it"
 
     def t(en, italian):
@@ -152,6 +165,8 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
 
     def link(**change):
         pairs = {"lang": lang, "range": period, "view": view, **filters, **change}
+        if pairs["view"] == "egress":
+            pairs = {**(selection or {}), "lang": lang, "probe": filters["probe"], "view": "egress", **change}
         if case and pairs["view"] == "inspector" and "probe" not in change and "view" not in change:
             pairs["case"] = case
         return "/?" + esc(urlencode({k: v for k, v in pairs.items() if v}))
@@ -211,6 +226,8 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     views = [("all", t("Overview", "Panoramica")), ("nodes", t("Probes", "Sonde")),
              ("services", t("VPS & TLS", "VPS e TLS")), ("health", t("Health & exposure", "Salute ed esposizione")),
              ("events", t("Investigate", "Indaga")), ("history", t("History", "Storico"))]
+    if egress:
+        views.append(("egress", t("Outbound", "Uscite")))
     if inspector:
         views.append(("inspector", "Inspector"))
     nav = "".join(button(txt, view == key, view=key) for key, txt in views)
@@ -226,6 +243,9 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     <label>{t("Client IP","IP client")}<input name=ip maxlength=45 value="{esc(filters["ip"])}" placeholder="IPv4 / IPv6"></label>
     <label>{label("Rule")}<input name=rule maxlength=64 value="{esc(filters["rule"])}" placeholder="{t("Exact name","Nome esatto")}"></label>
     <button>{t("Apply filters","Filtra")}</button>{button(t("Clear","Azzera"),probe="",ip="",rule="")}</form>"""
+    if view == "egress":
+        header = header.split("<div class=tools>", 1)[0] + f'<div class=tools>{pill(role)}{button(t("Refresh","Aggiorna"))}</div></div>'
+        return page(lang, header + f'<nav class=bar><div class=tabs>{nav}</div></nav>' + egress + "</main>")
     if filters["ip"] or filters["rule"]:
         header += "<p>" + t("IP and rule filters apply to event tables only.", "I filtri IP e regola valgono solo per gli eventi.") + "</p>"
 

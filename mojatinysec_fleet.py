@@ -1088,12 +1088,16 @@ class Coordinator(ThreadingHTTPServer):
             self.actions = Actions(operators, url)
         self.emit = emit or audit
         self.egress = None
+        self.desk = None
         if os.environ.get("FLEET_EGRESS") == "1":
             try:
+                from mojatinysec_egress.review import Desk
                 from mojatinysec_egress.store import Store
 
                 self.egress = Store(Path(path).with_suffix(".egress.sqlite3"), self.emit)
-            except (ImportError, ValueError, OSError, sqlite3.Error):
+                self.desk = Desk(self, os.getenv("FLEET_EGRESS_VIEWERS", "{}"), os.getenv("FLEET_EGRESS_DIR"))
+            except (ImportError, ValueError, OSError, sqlite3.Error, TypeError, RecursionError):
+                self.egress = None
                 self.emit("fleet_egress_unavailable")
         self.slots = BoundedSemaphore(MAX_CONNECTIONS)
         self.peer_lock = Lock()
@@ -1106,6 +1110,13 @@ class Coordinator(ThreadingHTTPServer):
         self.proxy_auth_log_at = 0
         self.reportedip_warning_at = 0
         super().__init__((bind, port), Handler)
+        if self.desk:
+            self.desk.start()
+
+    def server_close(self):
+        if self.desk:
+            self.desk.close()
+        super().server_close()
 
     def report_admission_limits(self, reason=None):
         now = time.monotonic()
@@ -1319,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             options = query(self.path, self.headers.get("Accept-Language", ""))
-        except ValueError:
+        except (ValueError, ImportError):
             self.respond(404, {"error": "not found"})
             return
         actor = self.dashboard_identity()
@@ -1342,7 +1353,16 @@ class Handler(BaseHTTPRequestHandler):
             panel = ""
             if self.server.inspector:
                 panel = self.server.inspector.panel(actor, options, now) if view in ("inspector", "all") else "enabled"
-            content = dashboard(data, now, lang=options["lang"], view=view, action_form=form,
+            desk = self.server.desk
+            outbound = "enabled" if desk and desk.authorized(actor) else ""
+            if view == "egress":
+                if not outbound:
+                    self.respond(404, {"error": "not found"})
+                    return
+                from mojatinysec_egress.panel import render
+
+                outbound = render(desk, data, actor, options, now)
+            content = dashboard(data, now, egress=outbound, selection=options, lang=options["lang"], view=view, action_form=form,
                                 inspector=panel, case=options.get("case"))
         except (OSError, sqlite3.Error):
             self.respond(503, {"error": "coordinator unavailable"})
@@ -1351,7 +1371,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def dashboard_post(self):
         inspector = self.path == "/admin/inspector"
-        actions = self.server.inspector if inspector else self.server.actions
+        outbound = self.path == "/admin/egress"
+        actions = self.server.inspector if inspector else self.server.desk if outbound else self.server.actions
         if actions is None:
             self.respond(404, {"error": "not found"})
             return
@@ -1365,16 +1386,16 @@ class Handler(BaseHTTPRequestHandler):
                     or self.headers.get_all("Transfer-Encoding")):
                 raise ValueError
             lengths = self.headers.get_all("Content-Length", [])
-            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 1 <= int(lengths[0]) <= (8192 if inspector else 1024):
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 1 <= int(lengths[0]) <= (8192 if inspector or outbound else 1024):
                 raise ValueError
             raw = self.rfile.read(int(lengths[0]))
             if len(raw) != int(lengths[0]):
                 raise ValueError
             content = actions.submit(self.server, actor, raw.decode("ascii"), int(time.time()))
-            if inspector:
+            if inspector or outbound:
                 self.respond(303, {}, headers=(("Location", content),))
                 return
-        except ValueError:
+        except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
             self.server.emit("fleet_action_denied", actor=actor)
             self.respond(403, {"error": "Action unavailable. Refresh Fleet Guard. / Aggiorna Fleet Guard e riprova."})
         except (sqlite3.Error, OSError):
@@ -1423,7 +1444,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_POST(self):
-        if self.path in ("/admin/action", "/admin/inspector"):
+        if self.path in ("/admin/action", "/admin/inspector", "/admin/egress"):
             self.dashboard_post()
             return
         if self.path not in ("/v1/join", "/v1/sync"):

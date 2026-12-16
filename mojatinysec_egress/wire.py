@@ -18,7 +18,8 @@ MAX_FILES = 360
 MAX_AGE = 86400
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,62}")
 ID = re.compile(r"[0-9a-f]{24}")
-METRICS = {"lost", "ambiguous", "excluded", "evicted", "partial", "unattributed", "records"}
+ACTIVITY = {"tcp4", "tcp6", "udp4", "udp6"}
+METRICS = ACTIVITY | {"lost", "ambiguous", "excluded", "evicted", "partial", "unattributed", "records"}
 ZONES = {"internet", "internal", "loopback", "link_local", "special", "corporate"}
 
 
@@ -43,7 +44,7 @@ def validate(batch, now):
             or not isinstance(batch["rows"], list) or len(batch["rows"]) > MAX_ROWS or len(encode(batch)) > MAX_BYTES):
         raise ValueError("invalid or expired egress batch")
     q = batch["quality"]
-    if (not isinstance(q, dict) or set(q) != METRICS or any(not number(n, 0, 2**31-1) for n in q.values())
+    if (not isinstance(q, dict) or set(q) not in (METRICS, METRICS - ACTIVITY) or any(not number(n, 0, 2**31-1) for n in q.values())
             or not number(q["records"], 0, MAX_ROWS*MAX_PARTS)
             or batch["parts"] != max(1, (q["records"] + MAX_ROWS-1)//MAX_ROWS)
             or len(batch["rows"]) != min(MAX_ROWS, q["records"] - batch["part"]*MAX_ROWS)):

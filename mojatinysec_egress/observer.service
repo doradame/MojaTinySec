@@ -30,7 +30,7 @@ SystemCallFilter=@system-service capget capset
 SystemCallFilter=~@debug @mount @reboot @swap @module @raw-io
 MemoryMax=48M
 CPUQuota=10%
-TasksMax=1
+TasksMax=4
 
 [Install]
 WantedBy=multi-user.target

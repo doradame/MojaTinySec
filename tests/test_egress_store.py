@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import mojatinysec_fleet as fleet
-from mojatinysec_egress import baseline, wire
+from mojatinysec_egress import baseline, trends, wire
 from mojatinysec_egress.enrich import Dataset
 from mojatinysec_egress.store import Store
 
@@ -34,6 +34,13 @@ class HistoryTests(unittest.TestCase):
         with self.store.db() as db:
             return baseline.learn(db, "demo", "alice", self.study, 7, "Europe/Rome", "Review database", [self.name]
                                   if private else [], [], "")
+
+    def test_changes_require_comparable_windows(self):
+        self.assertIsNone(trends.change((100, 25), [(2, 1)]*2))
+        self.assertIsNone(trends.change((29, 1), [(2, 1)]*3))
+        self.assertEqual(trends.change((30, 2), [(6, 2), (7, 2), (9, 3)]), "volume_change")
+        self.assertEqual(trends.change((35, 29), [(28, 4), (30, 5), (28, 7)]), "cadence_change")
+        self.assertIsNone(trends.change((35, 20), [(28, 4), (30, 5), (28, 7)]))
 
     def test_receipt_replay_restart_coverage_and_conflict(self):
         original = self.batch(self.now)
