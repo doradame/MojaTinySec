@@ -37,3 +37,19 @@ Use only controls actually present in the deployed revision. Show the exact work
 For rollback, disable reporting before downgrading the parser. Remove the unsupported key on older releases, stop the optional observer, restore prior unit overrides and check heartbeat, ingress, Pulse and Watchdog. Preserve the private queue and history unless separately authorized to purge them. Baseline rollback should create a new revision with the chosen earlier content. Report any observation gap.
 
 Finish in the operator's language with a short account of protected services, actual observation coverage, confirmed changes, unresolved uncertainty and the next verification time. Keep credentials, raw process paths, full configuration and unredacted queue contents out of the report.
+
+## Configure the optional profile
+
+Use the [operations guide](../../../../docs/egress.md) and [versioned contract](../../../../docs/egress-contract.md) from the installed build. On a coordinator with Compose, preserve its ordered overrides and append `fleet.egress.compose.yml`. Validate with `config --quiet`. Set the exact actor-to-probe JSON map in `FLEET_EGRESS_VIEWERS`. Basic users share the `basic-reader` scope. Check denial for a probe outside the map. Do not assign Fleet operator rights just to show a map.
+
+On a standard host use `sudo sh examples/install-egress.sh probe` from the verified extension. On an existing split engine use `probe-isolated`. Check the additional services drop-in and the engine's group. Confirm a fresh mode 0640 root-owned batch and acknowledgement permission as the worker. An old private batch can stay unreadable after a profile conversion. Preserve it for an explicit retention decision. Do not make a whole state tree world-readable.
+
+For proposals, [install the additional MCP reader modules](../../../../docs/inspector.md#add-outbound-evidence) and configure the same directory on both sides. Check the actor map, existing Fleet operator rights and Inspector write permission independently. Test a synthetic question before using live evidence. The offline Compose profile cannot reach a host model. Use a deliberately provisioned local advisor for proposals.
+
+## Guide an investigation
+
+- Start in **Outbound / Uscite**. Filter by one probe and a short period. Show coverage and per-family activity before interpreting counts. Probe data uses conntrack NEW. A blank activity counter can mean a missing tracking provider. Do not install packet filters to improve coverage as part of this workflow.
+- Follow the same country, workload, port and network class through the map, table and question. A question examines the first page. Narrow the filter when a target is missing. Explain this to the operator. Distinguish an observed attempt from a successful session. Treat a suggested check as advice.
+- For **Learn this server / Impara questo server**, confirm precise workload labels. Accept maintenance times as pairs in UTC inside the chosen study. Report when the backend will check again. Explain that starting a replacement study changes private-only constraints immediately. Keep a copy of the prior constraints. A revision restore affects published expectations separately.
+- If a change occurs after learning, filter to the new observations and use **Review selected changes since learning ended**. Show the prior expectation, exact tuple, revision, reason, coverage and evidence ID. A declined item is suppressed for the same study. After one publication, request a fresh comparison for undecided entries. Keep human decisions in Fleet.
+- If a review is incomplete, verify an in-scope observation, MCP snapshot expiry, actor rights, available local model and worker budget. Restore the missing dependency first. Check for pending work before resubmitting. A scheduled check evaluates the rolling interval ending at its deadline.

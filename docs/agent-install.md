@@ -27,3 +27,19 @@ If a running session does not show the skill yet, start a new session from the c
 Start that update prompt from the deployment checkout. The agent checks what is installed, fetches the configured upstream, compares builds, and follows the [upgrade workflow](../.agents/skills/mojatinysec-install/references/upgrade.md) for the host service and coordinator. For an older checkout, ask the agent to read the updated skill from the fetched revision once it is available.
 
 The agent needs shell access to the target to discover its interfaces, listeners, containers, and logs. With only a local checkout, it can draft a candidate and explain what to verify on the VPS. Package installation and systemd changes use the host's normal administrative permissions. Installing the skill itself does not install or start the service.
+
+## Walk through an existing deployment
+
+The [pilot checklist](../.agents/skills/mojatinysec-install/references/pilot.md) connects the workflows. An agent should discover installed roles, explain which features are optional, preserve the current profile and demonstrate one authorized path before expanding the rollout. Example requests follow.
+
+> Check for compatible updates. Keep the enforced policy, signing keys and enrollment. Verify one older probe against the upgraded coordinator. Show me which features I can use on each host and how to roll back.
+
+> Show me the addresses, host ports and protocols on this VPS. For each one tell me which controls are actually verified and which are configured. Check the certificate and negotiated TLS group for my approved hostnames. Include missing Docker coverage.
+
+> Add only outbound observation to a test probe. Show me one known TCP and UDP exchange, unknown owners, data age and what leaves the VPS. Keep firewall actions unchanged. Explain who can see the map.
+
+> Connect Inspector for this probe with a local advisor. Walk me through a seven-day study, review a proposal with me and explain how a decision affects the next observed change. Keep approval in Fleet.
+
+> Diagnose missing Graylog events on the coordinator and one isolated probe. Use my existing GELF input and CA. Check delivery separately for each service identity.
+
+For reminders unrelated to server protection, use the separate MojaAgent profile. Its state and delivery command are independent of Fleet. Keep personal notes outside the monitoring configuration.

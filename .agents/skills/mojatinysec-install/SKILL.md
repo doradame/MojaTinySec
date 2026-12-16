@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, MojaAgent Inspector, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia and Resend.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia and Resend.
 ---
 
 # Install MojaTinySec
@@ -28,9 +28,12 @@ For a broad request such as “set this up for me” or “what is protecting th
 | See which VPS, ports and certificates are protected | [Review service coverage](references/coverage.md). Show the local preview before opting into Fleet reporting. |
 | Ask about an incident or schedule a follow-up | [MojaAgent Inspector](references/inspector.md). Check access, data freshness and evidence before interpretation. |
 | Learn outbound behavior or explain a destination | [Egress Watchdog](references/egress.md). Verify support, data quality and the operator's scope before interpreting a connection or reviewing a proposal. |
+| Remember a task without monitoring a server | Use the [standalone reminder profile](references/inspector.md#standalone-reminders). It runs independently of Fleet. |
 | Connect multiple hosts | [Coordinator](references/fleet-coordinator.md), then one observing probe. Add SSO or shared decisions only as requested. |
 | Explain a change or an alert | Compare sample times, coverage and intended state. Use Watchdog for bindings, Pulse for resource pressure and the Fleet event history for quarantine evidence. |
 | Upgrade or recover | [Upgrade workflow](references/upgrade.md). Separate what can be installed from what should be enabled. |
+
+For a request that spans several roles, prepare a short plan using [the deployment profiles and acceptance checks](references/pilot.md). Reuse verified choices from the existing configuration. Guide each authorized step, perform the checks locally and stop expansion at the first failed canary.
 
 For a handover, summarize the running roles, enabled options, verified outcomes, missing evidence and how to undo each change. Keep host-specific facts in the operator's private records. Do not copy deployment data back to the skill.
 
