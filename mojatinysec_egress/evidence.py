@@ -9,7 +9,7 @@ import stat
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .baseline import active, require, study
+from .baseline import active, require, review_interval, study
 from .wire import ID, NAME, digest, encode, number
 
 FILTERS = {"workload", "method", "protocol", "destination", "port", "country", "asn", "risk", "conformance",
@@ -54,8 +54,8 @@ def selection(probes, start, end, selected):
 def snapshot(store, db, probe, start, end, selected, now, mode):
     plan = study(db, probe)
     revision, rules = active(db, probe)
-    if mode == "plan":
-        require(plan and plan["end"] <= now and (start, end) == (plan["start"], plan["end"]) and not selected)
+    if mode == "plan" and review_interval(plan, start, end, now):
+        require(not selected)
     where, params = selection({probe}, start, end, selected)
     quality = store.coverage(db, probe, start, end)
     decisions = {r["evidence"]: r["action"] for r in db.execute(
@@ -101,6 +101,21 @@ def snapshot(store, db, probe, start, end, selected, now, mode):
             "filters": filters(selected), "base": revision, "plan": plan["id"] if plan else "",
             "role": plan["role"] if plan else "", "timezone": str(timezone), "private": plan["private"] if plan else [],
             "coverage": quality, "truncated": partial, "records": list(candidates.values())}
+
+
+def cleanup(folder, now):
+    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+        for name in os.listdir(fd):
+            if not re.fullmatch(r"egress-[a-f0-9]{64}[.]json", name):
+                continue
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_mtime < now-TTL:
+                os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def publish(folder, document):

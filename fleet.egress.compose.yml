@@ -1,0 +1,7 @@
+# Add to an existing Fleet profile. Inspector requires its own separate override.
+services:
+  coordinator:
+    environment:
+      FLEET_EGRESS: "1"
+      FLEET_EGRESS_VIEWERS: "${FLEET_EGRESS_VIEWERS:?Set the outbound reader map}"
+      FLEET_EGRESS_DIR: "${FLEET_EGRESS_DIR:-}"

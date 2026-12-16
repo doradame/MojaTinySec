@@ -129,6 +129,10 @@ def render(desk, data, actor, options, now):
         db.execute("BEGIN")
         regions = {r[0]: (r[1], r[2]) for r in db.execute(
             f"SELECT country,sum(count),count(DISTINCT ip) FROM observations WHERE {geo} GROUP BY country", geo_params)}
+        networks = list(db.execute(f"SELECT zone,sum(count) FROM observations WHERE {where} GROUP BY zone", params))
+        timeline = db.execute(f"""SELECT bucket,sum(count),count(DISTINCT ip),sum(CASE WHEN method='unknown'
+                            THEN count ELSE 0 END) FROM observations WHERE {where}
+                            GROUP BY bucket ORDER BY bucket DESC LIMIT 168""", params).fetchall()
         totals = db.execute(f"SELECT sum(count),count(DISTINCT ip),count(DISTINCT workload) FROM observations WHERE {where}", params).fetchone()
         results = db.execute(f"""SELECT probe,key,workload,instance,method,protocol,ip,port,zone,country,asn,risk,conformance,
                           revision,dataset,min(first) AS first,max(last) AS last,sum(count) AS volume FROM observations WHERE {where}
@@ -148,8 +152,11 @@ def render(desk, data, actor, options, now):
             quality = desk.store.coverage(db, probe, start, now)
             if plan:
                 progress = desk.store.coverage(db, probe, plan["start"], min(now, plan["end"]))
+                identified = db.execute("""SELECT count(DISTINCT workload) FROM observations WHERE probe=?
+                                        AND first>=? AND last<? AND method!='unknown'""",
+                                        (probe, plan["start"], plan["end"])).fetchone()[0]
     filters = ('<form class=out-search method=get action="/">' + field("view", "egress") + field("lang", options["lang"])
-               + select("probe", t("Probe", "Sonda"), [(v, esc(v)) for v in sorted(desk.authorized(actor))], probe)
+               + select("probe", t("Probe", "Sonda"), [(v, esc(v)) for v in sorted(allowed)], probe)
                + select("days", t("Period", "Periodo"), [(i, f"{i}d") for i in [1, 7, 14, 30]], days, any_value=False)
                + select("metric", t("Map", "Mappa"), [("flows", t("Flows", "Flussi")),
                         ("destinations", t("Unique IPs", "IP distinti"))], metric, any_value=False)
@@ -166,7 +173,9 @@ def render(desk, data, actor, options, now):
                + text("evidence", t("Evidence ID", "ID evidenza"), 24) + "</div></details></form>")
     content = CSS + section(t("Outbound connections", "Connessioni in uscita"),
         f'<p>{clock(start)} → {clock(now)} UTC · {t("Observation only · no blocks", "Sola osservazione · nessun blocco")}</p>'
-        + filters + f'<p>{t("New tracked flows", "Nuovi flussi tracciati")} · {totals[0] or 0}　IP · {totals[1]}　'
+        + '<details class=out-filter><summary>'+t("Filters", "Filtri")+" · "+esc(probe or t("All probes", "Tutte le sonde"))
+        + f' · {days}d' + (" · "+esc(" / ".join(selected.values())) if selected else "") + "</summary>"
+        + filters + '</details>' + f'<p>{t("New tracked flows", "Nuovi flussi tracciati")} · {totals[0] or 0}　IP · {totals[1]}　'
         + f'Workload · {totals[2]}　{t("Bytes unavailable", "Byte non disponibili")}</p>')
     idx = int(metric == "destinations")
     peak = max([v[idx] for v in regions.values()] or [1])
@@ -190,7 +199,8 @@ def render(desk, data, actor, options, now):
         + "</div><p>" + link(t("All countries", "Tutti i paesi"), country="") + " · "
         + t("Choose a country to filter the table and your question. Geography describes networks, not people.",
             "Scegli un paese per filtrare tabella e domanda. La geografia indica la rete di destinazione.")
-        + " · Natural Earth</p>")
+        + " · Natural Earth</p><p>" + " · ".join(link(tr(zone)+" "+str(count), zone=zone)
+                                                     for zone, count in networks) + "</p>")
     records = []
     for row in results[:50]:
         subject = link(row["workload"], probe=row["probe"], evidence=row["key"])
@@ -206,6 +216,11 @@ def render(desk, data, actor, options, now):
         table([t("Probe", "Sonda"), "Workload", t("Peer", "Destinazione"), "ISO · ASN", t("Flows", "Flussi"),
                t("Reputation", "Reputazione"), "Baseline", t("First / last UTC", "Prima / ultima UTC")], records, empty)
         + nav + "<p>"+t("An attempt does not establish a successful transfer.", "Un tentativo non prova che siano stati trasferiti dati.")+"</p>")
+    content += ('<section class=out-panel><details><summary>'
+                + t("Hourly history · latest 168 active hours UTC", "Storico orario · ultime 168 ore attive UTC")
+                + "</summary>" + table(["UTC", t("Flows", "Flussi"), "IP", t("Unattributed", "Non attribuiti")],
+                                        [(clock(b), str(n), str(ips), str(u)) for b, n, ips, u in timeline], empty)
+                + "</details></section>")
     items = []
     for a in alerts:
         detail = json.loads(a["context"])
@@ -234,6 +249,11 @@ def render(desk, data, actor, options, now):
                   + "<p>"+t("Covered hours", "Ore coperte")+f' {progress["seconds"]/3600:.1f} · '
                   + t("Gaps", "Lacune")+f' {progress["gaps"]} · '+t("Private only", "Solo rete privata")
                   + " · "+esc(", ".join(plan["private"]) or "—")+"</p>")
+        state += ("<p>"+t("Identified workloads", "Workload identificati")+f' · {identified} · '
+                  + t("Unattributed", "Non attribuiti")+f' · {progress["unattributed"]}</p>')
+        if plan["maintenance"]:
+            state += "<p>"+t("Maintenance","Manutenzioni")+" · "+" / ".join(
+                f"{clock(a)} → {clock(b)} UTC" for a, b in plan["maintenance"])+"</p>"
     if not desk.enabled:
         state += "<p>"+t("Inspector unavailable · analysis pending", "Inspector non disponibile · analisi in attesa")+"</p>"
     if write:
@@ -241,19 +261,40 @@ def render(desk, data, actor, options, now):
                   + select("days", t("Days", "Giorni"), [(str(i), str(i)) for i in [7, 14, 30]], "7", any_value=False)
                   + text("timezone", t("Timezone", "Fuso orario"), value="Europe/Rome")
                   + text("private", t("Private-only workloads, comma-separated", "Workload solo privati, separati da virgola"), 512)
-                  + text("maintenance", t("Maintenance · UTC epoch pairs", "Manutenzioni · coppie di timestamp UTC"), 1024, value="[]"))
+                  + '<details style="grid-column:1/-1"><summary>'
+                  + t("Planned maintenance · UTC", "Manutenzioni pianificate · UTC")
+                  + "</summary><p>" + t("Enter both dates within the study period or leave the pair empty.",
+                                         "Inserisci entrambe le date nel periodo di studio o lascia la coppia vuota.")
+                  + "</p>" + "".join(f'<div class=out-inputs><label>{t("Start", "Inizio")} {i+1}'
+                                      f'<input type=datetime-local name=start{i}></label><label>{t("End", "Fine")} {i+1}'
+                                      f'<input type=datetime-local name=end{i}></label></div>' for i in range(3))
+                  + "</details>")
         title = t("Start a new study", "Avvia un nuovo periodo") if plan else t("Learn this server", "Impara questo server")
         state += ('<details><summary>'+title+'</summary><p>'
                   + t("35-day retention. A new role replaces the current learning window. Existing rules stay active. Private-only constraints generate immediate alerts.",
                       "Storico di 35 giorni. Il nuovo ruolo sostituisce il periodo di studio. Le regole precedenti restano attive. I vincoli di rete privata generano avvisi immediati.")
                   + "</p>"+form("learn", title, fields)+"</details>")
         if plan and plan["end"] <= now:
-            state += form("analyze", t("Reassess remaining entries", "Riesamina le voci rimaste"), "")
+            if plan["start"] >= now-35*86400:
+                state += form("analyze", t("Reassess remaining entries", "Riesamina le voci rimaste"), "")
+            if plan["end"] < now:
+                state += form("changes", t("Review selected changes since learning ended",
+                                           "Esamina i cambiamenti selezionati dopo lo studio"), "")
     if rules:
         state += "<details><summary>"+t("Approved", "Approvate")+"</summary>"+table(
             ["Workload", "IP", t("Port", "Porta"), t("Decision", "Decisione")],
             [(esc(v["workload"]), esc(v["ip"]), f'{v["protocol"]}/{v["port"]}', tr(v["action"])) for v in rules.values()], empty)+"</details>"
     reason = text("reason", t("Reason", "Motivazione"), 500, True)
+    if probe:
+        with desk.store.db(write=False) as db:
+            audit = db.execute("""SELECT evidence,actor,created,action,reason FROM decisions WHERE probe=?
+                           UNION ALL SELECT evidence,actor,created,action,reason FROM decision_history WHERE probe=?
+                           ORDER BY created DESC LIMIT 50""", (probe, probe)).fetchall()
+        if audit:
+            state += "<details><summary>"+t("Decision log", "Registro decisioni")+"</summary>"+table(
+                ["UTC", t("Actor", "Operatore"), t("Decision", "Decisione"), t("Reason", "Motivazione"), "ID"],
+                [(clock(r["created"]), esc(r["actor"]), tr(r["action"]), esc(r["reason"]), esc(r["evidence"]))
+                 for r in audit], empty)+"</details>"
     if revisions:
         state += "<details><summary>"+t("Revision history", "Storico revisioni")+"</summary>"
         for revrow in revisions:
@@ -275,8 +316,12 @@ def render(desk, data, actor, options, now):
         title = t("Baseline review", "Revisione baseline") if analysis else esc(job["question"])
         reports += (f'<div class=card><strong>{title}</strong> · {pill(tr(job["status"]))} · '
                     f'{clock(job["start"])} → {clock(job["end"])} UTC · r{job["base"]}</div>')
+        if job["status"] == "pending":
+            reports += "<p>"+t("Next check", "Prossima verifica")+" · "+clock(job["due"])+" UTC</p>"
         if job["status"] in ("pending", "incomplete"):
-            reports += "<p>"+t("Analysis pending. No new approval.", "Analisi in attesa. Nessuna nuova approvazione.")+"</p>"
+            reports += ("<p>"+(t("Analysis pending. No new approval.", "Analisi in attesa. Nessuna nuova approvazione.")
+                        if job["status"] == "pending" else t("Check evidence, MCP and model availability before retrying.",
+                                                             "Controlla evidenze, MCP e modello prima di riprovare."))+"</p>")
             if write and not job["job"] and job["actor"] == actor and job["status"] == "pending":
                 reports += form("cancel", t("Cancel", "Annulla"), "", job["id"])
         if job["status"] != "done":
@@ -307,7 +352,11 @@ def render(desk, data, actor, options, now):
                 if key in decisions:
                     reports += pill(tr(decisions[key]))
                 if write and decisions.get(key) in (None, "defer"):
-                    choices = ["expected", "alert", "reject", "defer"]
+                    choices = ["reject", "defer"]
+                    if item["method"] != "unknown":
+                        choices.insert(0, "alert")
+                        if not (item["zone"] == "internet" and plan and item["workload"] in plan["private"]):
+                            choices.insert(0, "expected")
                     if key in rules:
                         choices.append("remove")
                     reports += form("decide", t("Record decision", "Registra decisione"),

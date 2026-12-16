@@ -35,6 +35,32 @@ class HistoryTests(unittest.TestCase):
             return baseline.learn(db, "demo", "alice", self.study, 7, "Europe/Rome", "Review database", [self.name]
                                   if private else [], [], "")
 
+    def test_deferred_review_keeps_previous_decision(self):
+        plan = self.start()
+        key = self.ingest(self.now-90)
+        with self.store.db() as db:
+            self.assertEqual(self.decide(db, plan, key, action="defer"), 0)
+            self.assertEqual(self.decide(db, plan, key), 1)
+            self.assertEqual(db.execute("SELECT action FROM decisions").fetchone()[0], "expected")
+            self.assertEqual(tuple(db.execute("SELECT actor,action,reason FROM decision_history").fetchone()),
+                             ("alice", "defer", "Ticket 123"))
+
+    def test_scan_compares_complete_hours_once(self):
+        bucket = self.now//3600*3600
+        for day in reversed(range(14)):
+            start = bucket-day*86400
+            self.ingest(start+60, count=35 if day == 0 else 3)
+            with self.store.db() as db:
+                db.executemany("INSERT INTO windows VALUES('demo',?,?,?,'{}',1,1,0)",
+                               [(str(t), t-60, t) for t in range(start+120, start+3601, 60)])
+        for _ in range(2):
+            trends.scan(self.store, "demo", bucket+3900)
+        with self.store.db(write=False) as db:
+            result = db.execute("SELECT count,context FROM alerts WHERE kind='volume_change'").fetchall()
+            self.assertEqual(len(result), 1)
+            self.assertEqual(result[0][0], 35)
+            self.assertEqual(json.loads(result[0][1])["earlier"], [[3, 1]]*3)
+
     def test_changes_require_comparable_windows(self):
         self.assertIsNone(trends.change((100, 25), [(2, 1)]*2))
         self.assertIsNone(trends.change((29, 1), [(2, 1)]*3))
@@ -73,6 +99,22 @@ class HistoryTests(unittest.TestCase):
                 self.decide(db, plan, key)
             self.assertEqual(self.decide(db, plan, key, action="reject"), 0)
             self.assertEqual(baseline.active(db, "demo"), (0, {}))
+
+    def test_review_new_observations_without_reopening_a_rejection(self):
+        from mojatinysec_egress import evidence
+        plan = self.start()
+        key = self.ingest(self.now-90)
+        with self.store.db() as db:
+            self.decide(db, plan, key, action="reject")
+        self.ingest(self.now+60)
+        new = self.ingest(self.now+120, port=444)
+        with self.store.db() as db:
+            snapshot = evidence.snapshot(self.store, db, "demo", self.now, self.now+180, {}, self.now+181, "plan")
+            self.assertEqual([r["key"] for r in snapshot["records"]], [new])
+            changes = [{"proposal": {"plan": plan, "probe": "demo", "base": 0, "choice": "ask", "evidence": new},
+                        "action": "alert"}]
+            self.assertEqual(baseline.publish(db, "demo", "alice", self.now+181, 0, "API", changes, plan,
+                                              interval=(self.now, self.now+180)), 1)
 
     def test_partial_approval_conflict_reputation_and_rollback(self):
         plan = self.start()

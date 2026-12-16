@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -76,7 +77,7 @@ class InspectorTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv("MOJAAGENT_DIR"), "set MOJAAGENT_DIR to the local MojaAgent checkout")
     def test_real_private_agent_with_mcp_and_dashboard(self):
         state = self.root / "fleet.sqlite"
-        fleet.initialize(state, self.origin, 2, 600, 900)
+        password = fleet.initialize(state, self.origin, 2, 600, 900)
         _, invite = fleet.decode_invite(fleet.create_invite(state, "demo", self.now))
         token = secrets.token_urlsafe(32)
         fleet.redeem(state, invite, token, self.now)
@@ -93,7 +94,8 @@ class InspectorTests(unittest.TestCase):
         cfg.write_text(json.dumps({"socket": str(self.sock), "credential": str(self.key), "scope": "demo",
                                   "state": str(self.root / "cases"), "probes": ["demo"],
                                   "actors": {"alice": {"probes": ["demo"], "write": True},
-                                             "reader": {"probes": ["demo"]}},
+                                             "reader": {"probes": ["demo"]},
+                                             "basic-reader": {"probes": ["demo"], "write": True}},
                                   "mcp": [sys.executable, "-B", sec.__file__, "watchdog-mcp", "--view", str(view)]}))
         proc = subprocess.Popen([sys.executable, "-B", "-m", "mojaagent", "serve", "--config", str(cfg)],
                                 cwd=os.environ["MOJAAGENT_DIR"])
@@ -140,6 +142,32 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(fetch(path, form=review)[0], 303)
         html = fetch(url)[1]
         self.assertEqual(html.count(message["text"]), 1)
+        if os.getenv("MTS_INSPECTOR_SCREEN"):
+            for _ in range(40):
+                html = fetch(url)[1]
+                if "Evidenza registrata" in html:
+                    break
+                time.sleep(.1)
+            Path(os.environ["MTS_INSPECTOR_SCREEN"]).write_text(html)
+        with patch.dict(os.environ, FLEET_INSPECTOR_SOCKET=str(self.sock), FLEET_INSPECTOR_CREDENTIAL=str(self.key)):
+            basic = fleet.Coordinator(0, state, dashboard_auth="basic")
+        basic_thread = Thread(target=basic.serve_forever, kwargs={"poll_interval": .025})
+        basic_thread.start()
+        self.addCleanup(basic.server_close)
+        self.addCleanup(basic_thread.join, 3)
+        self.addCleanup(basic.shutdown)
+        auth = "Basic "+base64.b64encode(f"admin:{password}".encode()).decode()
+        c = HTTPConnection("127.0.0.1", basic.server_port, timeout=4)
+        try:
+            c.request("GET", url, headers={"Authorization": auth, fleet.ADMIN_PROXY_HEADER: "alice"})
+            reply = c.getresponse()
+            self.assertEqual(reply.status, 200)
+            readonly = reply.read().decode()
+            self.assertIn("tcp/5173", readonly)
+            self.assertNotIn(message["text"], readonly)
+            self.assertNotIn("/admin/inspector", readonly)
+        finally:
+            c.close()
         self.assertEqual(fetch(path, form=self.form(html, "cancel"))[0], 303)
         self.assertNotIn("Annulla verifica", fetch(url)[1])
         proc.terminate()

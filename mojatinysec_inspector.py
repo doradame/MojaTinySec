@@ -143,6 +143,7 @@ class Client:
         body += (f'<p>{pill(state(obs["binding"]["finding"]))} {pill(state(obs["state"]))} · {clock(sample["sampled"])} UTC</p>'
                  f'<p>{t("Visibility", "Visibilità")} · {esc(state(coverage["state"]))} · {esc(sample["shown"])} / {esc(sample["total"])} '
                  + t("details", "dettagli") + " · " + esc(state(sample["sources"].get(obs["binding"]["source"]))) + "</p>")
+        body += pill(t("Questions and reviews", "Domande e verifiche") if write else t("Read only", "Sola lettura"))
         if sample.get("tracking_partial") or sample["total"] > sample["shown"]:
             body += pill(t("Incomplete evidence", "Evidenze incomplete"), "warn")
         body += "<p>" + t("Internet reachability and owner are unknown.",

@@ -127,6 +127,20 @@ class EgressDeskTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT SUM(count) FROM observations").fetchone()[0], 4)
         self.assertEqual(fleet.dashboard_data(self.state, self.now)["signals"], [])
 
+    def test_maintenance_and_safe_view_cleanup(self):
+        from mojatinysec_egress.review import windows
+        self.assertEqual(windows({"start0": "2027-01-01T00:00", "end0": "2027-01-01T00:30"}),
+                         [[1798761600, 1798763400]])
+        with self.assertRaises(ValueError):
+            windows({"start0": "2027-01-01T00:00"})
+        target = self.root / ("egress-"+"a"*64+".json")
+        target.write_text("{}")
+        other = self.root / ("egress-"+"b"*64+".json")
+        other.symlink_to(target)
+        evidence.cleanup(self.root, self.now+2000)
+        self.assertFalse(target.exists())
+        self.assertTrue(other.is_symlink())
+
     def test_map_scoping_filters_signatures_and_replay(self):
         self.store.receive("demo", self.sample(self.now-50), self.now)
         status, page = self.fetch()
@@ -214,7 +228,7 @@ class EgressDeskTests(unittest.TestCase):
         page = self.fetch()[1]
         self.assertIn("Da valutare", page)
         if os.getenv("MTS_EGRESS_SCREEN"):
-            Path(os.environ["MTS_EGRESS_SCREEN"]).write_text(page)
+            Path(os.environ["MTS_EGRESS_SCREEN"]).write_text(self.fetch(self.url.replace("lang=it", "lang=en"))[1])
         question = dict(self.form(self.fetch(self.url+"&country=CA")[1], "ask"), question="What warrants review?")
         self.assertEqual(self.fetch(form=question)[0], 303)
         reply = self.wait_result("ask")

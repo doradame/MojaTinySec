@@ -14,9 +14,16 @@ CREATE TABLE IF NOT EXISTS learning(
 CREATE TABLE IF NOT EXISTS revisions(
  probe TEXT,revision INTEGER,created INTEGER,actor TEXT,reason TEXT,policy TEXT,change TEXT,
  PRIMARY KEY(probe, revision));
+CREATE TABLE IF NOT EXISTS decision_history(
+ id INTEGER PRIMARY KEY,probe TEXT,plan TEXT,evidence TEXT,actor TEXT,created INTEGER,action TEXT,reason TEXT,proposal TEXT);
 CREATE TABLE IF NOT EXISTS decisions(
  probe TEXT,plan TEXT,evidence TEXT,actor TEXT,created INTEGER,action TEXT,reason TEXT,proposal TEXT,
  PRIMARY KEY(probe,plan,evidence));
+CREATE TRIGGER IF NOT EXISTS retain_deferred BEFORE DELETE ON decisions
+BEGIN
+ INSERT INTO decision_history(probe,plan,evidence,actor,created,action,reason,proposal)
+ VALUES(OLD.probe,OLD.plan,OLD.evidence,OLD.actor,OLD.created,OLD.action,OLD.reason,OLD.proposal);
+END;
 """
 
 
@@ -66,6 +73,13 @@ def study(db, probe):
     return dict(row, private=json.loads(row["private"]), maintenance=json.loads(row["maintenance"])) if row else None
 
 
+def review_interval(study_row, start, end, now):
+    require(study_row and study_row["end"] <= now and now-35*86400 <= start < end <= now)
+    initial = (study_row["start"], study_row["end"]) == (start, end)
+    require(initial or start >= study_row["end"])
+    return initial
+
+
 def classify(entry, rules, private):
     if entry["method"] == "unknown":
         return "unattributed"
@@ -78,7 +92,7 @@ def classify(entry, rules, private):
     return "no_baseline"
 
 
-def publish(db, probe, actor, now, expected, reason, changes, plan, *, restore=None):
+def publish(db, probe, actor, now, expected, reason, changes, plan, *, restore=None, interval=None):
     revision, rules = active(db, probe)
     require(type(expected) is int and revision == expected)
     reason = note(reason)
@@ -89,6 +103,8 @@ def publish(db, probe, actor, now, expected, reason, changes, plan, *, restore=N
     else:
         study_row = study(db, probe)
         require(study_row and study_row["id"] == plan and study_row["end"] <= now and 1 <= len(changes) <= 32)
+        start, end = interval or (study_row["start"], study_row["end"])
+        review_interval(study_row, start, end, now)
         diff = {}
         for change in changes:
             proposal, action = change["proposal"], change["action"]
@@ -97,7 +113,7 @@ def publish(db, probe, actor, now, expected, reason, changes, plan, *, restore=N
                     and proposal["plan"] == plan and proposal["choice"] in ("expected", "alert", "ask", "investigate")
                     and action in ("expected", "alert", "reject", "defer", "remove"))
             match = db.execute("SELECT * FROM observations WHERE probe=? AND key=? AND first>=? AND last<? "
-                               "ORDER BY last DESC LIMIT 1", (probe, key, study_row["start"], study_row["end"])).fetchone()
+                               "ORDER BY last DESC LIMIT 1", (probe, key, start, end)).fetchone()
             require(match and digest([match[k] for k in ("workload", "method", "protocol", "ip", "port")])[:24] == key)
             if action in ("expected", "alert"):
                 require(match["method"] != "unknown" and not (action == "expected" and match["zone"] == "internet"
@@ -108,7 +124,9 @@ def publish(db, probe, actor, now, expected, reason, changes, plan, *, restore=N
                 del rules[key]
             old = db.execute("SELECT action FROM decisions WHERE probe=? AND plan=? AND evidence=?", (probe, plan, key)).fetchone()
             require(not old or old[0] == "defer")
-            db.execute("INSERT OR REPLACE INTO decisions VALUES(?,?,?,?,?,?,?,?)",
+            if old:
+                db.execute("DELETE FROM decisions WHERE probe=? AND plan=? AND evidence=?", (probe, plan, key))
+            db.execute("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?)",
                        (probe, plan, key, actor, now, action, reason, encode(proposal).decode()))
             diff[key] = action
         require(len(rules) <= 512)

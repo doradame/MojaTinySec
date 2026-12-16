@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Thread
 from urllib.parse import parse_qsl, urlencode
@@ -34,6 +35,17 @@ def schedule(db, key, probe, actor, mode, now, due, lang, plan, base, question, 
     db.execute("""INSERT INTO reviews(id,probe,actor,mode,created,due,status,language,plan,base,question,filters,
                 start,end,snapshot,offset,job,result) VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,'',0,'','[]')""",
                (key, probe, actor, mode, now, due, lang, plan, base, question, json.dumps(selected), start, end))
+
+
+def windows(fields):
+    result = json.loads(fields.get("maintenance") or "[]")
+    for i in range(3):
+        dates = [fields.get(f"{side}{i}", "") for side in ("start", "end")]
+        if any(dates):
+            require(isinstance(result, list) and all(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}", d)
+                                                    for d in dates))
+            result.append([int(datetime.fromisoformat(d).replace(tzinfo=timezone.utc).timestamp()) for d in dates])
+    return result
 
 
 def requested(fields):
@@ -88,7 +100,8 @@ class Desk:
         fingerprint = wire.digest(fields)
         signature = fields.pop("sig", "")
         args = {k: fields.pop(k) for k in ("reason", "decision", "role", "days", "timezone", "private",
-                                             "maintenance", "question", "delay", "revision") if k in fields}
+                                             "maintenance", "question", "delay", "revision",
+                                             "start0", "end0", "start1", "end1", "start2", "end2") if k in fields}
         require(signature.isascii() and hmac.compare_digest(signature, Actions.signature(self.key, actor, fields))
                 and now <= int(fields["expires"]) <= now+600)
         probe, base, plan = requested(fields)
@@ -107,16 +120,22 @@ class Desk:
             if action == "learn":
                 role = args.get("role", "")
                 private = [s.strip() for s in args.get("private", "").split(",") if s.strip()]
-                maintenance = json.loads(args.get("maintenance") or "[]")
+                maintenance = windows(args)
                 new = baseline.learn(db, probe, actor, now, int(args.get("days", 0)), args.get("timezone", ""),
                                      role, private, maintenance, plan)
                 db.execute("UPDATE reviews SET status='cancelled' WHERE probe=? AND mode='plan' AND status='pending'", (probe,))
                 until = baseline.study(db, probe)["end"]
                 schedule(db, key, probe, actor, "plan", now, until, fields["lang"], new, base, "", {}, now, until)
-            elif action == "analyze":
+            elif action in ("analyze", "changes"):
                 study = baseline.study(db, probe)
-                require(study and study["end"] <= now and study["start"] >= now-35*86400)
-                schedule(db, key, probe, actor, "plan", now, now, fields["lang"], plan, base, "", {}, study["start"], study["end"])
+                require(study and study["end"] <= now)
+                first, last = study["start"], study["end"]
+                selected = {}
+                if action == "changes":
+                    first, last = max(last, now-int(context["days"])*86400), now
+                    selected = evidence.filters(context)
+                require(now-35*86400 <= first < last)
+                schedule(db, key, probe, actor, "plan", now, now, fields["lang"], plan, base, "", selected, first, last)
             elif action == "ask":
                 question = note(args.get("question", ""), 600)
                 delay = int(args.get("delay") or 0)
@@ -132,13 +151,14 @@ class Desk:
                 baseline.publish(db, probe, actor, now, base, args.get("reason"), [], "", restore=int(args.get("revision", -1)))
             elif action == "decide":
                 review, _, ref = target.partition("/")
-                row = db.execute("""SELECT result FROM reviews WHERE id=? AND probe=? AND plan=? AND base=?
+                row = db.execute("""SELECT result,start,end FROM reviews WHERE id=? AND probe=? AND plan=? AND base=?
                                 AND status='done' AND mode='plan'""", (review, probe, plan, base)).fetchone()
                 require(row)
                 matches = [p for page in json.loads(row[0]) for p in page["items"] if p["evidence"] == ref]
                 require(len(matches) == 1)
                 baseline.publish(db, probe, actor, now, base, args.get("reason"),
-                                 [{"proposal": matches[0], "action": args.get("decision")}], plan)
+                                 [{"proposal": matches[0], "action": args.get("decision")}], plan,
+                                 interval=(row["start"], row["end"]))
             else:
                 raise ValueError("unknown action")
         server.emit("fleet_egress_decision", probe=probe, actor=actor, operation=action, request=key, base=base)
@@ -162,9 +182,8 @@ class Desk:
                 if self.stop.is_set():
                     return
                 trends.scan(self.store, probe, now)
-            for path in self.directory.glob("egress-*.json") if self.directory else ():
-                if re.fullmatch("egress-[a-f0-9]{64}\\.json", path.name) and path.lstat().st_mtime < now-evidence.TTL:
-                    path.unlink(missing_ok=True)
+            if self.directory:
+                evidence.cleanup(self.directory, now)
         if not self.enabled:
             return
         with self.store.db() as db:

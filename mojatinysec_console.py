@@ -243,9 +243,17 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     <label>{t("Client IP","IP client")}<input name=ip maxlength=45 value="{esc(filters["ip"])}" placeholder="IPv4 / IPv6"></label>
     <label>{label("Rule")}<input name=rule maxlength=64 value="{esc(filters["rule"])}" placeholder="{t("Exact name","Nome esatto")}"></label>
     <button>{t("Apply filters","Filtra")}</button>{button(t("Clear","Azzera"),probe="",ip="",rule="")}</form>"""
-    if view == "egress":
-        header = header.split("<div class=tools>", 1)[0] + f'<div class=tools>{pill(role)}{button(t("Refresh","Aggiorna"))}</div></div>'
-        return page(lang, header + f'<nav class=bar><div class=tabs>{nav}</div></nav>' + egress + "</main>")
+    if view in ("egress", "inspector"):
+        rights = pill(role) if view == "egress" else ""
+        header = header.split("<div class=tools>", 1)[0] + f'<div class=tools>{rights}{button(t("Refresh","Aggiorna"))}</div></div>'
+        header += f'<nav class=bar><div class=tabs>{nav}</div></nav>'
+        if view == "inspector":
+            if not case:
+                header += (f'<form class=out-select method=get action="/">{field("lang", lang)}{field("view", view)}'
+                           + f'<label>{label("Probe")}<select name=probe>{choices}</select></label>'
+                           + f'<button>{t("Apply", "Filtra")}</button></form>')
+            return page(lang, header + inspector + "</main>")
+        return page(lang, header + egress + "</main>")
     if filters["ip"] or filters["rule"]:
         header += "<p>" + t("IP and rule filters apply to event tables only.", "I filtri IP e regola valgono solo per gli eventi.") + "</p>"
 
@@ -388,7 +396,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         overview += f'<section class=attention><h2>{t("Needs attention","Da verificare")} · {len(problems)}</h2><ul>{"".join(problems)}</ul></section>'
     elif not enrolled:
         overview += f'<section>{t("No enrolled probes in this selection.", "Nessuna sonda registrata in questa selezione.")}</section>'
-    sections = [inspector] if inspector and view in ("all", "inspector") else []
+    sections = [inspector] if inspector and view == "all" else []
     if view in ("all", "nodes"):
         sections.append(table(t("Probes", "Sonde"),
                               "Probe|Status|Version|Local policy|Fleet mode|Voting|Monitoring|Last sync|Quarantines applied", probe_rows,
@@ -565,7 +573,7 @@ background:var(--bg);padding:9px 14px;min-height:42px}
 a,button,summary{cursor:pointer;text-decoration:none;font-weight:600;font-size:14px}
 a:hover,button:hover,summary:hover{color:white;background:#2c4d45}
 a:focus-visible,button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,.scroll:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
-.seg,.tabs{gap:4px}.seg{padding:3px;border-radius:11px;background:var(--bg);border:1px solid var(--edge)}
+.out-select{display:flex;align-items:end;gap:12px}.out-select label{min-width:0}.seg,.tabs{gap:4px}.seg{padding:3px;border-radius:11px;background:var(--bg);border:1px solid var(--edge)}
 .seg a,.tabs a{border:0;background:transparent;color:var(--muted);padding:7px 12px;min-height:34px}
 .seg a:hover,.tabs a:hover,.seg a[aria-current],.tabs a[aria-current]{background:#244039;color:var(--mint)}
 nav{margin:24px 0 16px}.tabs a{padding:10px 14px}
