@@ -1,0 +1,39 @@
+# Assist with outbound observation
+
+Use this guide when the operator wants to understand where a VPS, service or container connects. Work one authorized server at a time. Egress is an optional observation feature. It has no enforcement actions. Keep the existing ingress configuration and emergency access intact.
+
+## Start with the operator's question
+
+- **“Who is talking to this country?”** Record the probe, UTC interval, country, workload, protocol and any destination filter. Confirm whether the operator means network registration or the actual location of a person. Only network metadata can be available. Keep unknown geography and internal traffic visible. Never send destination IPs to a website, map service or chat provider.
+- **“What changed?”** Compare observations and coverage over equal windows. Check the revision at observation time, deployment changes, feed versions, attribution and missing periods. A new dataset alone does not establish a new connection.
+- **“Learn this VPS.”** Capture its role without secrets, confirmed private-only workload identifiers, maintenance dates, timezone and desired observation period. Offer seven days for a weekly workload, fourteen for recurring variation or thirty for a longer cycle. Ask about monthly tasks and maintenance outside the window. Keep enforcing the previously approved expectations throughout learning.
+- **“Is this a breach?”** Separate evidence of a connection attempt, attribution, destination reputation and baseline conformance. State what is unknown. A connection attempt does not establish data transfer. Do not ban, isolate or change policy through Egress.
+
+## Preflight and installation
+
+1. Read the local version, running unit, deployment type, active configuration path and Fleet identity. Check the installed files as well as the checkout. Never infer support from the branch name. Make a private backup of the current units, configuration and databases using the existing upgrade procedure.
+2. Confirm that the coordinator includes the optional Egress package and has space for its separate SQLite history. Enable `FLEET_EGRESS=1` on the coordinator first. Verify `egress-v1` in the authenticated sync response before enabling any sender. If absent, keep the old probe running with its existing settings. Do not add a new key to an old parser.
+3. Confirm the operator wants to transfer workload labels, peer IPs, ports, network class, times and counters to Fleet. Inspect corporate prefixes for scope. Use only a verified inventory to associate a full container ID with a stable service alias. Refresh the mapping after container replacement. Do not mount the Docker socket in the observer or Inspector. Avoid including private customer names in aliases.
+4. Check for the installed observer, the root-owned settings file, a separate private queue and permission for the active sync worker to acknowledge files. Confirm a fresh locally validated window before enabling `fleet.report_egress`. Use the deployment instructions in the same revision. If packaging or unit support is absent, report the exact missing component and keep collection disabled. Do not substitute packet capture.
+5. On the canary, compare heartbeat, CPU, RSS, spool size and write rate before and after enabling. Check that the ordinary heartbeat still arrives when the observer stops. Require explicit permission before extending the change to other hosts.
+
+## Verify the evidence
+
+Use an operator-approved, controlled local test service. Observe a known outgoing TCP attempt, an incoming request answered by the service and a UDP exchange. Verify that only initiated flows enter the outgoing totals. Compare time windows on both sides. Inspect missing batches, eviction, attribution failures and clock offsets. Never generate traffic towards an address on a threat list.
+
+| Finding | What to check |
+| --- | --- |
+| No windows | Local service status, conntrack event availability, netlink permissions, time synchronization, negotiated capability and sync acknowledgement |
+| Windows but no rows | Confirm a controlled connection occurred during a covered period. Check namespace discovery and whether the connection predates observation |
+| Unknown workload | Short-lived or unconnected socket, shared owner, cgroup version, stale container ID or restricted proc access. Preserve the uncertainty |
+| Increasing lag | Sync request budget, queue age, coordinator disk space and database errors. Protect heartbeat and ingress signals first |
+| No country or ASN | Local dataset availability, validity, version and prefix match. No external fallback |
+| Inspector unavailable | Check authorized probe scope, MCP view freshness, private socket, credentials and model health in that order. Keep analysis pending |
+
+## Review and recovery
+
+Use only controls actually present in the deployed revision. Show the exact workload, address, protocol and port for each proposed expectation. Include the evidence window, gaps, uncertain ownership, conflicting constraints, feed state, previous decision and active revision. Never promote a suggestion because it is frequent. A model reply or chat instruction cannot approve a baseline. Require an authenticated human decision in Fleet. If the base revision changes, reload and compare before resubmitting. Record the actor, reason and resulting revision.
+
+For rollback, disable reporting before downgrading the parser. Remove the unsupported key on older releases, stop the optional observer, restore prior unit overrides and check heartbeat, ingress, Pulse and Watchdog. Preserve the private queue and history unless separately authorized to purge them. Baseline rollback should create a new revision with the chosen earlier content. Report any observation gap.
+
+Finish in the operator's language with a short account of protected services, actual observation coverage, confirmed changes, unresolved uncertainty and the next verification time. Keep credentials, raw process paths, full configuration and unredacted queue contents out of the report.

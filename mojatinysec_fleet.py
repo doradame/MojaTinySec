@@ -92,6 +92,7 @@ WATCHDOG = "watchdog-exposure-v1"
 WATCHDOG_ACTIONS = response_gate.ACTION_CAPABILITY
 PULSE = "pulse-v1"
 SERVICES = "services-v1"
+EGRESS = "egress-v1"
 CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK,
                 QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS, PULSE, SERVICES)
 CAPABILITY_LABELS = {
@@ -102,6 +103,7 @@ CAPABILITY_LABELS = {
     WATCHDOG: "Exposure watchdog",
     PULSE: "Pulse resource monitoring support",
     SERVICES: "VPS services and TLS",
+    EGRESS: "Egress observation",
     WATCHDOG_ACTIONS: "Signed watchdog response support",
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
@@ -134,8 +136,8 @@ def build_version():
 VERSION = build_version()
 
 
-def identity():
-    return {"version": VERSION, "protocol": PROTOCOL, "capabilities": list(CAPABILITIES)}
+def identity(*, egress=False):
+    return {"version": VERSION, "protocol": PROTOCOL, "capabilities": [*CAPABILITIES, *([EGRESS] if egress else [])]}
 
 
 def peer_identity(raw):
@@ -655,7 +657,7 @@ def release(path, ip, now=None, *, expected_created=None):
 
 def validated_sync(payload, now):
     if (not isinstance(payload, dict) or set(payload) - {
-            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action", "pulse", "services"} != {
+            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action", "pulse", "services", "egress"} != {
             "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
@@ -1085,6 +1087,14 @@ class Coordinator(ThreadingHTTPServer):
                 url = db.execute("SELECT url FROM metadata").fetchone()[0]
             self.actions = Actions(operators, url)
         self.emit = emit or audit
+        self.egress = None
+        if os.environ.get("FLEET_EGRESS") == "1":
+            try:
+                from mojatinysec_egress.store import Store
+
+                self.egress = Store(Path(path).with_suffix(".egress.sqlite3"), self.emit)
+            except (ImportError, ValueError, OSError, sqlite3.Error):
+                self.emit("fleet_egress_unavailable")
         self.slots = BoundedSemaphore(MAX_CONNECTIONS)
         self.peer_lock = Lock()
         self.peers = Counter()
@@ -1455,7 +1465,11 @@ class Handler(BaseHTTPRequestHandler):
                     evidence = entry["evidence"]
                     self.server.emit("fleet_quarantine", **entry, witness_count=len(evidence),
                                      witnesses=",".join(item["probe"] for item in evidence))
-                answer = {"server_time": now, "leases": leases, "coordinator": identity(),
+                if self.server.egress and "egress" in payload:
+                    accepted = self.server.egress.accept(probe, payload["egress"], now)
+                    if accepted:
+                        extensions["egress_ack"] = accepted
+                answer = {"server_time": now, "leases": leases, "coordinator": identity(egress=bool(self.server.egress)),
                           "signal_ack": signal_receipt(payload["signals"]),
                           **self.server.reportedip(payload["feed_version"]), **extensions}
                 if "local_bans" in payload:
@@ -1664,7 +1678,7 @@ class SnapshotBudget:
 class Probe:
     def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None,
                  limits=None, quorum_proof=None, budget=None, vote_guard=None, watchdog_snapshot=None, watchdog_actions=False,
-                 report_services=False):
+                 report_services=False, report_egress=False):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -1674,6 +1688,8 @@ class Probe:
         self.http_guards = http_guards
         self.pulse = self.pulse_ack = None
         self.report_services = report_services
+        self.report_egress = report_egress
+        self.egress_warn_at = 0
         self.services_ack = None
         self.services_warn_at = 0
         self.watchdog_snapshot = watchdog_snapshot
@@ -1823,7 +1839,7 @@ class Probe:
         if self.coordinator and self.coordinator["protocol"] == PROTOCOL and time.monotonic() >= self.retry_extensions_at:
             capabilities = self.coordinator["capabilities"]
             if self.inventory is not None and PROBE_INFO in capabilities:
-                extensions["probe_info"] = {"identity": identity(), "inventory": self.inventory}
+                extensions["probe_info"] = {"identity": identity(egress=self.report_egress), "inventory": self.inventory}
             if guards is not None and HTTP_GUARDS in capabilities:
                 extensions["http_guards"] = guards
             if self.watchdog_actions and WATCHDOG_ACTIONS in capabilities:
@@ -1867,6 +1883,19 @@ class Probe:
             if (inventory and signal_receipt(inventory) != self.services_ack
                     and len(json.dumps(base | extensions | {"services": inventory}, separators=(",", ":")).encode()) <= MAX_REQUEST):
                 extensions["services"] = inventory
+        outbox = None
+        if (self.report_egress and self.coordinator and self.coordinator["protocol"] == PROTOCOL
+                and EGRESS in self.coordinator["capabilities"] and time.monotonic() >= self.retry_extensions_at):
+            try:
+                from mojatinysec_egress import wire
+
+                outbox, batch = wire.read(int(time.time()))
+                if batch and len(wire.encode(base | extensions | {"egress": batch})) <= MAX_REQUEST:
+                    extensions["egress"] = batch
+            except (ImportError, OSError, ValueError, RecursionError):
+                if time.monotonic() >= self.egress_warn_at:
+                    self.egress_warn_at = time.monotonic() + 300
+                    self.audit.emit("egress_queue_unavailable", 4)
         signatures = extensions.get("vote_signatures")
         if signatures:
             self.vote_signature_ack_required = True
@@ -1904,6 +1933,13 @@ class Probe:
             self.pulse_ack = response["pulse_ack"]
         if "services" in extensions and response.get("services_ack") == signal_receipt(extensions["services"]):
             self.services_ack = response["services_ack"]
+        if outbox and "egress" in extensions and response.get("egress_ack") == wire.digest(extensions["egress"]):
+            try:
+                outbox.unlink(missing_ok=True)
+            except OSError:
+                if time.monotonic() >= self.egress_warn_at:
+                    self.egress_warn_at = time.monotonic() + 300
+                    self.audit.emit("egress_ack_failed", 4)
         if exposure_receipt and response.get("watchdog_ack") == exposure_receipt:
             self.watchdog_ack = exposure_receipt
         signatures_confirmed = bool(signatures and response.get("vote_signatures_ack") == signal_receipt(signatures))

@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: MIT
+"""Observe the kernel conntrack NEW group. No dump, packet capture or firewall operations."""
+
+import ctypes
+import errno
+import ipaddress
+import json
+import os
+import secrets
+import select
+import socket
+import struct
+import time
+from collections import Counter
+from pathlib import Path
+
+from . import wire
+from .owners import UNKNOWN, Owners, config
+
+LIMIT = wire.MAX_ROWS * wire.MAX_PARTS
+INTERNAL = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+SHARED = ipaddress.ip_network("100.64.0.0/10")
+
+
+def zone(ip, corporate):
+    addr = ipaddress.ip_address(ip)
+    if addr.is_loopback:
+        return "loopback"
+    if addr.is_link_local:
+        return "link_local"
+    if addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+        return "special"
+    if any(addr in net for net in corporate):
+        return "corporate"
+    if any(addr in net for net in INTERNAL):
+        return "internal"
+    return "internet" if addr.is_global and addr not in SHARED else "special"
+
+
+def attrs(packet):
+    values = {}
+    while packet:
+        size, kind = struct.unpack_from("=HH", packet)
+        if size < 4 or size > len(packet):
+            raise ValueError("invalid conntrack attribute")
+        values[kind & 0x3fff] = packet[4:size]
+        packet = packet[(size+3) & ~3:]
+    return values
+
+
+def events(data):
+    while data:
+        size, kind, flags = struct.unpack_from("=IHH", data)
+        if size < 20 or size > len(data):
+            raise ValueError("short netlink message")
+        msg, data = data[:size], data[(size+3) & ~3:]
+        if kind != 0x100 or not flags & 0x400 or msg[16] not in (2, 10):
+            continue
+        top = attrs(msg[20:])
+        orig = attrs(top[1])
+        ips, ports = attrs(orig[1]), attrs(orig[2])
+        proto = {b"\x06": "tcp", b"\x11": "udp"}.get(ports[1])
+        if not proto:
+            continue
+        if proto == "tcp" and attrs(attrs(top.get(4, b"")).get(1, b"")).get(1) != b"\x01":
+            yield None
+            continue
+        idx = 1 if msg[16] == 2 else 3
+        src, dest = (str(ipaddress.ip_address(ips[i])) for i in (idx, idx+1))
+        sport, port = (struct.unpack("!H", ports[k])[0] for k in (2, 3))
+        if port:
+            yield proto, src, sport, dest, port
+
+
+class Window:
+    def __init__(self, start, corporate, limit=LIMIT):
+        self.start, self.corporate, self.limit = start, corporate, limit
+        self.rows, self.quality = {}, Counter()
+        self.unique = 0
+
+    def observe(self, key, owner, first, last, count):
+        proto, _, _, dest, port = key
+        k = (*owner, proto, dest, port, zone(dest, self.corporate))
+        if owner == UNKNOWN:
+            self.quality["unattributed"] += count
+        if k in self.rows:
+            row = self.rows[k]
+            row[0], row[1], row[2] = min(row[0], first), max(row[1], last), row[2]+count
+            return
+        self.unique += 1
+        if len(self.rows) >= self.limit:
+            # Reservoir sampling over incoming unmatched keys, independent of flow count.
+            index = secrets.randbelow(self.unique)
+            if index >= self.limit:
+                self.quality["excluded"] += count
+                return
+            self.quality["excluded"] += self.rows.pop(tuple(self.rows)[index])[2]
+        self.rows[k] = [first, last, count]
+
+    def batches(self, end):
+        return wire.split([[*k, *v] for k, v in self.rows.items()], self.start, end, self.quality)
+
+
+def subscribe():
+    # NETLINK_NETFILTER, NFNLGRP_CONNTRACK_NEW only.
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_NONBLOCK, 12)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+    sock.bind((0, 1))
+    # Drop CAP_NET_ADMIN immediately. Keep only the optional proc read capabilities inherited from systemd.
+    libc = ctypes.CDLL(None, use_errno=True)
+    header = (ctypes.c_uint32 * 2)(0x20080522, 0)
+    caps = (ctypes.c_uint32 * 6)()
+    if libc.capget(header, caps):
+        raise OSError("cannot read capabilities")
+    caps[0] &= (1 << 2) | (1 << 19)
+    caps[1], caps[2], caps[3], caps[4], caps[5] = caps[0], 0, 0, 0, 0
+    if libc.capset(header, caps):
+        raise OSError("cannot drop network administration")
+    return sock
+
+
+def receive(sock, owners, pending, quality, now):
+    try:
+        data, _, flags, sender = sock.recvmsg(65536)
+        if sender[0] != 0 or flags & socket.MSG_TRUNC:
+            quality["lost"] += 1
+            return
+        for key in events(data):
+            if key is None:
+                quality["ambiguous"] += 1
+            elif key[1] in owners.addresses:
+                if key not in pending and len(pending) >= 1024:
+                    quality["excluded"] += 1
+                    continue
+                row = pending.setdefault(key, [now, now, 0])
+                row[1], row[2] = now, row[2]+1
+    except (ValueError, KeyError, struct.error):
+        quality["lost"] += 1
+    except OSError as exc:
+        if exc.errno not in (errno.ENOBUFS, errno.EAGAIN):
+            raise
+        if exc.errno == errno.ENOBUFS:
+            quality["lost"] += 1
+
+
+def flush(pending, owners, window):
+    if pending:
+        resolved, partial = owners.resolve(pending)
+        window.quality["partial"] += int(partial)
+        for key, times in pending.items():
+            window.observe(key, resolved.get(key, UNKNOWN), *times)
+        pending.clear()
+
+
+def run():
+    os.umask(0o077)
+    aliases, corporate = config(json.loads(Path("/etc/mojatinysec/egress.json").read_bytes()))
+    with subscribe() as sock:
+        owners = Owners(aliases)
+        if not owners.addresses:
+            raise RuntimeError("no local address inventory")
+        pending = {}
+        window = Window(int(time.time()), corporate)
+        start = tick = refresh = time.monotonic()
+        while True:
+            if select.select([sock], [], [], max(0, tick + 1 - time.monotonic()))[0]:
+                receive(sock, owners, pending, window.quality, int(time.time()))
+            current = time.monotonic()
+            if current - tick < 1:
+                continue
+            tick = current
+            flush(pending, owners, window)
+            if current - refresh >= 10:
+                owners.refresh()
+                refresh = current
+                if not owners.addresses:
+                    raise RuntimeError("lost local address inventory")
+            if owners.partial:
+                window.quality["partial"] += 1
+            if current - start >= 60:
+                now = int(time.time())
+                if abs((now - window.start) - (current - start)) > 2 or now-window.start > 120:
+                    raise RuntimeError("Egress clock discontinuity")
+                batches = window.batches(now)
+                removed = wire.publish(wire.OUTBOX, batches, now)
+                if removed or any(window.quality[k] for k in ("lost", "excluded", "partial")):
+                    print(json.dumps({"event": "egress_incomplete", **batches[0]["quality"]}), flush=True)
+                window = Window(now, corporate)
+                start = current
+
+
+if __name__ == "__main__":
+    run()

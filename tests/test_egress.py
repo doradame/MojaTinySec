@@ -1,0 +1,117 @@
+import ipaddress
+import socket
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from mojatinysec_egress import collector, owners, wire
+
+
+def attr(kind, data):
+    return struct.pack("=HH", 4+len(data), kind) + data + bytes(-len(data) % 4)
+
+
+def message(src, dst, proto="tcp", state=1, port=443):
+    family = 10 if ":" in src else 2
+    k = 3 if family == 10 else 1
+    ips = attr(k, ipaddress.ip_address(src).packed) + attr(k+1, ipaddress.ip_address(dst).packed)
+    ports = attr(1, bytes([6 if proto == "tcp" else 17])) + attr(2, struct.pack("!H", 32100)) + attr(3, struct.pack("!H", port))
+    body = attr(1, attr(1, ips)+attr(2, ports))
+    if proto == "tcp":
+        body += attr(4, attr(1, attr(1, bytes([state]))))
+    return struct.pack("=IHHIIBBH", 20+len(body), 256, 0x600, 0, 0, family, 0, 0)+body
+
+
+class CollectorTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.now = 1800000000
+        self.window = collector.Window(self.now, [])
+        self.local = "10.1.1.3"
+        self.key = ("tcp", self.local, 34500, "192.0.2.3", 443)
+
+    def test_ingress_and_midstream_are_excluded(self):
+        packets = (message("192.0.2.2", self.local) + message(self.local, "192.0.2.2", state=3)
+                   + message(self.local, "192.0.2.3") + message("::1", "2001:db8::1", "udp", port=53))
+        link = Mock()
+        link.recvmsg.return_value = (packets, [], 0, (0, 1))
+        inventory = Mock(addresses={self.local, "::1"})
+        inventory.resolve.return_value = {}, False
+        pending = {}
+        collector.receive(link, inventory, pending, self.window.quality, self.now)
+        collector.flush(pending, inventory, self.window)
+        batch = wire.validate(self.window.batches(self.now+60)[0], self.now+60)
+        self.assertEqual([(r[3], r[4]) for r in batch["rows"]], [("tcp", "192.0.2.3"), ("udp", "2001:db8::1")])
+        self.assertEqual(batch["quality"]["ambiguous"], 1)
+        self.assertEqual(batch["quality"]["unattributed"], 2)
+        link.recvmsg.return_value = (packets, [], socket.MSG_TRUNC, (0, 1))
+        collector.receive(link, inventory, pending, self.window.quality, self.now)
+        self.assertEqual(self.window.quality["lost"], 1)
+        self.assertEqual(pending, {})
+
+    def test_owner_requires_stable_identity_and_live_socket(self):
+        a = owners.identity("/system.slice/api.service", {}, 23, [1, 5], 1)
+        b = owners.identity("/system.slice/worker.service", {}, 25, [1, 5], 1)
+        self.assertNotEqual(a[0], b[0])
+        alias = {"a"*64: "shop.api", "b"*64: "shop.api"}
+        first, second = [owners.identity("/system.slice/docker-"+cid+".scope", alias, 2, [1, 8], 7) for cid in alias]
+        self.assertEqual(first[0], second[0])
+        self.assertNotEqual(first[1], second[1])
+        self.assertEqual(owners.identity("/docker/"+"9"*64, alias, 2, [1, 8], 7), owners.UNKNOWN)
+        pid = self.root / "125"
+        (pid / "fd").mkdir(parents=True)
+        (pid / "exe").touch()
+        (pid / "fd/4").symlink_to("socket:[783]")
+        who = owners.Owners.__new__(owners.Owners)
+        who.aliases = {}
+        who.proc = self.root
+        (pid / "ns").mkdir()
+        (pid / "ns/net").touch()
+        ns = (pid / "ns/net").stat().st_ino
+        who.namespaces = {ns: (pid, {self.local})}
+        before = ("23", "/system.slice/api.service", ns)
+        with patch.object(owners, "socket_rows", return_value={self.key: {"783"}}):
+            with patch.object(owners, "process", return_value=before):
+                self.assertEqual(who.resolve({self.key})[0][self.key][0], "api.service")
+            with patch.object(owners, "process", side_effect=[before, ("24", before[1], ns)]):
+                self.assertEqual(who.resolve({self.key})[0][self.key], owners.UNKNOWN)
+            (pid / "fd/4").unlink()
+            self.assertEqual(who.resolve({self.key})[0], {})
+
+    def test_reservoir_tail_survives_and_disk_is_bounded(self):
+        with patch("mojatinysec_egress.collector.secrets.randbelow", return_value=0):
+            for port in range(1, collector.LIMIT+2):
+                self.window.observe((*self.key[:-1], port), owners.UNKNOWN, self.now, self.now, 1)
+        batches = self.window.batches(self.now+60)
+        self.assertEqual(len(batches), wire.MAX_PARTS)
+        self.assertEqual(batches[0]["quality"]["excluded"], 1)
+        self.assertIn(collector.LIMIT+1, {r[5] for b in batches for r in b["rows"]})
+        wire.publish(self.root, batches, self.now+60, 8)
+        first = wire.read(self.now+60, self.root)
+        self.assertEqual(first[1], batches[0])
+        self.assertEqual(first, wire.read(self.now+60, self.root))
+        new = collector.Window(self.now+60, []).batches(self.now+120)
+        self.assertEqual(wire.publish(self.root, new, self.now+120, 8), 1)
+        self.assertEqual(len(wire.pending(self.root)), 8)
+        self.assertEqual(new[0]["quality"]["evicted"], 1)
+        self.assertLessEqual(sum(p.stat().st_size for p in wire.pending(self.root)), 8*wire.MAX_BYTES)
+
+    def test_network_class_and_bad_wire(self):
+        _, nets = owners.config({"corporate": ["192.0.2.0/24"]})
+        for ip, group in zip(["127.0.0.1", "192.0.2.1", "fe80::2", "10.0.1.1", "ff00::", "100.64.0.1"],
+                             ["loopback", "corporate", "link_local", "internal", "special", "special"], strict=True):
+            self.assertEqual(collector.zone(ip, nets), group)
+        self.window.observe(self.key, owners.UNKNOWN, self.now, self.now, 1)
+        batch = self.window.batches(self.now+60)[0]
+        for k, v in (("v", True), ("window", None), ("part", 1), ("rows", []), ("quality", {})):
+            with self.assertRaises(ValueError):
+                wire.validate({**batch, k: v}, self.now+60)
+        for k, v in ((0, "shell command"), (1, "1234"), (4, "fe80::1%lo"), (5, True), (7, self.now-4), (9, -1)):
+            with self.assertRaises(ValueError):
+                row = list(batch["rows"][0])
+                row[k] = v
+                wire.validate({**batch, "rows": [row]}, self.now+60)

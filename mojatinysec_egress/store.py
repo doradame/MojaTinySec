@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: MIT
+"""Side database for optional Egress summaries. Never writes to the ingress database."""
+
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+
+from . import baseline, wire
+from .enrich import Dataset
+
+RETENTION = 35*86400
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS receipts(
+ probe TEXT,window TEXT,part INTEGER,received INTEGER,digest TEXT,
+ PRIMARY KEY(probe,window,part));
+CREATE INDEX IF NOT EXISTS received ON receipts(received);
+CREATE INDEX IF NOT EXISTS probe_rate ON receipts(probe,received);
+CREATE TABLE IF NOT EXISTS windows(
+ probe TEXT,window TEXT,start INTEGER,end INTEGER,quality TEXT,parts INTEGER,received INTEGER,lag INTEGER,
+ PRIMARY KEY(probe,window));
+CREATE INDEX IF NOT EXISTS samples ON windows(probe,end);
+CREATE INDEX IF NOT EXISTS expired ON windows(end);
+CREATE TABLE IF NOT EXISTS observations(
+ probe TEXT,key TEXT,bucket INTEGER,workload TEXT,instance TEXT,method TEXT,protocol TEXT,ip TEXT,port INTEGER,
+ zone TEXT,first INTEGER,last INTEGER,count INTEGER,country TEXT,asn INTEGER,risk TEXT,dataset TEXT,
+ conformance TEXT,revision INTEGER,
+ PRIMARY KEY(probe,key,bucket,instance,zone,dataset,revision,conformance));
+CREATE INDEX IF NOT EXISTS by_time ON observations(bucket);
+CREATE INDEX IF NOT EXISTS evidence ON observations(probe,key,last);
+CREATE INDEX IF NOT EXISTS profile ON observations(probe,workload,method,zone,last);
+CREATE TABLE IF NOT EXISTS alerts(
+ id INTEGER PRIMARY KEY,probe TEXT,key TEXT,kind TEXT,first INTEGER,last INTEGER,count INTEGER,
+ revision INTEGER,instance TEXT,context TEXT);
+CREATE INDEX IF NOT EXISTS incident ON alerts(probe,key,kind,last);
+CREATE INDEX IF NOT EXISTS recency ON alerts(last);
+PRAGMA user_version=1;
+"""
+
+
+class Store:
+    def __init__(self, path, emit, data=None):
+        self.path, self.emit = path, emit
+        self.warn_at = 0.0
+        self.prune_at = 0
+        try:
+            self.data = data or Dataset(os.getenv("FLEET_EGRESS_DATA"))
+        except (OSError, KeyError, TypeError, RecursionError, ValueError):
+            self.data = Dataset()
+            emit("fleet_egress_dataset_invalid")
+        with self.db(write=False) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+                raise ValueError("unsupported Egress database revision")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA+baseline.SCHEMA)
+        path.chmod(0o600)
+
+    @contextmanager
+    def db(self, *, write=True):
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=0.035)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA max_page_count=131072")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    def accept(self, probe, batch, now):
+        try:
+            return self.receive(probe, wire.validate(batch, now), now)
+        except (sqlite3.Error, ValueError, TypeError, OSError, KeyError, OverflowError, RecursionError):
+            if time.monotonic() >= self.warn_at:
+                self.warn_at = time.monotonic()+60
+                self.emit("fleet_egress_unavailable", probe=probe)
+            return None
+
+    def receive(self, probe, batch, now):
+        receipt = wire.digest(batch)
+        wid, part = batch["window"], batch["part"]
+        alerts = []
+        with self.db() as db:
+            end = time.monotonic() + 0.08
+            db.set_progress_handler(lambda: int(time.monotonic() > end), 2000)
+            old = db.execute("SELECT digest FROM receipts WHERE probe=? AND window=? AND part=?",
+                             (probe, wid, part)).fetchone()
+            if old:
+                return receipt if old[0] == receipt else None
+            if db.execute("SELECT count(*) FROM receipts WHERE probe=? AND received>?", (probe, now-60)).fetchone()[0] >= 16:
+                return None
+            db.execute("INSERT INTO receipts VALUES(?,?,?,?,?)", (probe, wid, part, now, receipt))
+            data = (probe, wid, batch["start"], batch["end"], wire.encode(batch["quality"]).decode(), batch["parts"])
+            db.execute("INSERT OR IGNORE INTO windows VALUES(?,?,?,?,?,?,0,0)", data)
+            ok = db.execute("""UPDATE windows SET received=received+1,lag=max(lag,?)
+                         WHERE probe=? AND window=? AND start=? AND end=? AND quality=? AND parts=? AND received<parts""",
+                            (now-batch["end"], *data))
+            if not ok.rowcount:
+                raise ValueError("inconsistent window")
+            revision, rules = baseline.active(db, probe)
+            plan = baseline.study(db, probe)
+            private = plan["private"] if plan else []
+            for row in batch["rows"]:
+                item = dict(zip(("workload", "instance", "method", "protocol", "ip", "port", "zone", "first", "last", "count"), row, strict=True))
+                item["key"] = wire.digest([row[0], row[2], *row[3:6]])[:24]
+                item["country"], item["asn"], item["risk"], item["dataset"] = self.data.lookup(item["ip"], now)
+                item.update(probe=probe, revision=revision, bucket=item["first"]//3600*3600,
+                            conformance=baseline.classify(item, rules, private))
+                alerts.extend(self.record(db, item))
+            if self.prune_at <= now:
+                for table, field, age in (("receipts", "received", wire.MAX_AGE+120), ("windows", "end", RETENTION),
+                                          ("observations", "bucket", RETENTION+3600), ("alerts", "last", RETENTION)):
+                    db.execute(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {field}<? LIMIT 512)",
+                               (now-age,))
+                self.prune_at = now+5
+        if alerts:
+            self.emit("fleet_egress_alert", probe=probe, first_alert=alerts[0]["alert"],
+                      revision=revision, opened=len(alerts), kinds=sorted({a["kind"] for a in alerts}))
+        return receipt
+
+    def record(self, db, item):
+        key = item["key"]
+        kinds = []
+        if item["risk"] == "flagged":
+            kinds.append("reputation")
+        if item["conformance"] in ("alert", "private_only", "review"):
+            kinds.append(item["conformance"])
+        prev = db.execute("SELECT * FROM observations WHERE probe=:probe AND key=:key ORDER BY last DESC LIMIT 1", item).fetchone()
+        if not prev:
+            kinds.append("new_destination")
+            if item["zone"] == "internet" and item["method"] != "unknown":
+                prior = db.execute("""SELECT country,asn,dataset FROM observations WHERE probe=:probe AND workload=:workload
+                                   AND method=:method AND zone='internet' ORDER BY last DESC LIMIT 256""", item).fetchall()
+                if not prior:
+                    kinds.append("first_internet")
+                elif len(prior) < 256 and all(r["dataset"] == item["dataset"] for r in prior):
+                    for field in ("country", "asn"):
+                        if item[field] not in (0, "-") and all(r[field] not in ("-", 0, item[field]) for r in prior):
+                            kinds.append("new_"+field)
+        db.execute("""INSERT INTO observations VALUES(:probe,:key,:bucket,:workload,:instance,:method,:protocol,:ip,:port,
+                    :zone,:first,:last,:count,:country,:asn,:risk,:dataset,:conformance,:revision)
+                    ON CONFLICT DO UPDATE SET first=min(first,:first),last=max(last,:last),count=count+:count""", item)
+        for kind in kinds:
+            values = dict(item, kind=kind)
+            previous = db.execute("""SELECT id,last FROM alerts WHERE probe=:probe AND key=:key AND kind=:kind
+                                   AND revision=:revision ORDER BY last DESC LIMIT 1""", values).fetchone()
+            if previous and abs(item["last"]-previous["last"]) <= 86400:
+                db.execute("UPDATE alerts SET first=min(first,?),last=max(last,?),count=count+? WHERE id=?",
+                           (item["first"], item["last"], item["count"], previous["id"]))
+                continue
+            context = wire.encode({k: item[k] for k in ("workload", "protocol", "ip", "port", "risk", "dataset",
+                                                        "conformance", "method", "country", "asn")}).decode()
+            cur = db.execute("""INSERT INTO alerts(probe,key,kind,first,last,count,revision,instance,context)
+                              VALUES(:probe,:key,:kind,:first,:last,:count,:revision,:instance,:context)""",
+                             dict(values, context=context))
+            yield {"kind": kind, "alert": cur.lastrowid, "revision": item["revision"], "evidence": key}
+
+    def coverage(self, db, probe, start, end):
+        result = dict.fromkeys(wire.METRICS, 0)
+        seconds = missing = lag = total = 0
+        last = None
+        for r in db.execute("SELECT * FROM windows WHERE probe=? AND end>=? AND end<=? ORDER BY end", (probe, start, end)):
+            gap = max(0, r["start"]-(last or start))
+            missing += int(gap > 5)
+            if r["received"] == r["parts"]:
+                seconds += max(0, r["end"]-max(r["start"], last or start))
+            else:
+                result["partial"] += 1
+            total += 1
+            lag = max(lag, r["lag"])
+            last = r["end"]
+            for field, value in json.loads(r["quality"]).items():
+                result[field] += value
+        return dict(result, windows=total, seconds=seconds, latest=last, max_lag=lag,
+                    gaps=missing+int(end-(last or start) > 90), uncovered=max(0, end-start-seconds),
+                    method="conntrack_new", bytes=None, state="unknown" if not last else
+                    "stale" if end-last > 180 else "partial" if any(result[k] for k in ("lost", "excluded", "partial", "evicted"))
+                    or missing else "recent")

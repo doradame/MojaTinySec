@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: MIT
+"""Best-effort identity for live sockets. Never read command lines or environment."""
+
+import ipaddress
+import os
+import re
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+from .wire import NAME, digest
+
+UNKNOWN = ("unknown", "-", "unknown")
+CONTAINER = re.compile(r"(?:docker-|/docker/)([0-9a-f]{64})(?:\.scope)?(?:/|$)")
+
+
+def config(settings):
+    aliases = settings.get("containers", {})
+    nets = settings.get("corporate", [])
+    if (set(settings) - {"containers", "corporate"} or not isinstance(nets, list) or len(nets) > 64
+            or not all(isinstance(n, str) for n in nets) or not isinstance(aliases, dict) or len(aliases) > 128
+            or any(not re.fullmatch("[0-9a-f]{64}", k) or not isinstance(v, str) or not NAME.fullmatch(v)
+                   or v == "unknown" for k, v in aliases.items())):
+        raise ValueError("invalid Egress settings")
+    return aliases, [ipaddress.ip_network(n, strict=True) for n in nets]
+
+
+def identity(cgroup, aliases, started, exe, namespace):
+    if match := CONTAINER.search(cgroup):
+        cid = match[1]
+        if cid in aliases:
+            return aliases[cid], digest([cid, exe])[:16], "container"
+        return UNKNOWN
+    unit = cgroup.rsplit("/", 1)[-1]
+    if cgroup.startswith("/system.slice/") and unit.endswith(".service") and NAME.fullmatch(unit):
+        return unit, digest([namespace, started, exe])[:16], "unit"
+    return UNKNOWN
+
+
+def process(pid):
+    stat = (pid / "stat").read_text().rsplit(")", 1)[1].split()
+    cg = next((line[3:] for line in (pid / "cgroup").read_text().splitlines() if line.startswith("0::")), "")
+    return stat[19], cg, (pid / "ns/net").stat().st_ino
+
+
+def local(net):
+    addresses = set()
+    with (net / "fib_trie").open() as f:
+        last = ""
+        for i, line in enumerate(f):
+            if i >= 16384:
+                raise ValueError("IPv4 table truncated")
+            if line.endswith("/32 host LOCAL\n"):
+                addresses.add(str(ipaddress.IPv4Address(last)))
+            last = line.split()[-1]
+    if (net / "if_inet6").exists():
+        with (net / "if_inet6").open() as f:
+            for i, line in enumerate(f):
+                if i >= 4096:
+                    raise ValueError("IPv6 table truncated")
+                addresses.add(str(ipaddress.IPv6Address(int(line.split()[0], 16))))
+    return addresses
+
+
+def endpoint(value):
+    addr, port = value.split(":")
+    packed = b"".join(int(addr[i:i+8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(addr), 8))
+    ip = ipaddress.ip_address(packed)
+    return str(getattr(ip, "ipv4_mapped", None) or ip), int(port, 16)
+
+
+def socket_rows(net, candidates, deadline):
+    found = defaultdict(set)
+    for proto in ("tcp", "udp"):
+        if not any(k[0] == proto for k in candidates):
+            continue
+        for suffix in ("", "6"):
+            path = net / (proto+suffix)
+            if not path.exists():
+                continue
+            with path.open() as f:
+                next(f, None)
+                for i, line in enumerate(f):
+                    if i >= 8192 or (i % 64 == 0 and time.monotonic() > deadline):
+                        raise TimeoutError
+                    fields = line.split()
+                    if fields[9] == "0" or (proto == "tcp" and fields[3] not in ("01", "02")):
+                        continue
+                    key = (proto, *endpoint(fields[1]), *endpoint(fields[2]))
+                    if key in candidates:
+                        found[key].add(fields[9])
+    return found
+
+
+class Owners:
+    def __init__(self, aliases, proc=Path("/proc")):
+        self.aliases, self.proc = aliases, proc
+        self.host = (proc / "self/ns/net").stat().st_ino
+        self.namespaces = {}
+        self.refresh()
+
+    def pids(self, deadline):
+        with os.scandir(self.proc) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 4160 or time.monotonic() > deadline:
+                    raise TimeoutError
+                if entry.name.isdecimal():
+                    yield Path(entry.path)
+
+    def refresh(self):
+        deadline = time.monotonic() + 0.1
+        self.partial = False
+        self.namespaces = {}
+        try:
+            self.namespaces[self.host] = (self.proc / "self", local(self.proc / "self/net"))
+            for pid in self.pids(deadline):
+                try:
+                    ns = (pid / "ns/net").stat().st_ino
+                    if ns in self.namespaces or not CONTAINER.search(process(pid)[1]):
+                        continue
+                    if len(self.namespaces) >= 65:
+                        raise TimeoutError
+                    self.namespaces[ns] = (pid, local(pid / "net"))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    self.partial = True
+        except (OSError, ValueError, IndexError):
+            self.partial = True
+        self.addresses = set().union(*(ips for _, ips in self.namespaces.values()))
+
+    def resolve(self, keys, budget=0.075):
+        deadline = time.monotonic() + budget
+        matches = defaultdict(set)
+        socket_ids = {}
+        try:
+            for ns, (pid, ips) in self.namespaces.items():
+                subset = {k for k in keys if k[1] in ips}
+                if not subset:
+                    continue
+                if (pid / "ns/net").stat().st_ino != ns:
+                    raise ValueError("namespace changed")
+                for key, inodes in socket_rows(pid / "net", subset, deadline).items():
+                    for inode in inodes:
+                        matches[key].add(inode)
+                        socket_ids[inode] = ns
+            if not socket_ids:
+                return {}, False
+            labels = defaultdict(set)
+            partial = False
+            for pid in self.pids(deadline):
+                try:
+                    before = process(pid)
+                    with os.scandir(pid / "fd") as files:
+                        for i, fd in enumerate(files):
+                            if i >= 8192 or (i % 64 == 0 and time.monotonic() > deadline):
+                                raise TimeoutError
+                            try:
+                                target = os.readlink(fd.path)
+                            except FileNotFoundError:
+                                continue
+                            inode = target[8:-1]
+                            if not target.startswith("socket:[") or inode not in socket_ids:
+                                continue
+                            exe = (pid / "exe").stat()
+                            after = process(pid)
+                            if before != after or after[2] != socket_ids[inode] or os.readlink(fd.path) != target:
+                                labels[inode].add(UNKNOWN)
+                                continue
+                            labels[inode].add(identity(after[1], self.aliases, after[0], [exe.st_dev, exe.st_ino], after[2]))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    partial = True
+            result = {}
+            for key, inodes in matches.items():
+                inode = next(iter(inodes))
+                if len(inodes) == 1 and len(labels[inode]) == 1:
+                    result[key] = next(iter(labels[inode]))
+            return result, partial
+        except (OSError, ValueError, IndexError):
+            return {}, True

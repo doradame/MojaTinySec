@@ -1,0 +1,115 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import mojatinysec_fleet as fleet
+from mojatinysec_egress import baseline, wire
+from mojatinysec_egress.enrich import Dataset
+from mojatinysec_egress.store import Store
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.emit = Mock()
+        self.now = 1800000000
+        self.store = Store(self.root / "egress.db", self.emit)
+        self.study = self.now - 7*86400
+        self.name = "db.service"
+
+    def batch(self, stamp, port=443, count=2):
+        return wire.split([[self.name, "f"*16, "unit", "tcp", "192.0.2.1", port, "internet", stamp-32, stamp-8, count]],
+                          stamp-60, stamp, {})[0]
+
+    def ingest(self, stamp, **kwargs):
+        batch = self.batch(stamp, **kwargs)
+        self.assertEqual(self.store.accept("demo", batch, stamp), wire.digest(batch))
+        return wire.digest([self.name, "unit", "tcp", "192.0.2.1", kwargs.get("port", 443)])[:24]
+
+    def start(self, private=False):
+        with self.store.db() as db:
+            return baseline.learn(db, "demo", "alice", self.study, 7, "Europe/Rome", "Review database", [self.name]
+                                  if private else [], [], "")
+
+    def test_receipt_replay_restart_coverage_and_conflict(self):
+        original = self.batch(self.now)
+        self.ingest(self.now-180)
+        ack = self.store.accept("demo", original, self.now)
+        store = Store(self.store.path, self.emit)
+        self.assertEqual(store.accept("demo", original, self.now+1), ack)
+        original["rows"][0][-1] += 5
+        self.assertIsNone(store.accept("demo", original, self.now+2))
+        self.assertIsNone(store.accept("demo", {}, self.now))
+        with store.db(write=False) as db:
+            self.assertEqual(db.execute("SELECT SUM(count) FROM observations").fetchone()[0], 4)
+            q = store.coverage(db, "demo", self.now-240, self.now)
+            self.assertEqual((q["seconds"], q["gaps"], q["uncovered"]), (120, 1, 120))
+            self.assertEqual(store.coverage(db, "other", self.study, self.now)["state"], "unknown")
+
+    def decide(self, db, plan, key, revision=0, action="expected"):
+        changes = [{"proposal": {"plan": plan, "probe": "demo", "base": revision,
+                                 "choice": "ask", "evidence": key}, "action": action}]
+        return baseline.publish(db, "demo", "alice", self.now, revision, "Ticket 123", changes, plan)
+
+    def test_private_constraint_precedes_frequency_and_model(self):
+        plan = self.start(True)
+        for day in range(7):
+            key = self.ingest(self.study+day*86400+60)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM alerts WHERE kind='private_only'").fetchone()[0], 1)
+            self.assertEqual(baseline.active(db, "demo"), (0, {}))
+            with self.assertRaises(ValueError):
+                self.decide(db, plan, key)
+            self.assertEqual(self.decide(db, plan, key, action="reject"), 0)
+            self.assertEqual(baseline.active(db, "demo"), (0, {}))
+
+    def test_partial_approval_conflict_reputation_and_rollback(self):
+        plan = self.start()
+        key = self.ingest(self.study+600)
+        other = self.ingest(self.study+1200, port=444)
+        with self.store.db() as db:
+            self.assertEqual(self.decide(db, plan, key), 1)
+        with self.assertRaises(ValueError), self.store.db() as db:
+            self.decide(db, plan, other)
+        data = self.root / "prefix.json"
+        data.write_text(json.dumps({"source": "synthetic", "version": "2", "expires": self.now+86400,
+                                    "networks": [["192.0.2.0/24", "IT", 64500, "flagged"]]}))
+        self.store.data = Dataset(data)
+        self.ingest(self.now+60)
+        self.ingest(self.now+120, port=444)
+        with self.store.db() as db:
+            revision, rules = baseline.active(db, "demo")
+            self.assertEqual((revision, list(rules)), (1, [key]))
+            self.assertEqual(db.execute("SELECT count(*) FROM alerts WHERE kind='reputation'").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM alerts WHERE kind='new_destination'").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT conformance FROM observations WHERE key=? AND revision=1",
+                                        (key,)).fetchone()[0], "expected")
+            self.assertEqual(db.execute("SELECT conformance FROM observations WHERE key=? AND revision=1",
+                                        (other,)).fetchone()[0], "review")
+            self.assertEqual(baseline.publish(db, "demo", "bob", self.now+180, 1, "Restore", [], "", restore=0), 2)
+            self.assertEqual(baseline.active(db, "demo"), (2, {}))
+            self.assertEqual(baseline.active(db, "demo", 1)[1], rules)
+
+    def test_egress_sent_only_when_negotiated_and_fitting(self):
+        batch = self.batch(self.now)
+        file = self.root / "batch"
+        file.write_text("pending")
+        probe = fleet.Probe("https://example.org", "key", "observe", None, None, Mock(), report_egress=True)
+        base = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        reply = {"leases": [], "coordinator": fleet.identity(egress=True), "server_time": self.now}
+        with patch.object(fleet, "request", return_value=reply) as send, patch.object(wire, "read", return_value=(file, batch)):
+            probe.exchange(base, [])
+            self.assertNotIn("egress", send.call_args.args[2])
+            probe.exchange(base, [])
+            self.assertEqual(send.call_args.args[2]["egress"], batch)
+            self.assertTrue(file.exists())
+            with patch.object(fleet, "MAX_REQUEST", len(wire.encode(base))+4):
+                probe.exchange(base, [])
+                self.assertNotIn("egress", send.call_args.args[2])
+            reply["egress_ack"] = wire.digest(batch)
+            probe.exchange(base, [])
+            self.assertFalse(file.exists())

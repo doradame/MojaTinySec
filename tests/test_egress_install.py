@@ -1,0 +1,39 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class OptionalInstallation(unittest.TestCase):
+    def stage(self, dest, profile):
+        return subprocess.run(["sh", "examples/install-egress.sh", profile],
+                              env={"PATH": os.defpath, "DESTDIR": str(dest)}, capture_output=True, timeout=10, check=False)
+
+    def test_probe_has_no_coordinator_code_and_does_not_enable_collection(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            settings = root / "etc/mojatinysec/egress.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text('{"corporate":["192.0.2.0/24"]}')
+            modules = root / "usr/local/sbin/mojatinysec_egress"
+            for _ in range(2):
+                result = self.stage(root, "probe")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual({f.name for f in modules.iterdir()}, {"__init__.py", "wire.py", "collector.py", "owners.py"})
+                self.assertEqual(settings.read_text(), '{"corporate":["192.0.2.0/24"]}')
+                self.assertEqual((root / "var/lib/mojatinysec-egress").stat().st_mode & 0o777, 0o700)
+                unit = root / "etc/systemd/system/mojatinysec-egress.service"
+                self.assertIn(str(modules.relative_to(root).parent), unit.read_text())
+                self.assertFalse(any(f.is_symlink() for f in root.rglob("*")))
+
+    def test_coordinator_needs_no_privileged_unit_and_unknown_profiles_fail(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            self.assertNotEqual(self.stage(root, "unknown").returncode, 0)
+            self.assertEqual(list(root.iterdir()), [])
+            result = self.stage(root, "coordinator")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "usr/local/sbin/mojatinysec_egress/store.py").exists())
+            self.assertFalse((root / "etc").exists())
+            self.assertFalse((root / "var").exists())

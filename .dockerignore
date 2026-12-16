@@ -12,6 +12,8 @@
 !mojatinysec_console.py
 !mojatinysec_services.py
 !mojatinysec_inspector.py
+!mojatinysec_egress/
+!mojatinysec_egress/*.py
 !examples/
 !examples/fleet.Dockerfile
 !examples/fleet-sso/

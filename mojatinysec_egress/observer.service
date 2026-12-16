@@ -1,0 +1,36 @@
+[Unit]
+Description=MojaTinySec passive egress observer
+After=network.target
+ConditionPathExists=/etc/mojatinysec/egress.json
+
+[Service]
+ExecStart=/usr/bin/python3 -IB -c 'import sys; sys.path.insert(0, "/usr/local/sbin"); from mojatinysec_egress.collector import run; run()'
+Restart=on-failure
+RestartSec=60
+StateDirectory=mojatinysec-egress
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_NETLINK
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service capget capset
+SystemCallFilter=~@debug @mount @reboot @swap @module @raw-io
+MemoryMax=48M
+CPUQuota=10%
+TasksMax=1
+
+[Install]
+WantedBy=multi-user.target

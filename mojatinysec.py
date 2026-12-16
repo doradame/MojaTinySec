@@ -421,7 +421,7 @@ class Config:
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
         options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof "
-                           "report_local_bans watchdog_snapshot report_services")
+                           "report_local_bans watchdog_snapshot report_services report_egress")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
@@ -430,6 +430,9 @@ class Config:
             raise ValueError("fleet.report_local_bans must be boolean")
         self.fleet_reportedip = options.get("reportedip", False)
         self.fleet_report_services = options.get("report_services", False)
+        self.fleet_report_egress = options.get("report_egress", False)
+        if type(self.fleet_report_egress) is not bool:
+            raise ValueError("fleet.report_egress must be boolean")
         if type(self.fleet_report_services) is not bool:
             raise ValueError("fleet.report_services must be boolean")
         self.fleet_watchdog_snapshot = absolute(options["watchdog_snapshot"]) if "watchdog_snapshot" in options else None
@@ -3006,6 +3009,7 @@ class Runtime:
                                        budget=budget, vote_guard=self.fleet_vote_guard,
                                        watchdog_snapshot=self.config.fleet_watchdog_snapshot,
                                        report_services=self.config.fleet_report_services and not self.trial,
+                                       report_egress=self.config.fleet_report_egress and not self.trial,
                                        watchdog_actions=self.watchdog_grant_enabled())
         self.fleet_probe.set_vote_policy(bool(self.trial), self.config.fleet_rules)
         self.fleet_probe.start()
@@ -3181,6 +3185,7 @@ class Runtime:
             self.fleet_probe.http_guards = config.fleet_http_guards
             self.fleet_probe.watchdog_snapshot = config.fleet_watchdog_snapshot
             self.fleet_probe.report_services = config.fleet_report_services and not self.trial
+            self.fleet_probe.report_egress = config.fleet_report_egress and not self.trial
             self.fleet_probe.watchdog_actions = self.watchdog_grant_enabled()
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
             self.fleet_probe.set_vote_policy(bool(self.trial), config.fleet_rules)
@@ -3362,6 +3367,7 @@ class Runtime:
         if self.fleet_probe:
             self.fleet_probe.inventory = fleet_inventory(self.config)
             self.fleet_probe.report_services = self.config.fleet_report_services
+            self.fleet_probe.report_egress = self.config.fleet_report_egress
             self.fleet_probe.set_vote_policy(False, self.config.fleet_rules)
             self.fleet_probe.watchdog_actions = self.watchdog_grant_enabled()
         self.recent.clear()
