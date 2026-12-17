@@ -50,7 +50,7 @@ docker compose -f "$AGENT/compose.yml" up -d --build
 
 For a native coordinator set `FLEET_INSPECTOR_SOCKET` and `FLEET_INSPECTOR_CREDENTIAL` to the private socket and token file paths. Set `FLEET_WATCHDOG_VIEW` or use the existing `--watchdog-view` option. Give the agent read-only access to the view directory. The credential copy used by Fleet must be readable by the service with mode 0600. A native DynamicUser deployment needs appropriately provisioned persistent identities or managed credentials.
 
-Check the dashboard as the selected actor. Follow **Analyze** for the test probe. Select an existing case and expand the evidence. A shortened list, stale observation or changed baseline keeps a case open. With the default offline observer a question records evidence and reports that model analysis is unavailable. The agent's optional native local advisor adds interpretation. Schedule a ten-minute check, reload the page and verify the stored deadline. Cancel a separate pending check. Check an unauthorized identity independently. No dashboard refresh should schedule work.
+Check the dashboard as the selected actor. Follow **Analyze** for the test probe. Select an existing case and expand the evidence. A shortened list, stale observation or changed baseline keeps a case open. With the default offline observer a question records evidence and reports that model analysis is unavailable. A configured advisor can add interpretation. Schedule a ten-minute check, reload the page and verify the stored deadline. Cancel a separate pending check. Check an unauthorized identity independently. No dashboard refresh should schedule work.
 
 If the panel is unavailable, inspect the IPC directory traversal permissions, socket group, token copies, allowed users and agent process. If observations are stale, check the exported timestamp, the mounted directory and the actual probe's Watchdog timer. Look for `fleet_watchdog_view_unavailable` and `fleet_inspector_request`. Never paste conversation text, credentials or raw view files into a public report.
 
@@ -67,7 +67,7 @@ sudo install -m 0644 mojatinysec_egress/__init__.py mojatinysec_egress/wire.py \
 
 Append `"--egress-dir", "/views"` to the existing `mcp` argument array in the agent config. Add `FLEET_EGRESS_DIR=/views` to the private Fleet environment file. Use both overrides, `-f fleet.inspector.compose.yml -f fleet.egress.compose.yml`. Validate and recreate the affected services. The coordinator writes selected evidence beside `exposure.json` and removes expired snapshots there. Reserve this directory for these exports. In a native deployment substitute the actual shared directory in both arguments.
 
-The actor needs the probe in the outbound access map, the Fleet operator role and MojaAgent write permission on that probe to request analysis. A Basic login can only view authorized data. The bundled offline agent can collect exposure cases. Outbound proposals additionally need a configured local advisor. Use the native agent on the same host as a trusted loopback chat-completions server. An example configuration fragment follows.
+The actor needs the probe in the outbound access map, the Fleet operator role and MojaAgent write permission on that probe to request analysis. A Basic login can only view authorized data. The bundled offline agent can collect exposure cases. Outbound proposals additionally need an advisor. Choose an [approved LiteLLM gateway](#test-litellm-with-together-ai) or a native agent on the same host as a trusted loopback chat-completions server. An example configuration fragment follows.
 
 ```json
 {"model":{"host":"127.0.0.1","port":8080,"model":"your-local-model","tokens":512}}
@@ -76,6 +76,20 @@ The actor needs the probe in the outbound access map, the Fleet operator role an
 Verify the server's structured JSON support with synthetic data. A host loopback address is unreachable inside the offline Compose container. Preserve that isolation. Do not publish a model or Inspector listener to make the example work.
 
 The agent reads only an immutable evidence page over MCP. The case and job store is private to the agent. Fleet owns approval, the study and the versioned policy. Review the [wire contract](egress-contract.md) and [pilot checks](pilot-validation.md) before enabling real data.
+
+## Test LiteLLM with Together AI
+
+Use a MojaAgent build that provides `check-model`. Consult `docs/litellm.md` in that checkout. No changes to the probes or Fleet credentials are needed. The route from Inspector to [LiteLLM](https://docs.litellm.ai/docs/proxy/user_keys) uses HTTPS. A dedicated alias on that gateway can point to [Together AI](https://docs.litellm.ai/docs/providers/togetherai). Keep the provider key exclusively on the gateway. Give Inspector a narrowly scoped virtual key in a separate protected file.
+
+Use the agent's `examples/litellm-check.json` as a separate configuration. Preserve the active agent JSON. Configure the approved gateway hostname, port and model alias. For the standard Compose setup, follow the agent's Unix relay instructions first. The relay forwards TLS to that single gateway. Keep the agent's network disabled and the relay socket inside the existing private agent-config directory. From the directory containing the verified MojaAgent compose file run the synthetic check with the same project and environment as the pilot.
+
+```sh
+docker compose run --rm --no-deps inspector check-model --config /config/litellm-check.json
+```
+
+For native execution omit `relay_socket` and run `python3 -B -m mojaagent check-model --config /etc/mojaagent/litellm-check.json` under the service identity. Expect one exposure check and one outbound check. Both use synthetic data. Verify the route in the gateway and keep `allow_evidence` false for this test.
+
+Operational disclosure is a separate choice. Enabling the gateway for real cases can send IPs, ports, workload names, operator questions and incident details from every configured probe to the gateway and upstream provider. It includes automatic new-case assessments. Check routing, budgets, logs, retention and authorization first. A failed gateway check does not require changing monitoring or enforcement. To roll back, restore the previous agent configuration and verify the evidence timeline, then retire only the dedicated relay and key.
 
 ## Roll back
 

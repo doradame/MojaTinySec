@@ -11,7 +11,7 @@ Work in the operator's language. Establish the target host, current role, decisi
 | Detect unexpected listeners or stressed systems | Watchdog and optionally Pulse | Two consecutive observer samples, explicit Docker coverage and known backup activity |
 | Explain an exposure or schedule a recheck | [Inspector](inspector.md) with an exposure view and separate private store | Open a scoped case, check evidence, refresh the page, verify deadline, deny a second unauthorized actor |
 | Learn what leaves the server | [Outbound observation](egress.md) on one host, private Fleet history and actor map | Controlled flows, coverage and gaps, queue acknowledgement, no change to ingress |
-| Ask Inspector to propose outbound expectations | Add the extended MCP reader and trusted local model | Review a cited proposal, change one item as an authorized operator, verify revision and rollback |
+| Ask Inspector to propose outbound expectations | Add the extended MCP reader and approved advisor | Review a cited proposal, change one item as an authorized operator, verify revision and rollback |
 | Centralize audit events | [Graylog](graylog.md) and optionally existing Wazuh collection | Correlated probe and coordinator records, no duplicate automatic response |
 
 These roles can coexist. An operator who only asks for resource visibility does not need a model, outbound collection or control over firewall actions. Explain the cost and privacy implications of any optional addition.

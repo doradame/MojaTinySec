@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia and Resend.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
 ---
 
 # Install MojaTinySec
@@ -27,6 +27,7 @@ For a broad request such as “set this up for me” or “what is protecting th
 | Protect one site or mail port | Inventory and validate the specific ingress path below. Include only the selected feeds and log sources. |
 | See which VPS, ports and certificates are protected | [Review service coverage](references/coverage.md). Show the local preview before opting into Fleet reporting. |
 | Ask about an incident or schedule a follow-up | [MojaAgent Inspector](references/inspector.md). Check access, data freshness and evidence before interpretation. |
+| Test Together AI or a private model via LiteLLM | [Check the gateway](references/inspector.md#test-a-litellm-route) with synthetic data before discussing access to operational evidence. |
 | Learn outbound behavior or explain a destination | [Egress Watchdog](references/egress.md). Verify support, data quality and the operator's scope before interpreting a connection or reviewing a proposal. |
 | Identify short TCP or UDP flows | [Check short flow support](references/egress.md#short-tcp-and-udp-flows). Measure unknown owners before offering the optional per-host kernel observer. |
 | Remember a task without monitoring a server | Use the [standalone reminder profile](references/inspector.md#standalone-reminders). It runs independently of Fleet. |
