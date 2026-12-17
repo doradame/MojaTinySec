@@ -11,7 +11,7 @@ import unittest
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 import mojatinysec as sec
@@ -65,6 +65,38 @@ class InspectorTests(unittest.TestCase):
         self.client.trusted = False
         with patch.object(self.client, "call", return_value=detail):
             self.assertNotIn("/admin/inspector", self.client.panel("alice", self.options, self.now))
+
+    def test_signed_inputs_and_idempotent_replays(self):
+        server = Mock()
+        self.client.call = Mock()
+
+        def submit(kind="messages", lang="it", key="c"*32, **kwargs):
+            fields = {"probe": "demo", "case": self.case, "lang": lang, "key": key, "kind": kind,
+                      "job": "d"*24 if kind == "cancel" else "", "expires": str(self.now+600)}
+            fields["sig"] = console.Actions.signature(self.client.key, "alice", fields)
+            return self.client.submit(server, "alice", urlencode(fields | kwargs), self.now)
+
+        for text in ("", " ", "a"*601, "test\nagent", "Check again in 10081 minutes", "Ricontrolla tra 0 minuti"):
+            with self.assertRaises(ValueError):
+                submit(text=text)
+        for minutes in ("0", "10081", "1.5", "-1", "9"*600):
+            with self.assertRaises(ValueError):
+                submit("reviews", minutes=minutes)
+        with self.assertRaises(ValueError):
+            submit(lang="fr", text="test")
+        self.client.call.assert_not_called()
+        self.assertEqual(submit(text="test"), submit(text="test"))
+        with self.assertRaises(ValueError):
+            submit(text="changed")
+        self.client.call.assert_called_once()
+        server.emit.assert_called_once()
+        submit("reviews", key="b"*32, minutes="10080")
+        self.assertEqual(self.client.call.call_args.args[3]["seconds"], 604800)
+        self.client.call.side_effect = [OSError, {}]
+        with self.assertRaises(OSError):
+            submit("cancel", key="e"*32)
+        self.assertEqual(submit("cancel", key="e"*32), submit("cancel", key="e"*32))
+        self.assertEqual(server.emit.call_count, 3)
 
     @staticmethod
     def form(page, kind):

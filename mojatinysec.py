@@ -5702,7 +5702,7 @@ def main():
     status_formats = status_cmd.add_mutually_exclusive_group()
     status_formats.add_argument("--full", action="store_true", help="dump the full nftables table")
     status_formats.add_argument("--json", action="store_true", help="emit status as JSON")
-    commands.add_parser("clear", help="remove only MojaTinySec's table after stopping the service")
+    commands.add_parser("clear", help="remove the ingress table, saved bans and cached Fleet leases after stopping the service")
     unban = commands.add_parser("unban", help="remove a temporary ban")
     unban.add_argument("ip")
     unban.add_argument("--trial", action="store_true", help="remove a ban generated during a trial")
@@ -5870,6 +5870,7 @@ def main():
                     nft("delete", "table", *TABLE.split())
                     audit.emit("firewall_cleared")
                 update_saved_bans(lambda store: store.clear())
+                save_fleet_leases(None, None, audit)
             return 0
         if args.command == "unban":
             ip = address(args.ip)

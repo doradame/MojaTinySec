@@ -1,4 +1,5 @@
 import ipaddress
+import os
 import socket
 import struct
 import tempfile
@@ -33,6 +34,60 @@ class CollectorTests(unittest.TestCase):
         self.window = collector.Window(self.now, [])
         self.local = "10.1.1.3"
         self.key = ("tcp", self.local, 34500, "192.0.2.3", 443)
+
+    def test_acknowledgements_are_separate_and_only_prune_exact_batches(self):
+        ack = self.root / "ack"
+        ack.mkdir()
+        (self.root / ".writing").mkdir()
+        for i in range(2*wire.MAX_FILES+1):
+            (self.root / f"junk-{i}").touch()
+        with patch.object(wire, "ACK_DIR", ack), patch.dict(os.environ, MTS_EGRESS_ACK="1"):
+            wire.publish(self.root, self.window.batches(self.now+60), self.now+60)
+            first, _ = wire.read(self.now+60, self.root)
+            wire.acknowledge(first)
+            self.assertTrue(first.exists())
+            self.assertEqual(wire.read(self.now+60, self.root), (None, None))
+            self.assertEqual(wire.publish(self.root, self.window.batches(self.now+61), self.now+61), 0)
+            self.assertFalse(first.exists())
+            second, _ = wire.read(self.now+61, self.root)
+            (ack / "received").write_text("../unexpected")
+            self.assertEqual(wire.receipts(), set())
+            (ack / "received").unlink()
+            (ack / "received").symlink_to(second)
+            wire.publish(self.root, self.window.batches(self.now+62), self.now+62)
+            self.assertTrue(second.is_file())
+            self.assertEqual(len(wire.pending(self.root)), 2)
+
+    def test_secure_file_and_durable_queue_publish(self):
+        from mojatinysec_egress.enrich import Dataset
+
+        path = self.root / "data"
+        path.write_text("[]")
+        with self.assertRaises(ValueError):
+            Dataset(path)
+        with self.assertRaises(ValueError):
+            wire.read_file(path, 1)
+        with self.assertRaises(ValueError):
+            wire.read_file(path, 2, owners=(-1,))
+        pointer = self.root / "link"
+        pointer.symlink_to(path)
+        with self.assertRaises(OSError):
+            Dataset(pointer)
+        path.chmod(0o666)
+        with self.assertRaises(ValueError):
+            wire.read_file(path, 2)
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(ValueError):
+            Dataset(path)
+        with patch.object(os, "fsync", side_effect=OSError):
+            with self.assertRaises(OSError):
+                wire.publish(self.root, self.window.batches(self.now+60), self.now+60)
+        self.assertEqual(wire.pending(self.root), [])
+        self.assertFalse(list(self.root.glob(".writing-*")))
+        with patch.object(os, "fsync") as sync:
+            wire.publish(self.root, self.window.batches(self.now+60), self.now+60)
+            self.assertEqual(sync.call_count, 2)
 
     def test_ingress_and_midstream_are_excluded(self):
         packets = (message("192.0.2.2", self.local) + message(self.local, "192.0.2.2", state=3)

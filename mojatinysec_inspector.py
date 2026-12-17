@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Optional server-side Inspector panel. No model or credential in the browser."""
 
+import hashlib
 import hmac
 import http.client
 import json
@@ -8,7 +9,7 @@ import re
 import secrets
 import socket
 from datetime import datetime
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qsl, urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -34,6 +35,7 @@ class Client:
         self.trusted, self.basic = trusted, basic
         self.key = secrets.token_bytes(32)
         self.slots = BoundedSemaphore(2)
+        self.lock, self.used = Lock(), {}
 
     def call(self, actor, method, route, fields=None):
         if not self.slots.acquire(False):
@@ -234,21 +236,47 @@ class Client:
                 or not now <= int(fields["expires"]) <= now + 600):
             raise ValueError
         case, probe, kind = fields["case"], fields["probe"], fields["kind"]
-        if not ID.fullmatch(case) or not NAME.fullmatch(probe):
+        if (not ID.fullmatch(case) or not NAME.fullmatch(probe) or fields["lang"] not in ("it", "en")
+                or len(text) > 600 or not text.isprintable()):
             raise ValueError
-        if kind == "cancel" and ID.fullmatch(fields["job"]):
-            self.call(actor, "DELETE", "reviews/" + fields["job"])
-        elif kind in ("messages", "reviews"):
-            if kind == "messages" and (match := re.fullmatch(
-                    r"(?:ricontrolla (?:tra|fra)|(?:check again|recheck) in) ([1-9][0-9]{0,4}) (?:minut[io]|minutes?)[.!]?",
-                    text.strip(), re.IGNORECASE)):
+        text = text.strip()
+        if kind == "messages" and text and not minutes:
+            match = re.fullmatch(
+                r"(?:ricontrolla (?:tra|fra)|(?:check again|recheck) in) ([0-9]+) (?:minut[io]|minutes?)[.!]?",
+                text, re.IGNORECASE)
+            if match:
                 kind, minutes = "reviews", match[1]
-            delay = int(minutes) * 60 if kind == "reviews" else 0
-            if delay and not text:
-                text = "Ricontrolla" if fields["lang"] == "it" else "Review"
-            self.call(actor, "POST", f"cases/{case}/{kind}",
-                      {"key": fields["key"], "language": fields["lang"], "seconds": delay, "text": text})
-        else:
+        elif not (kind == "reviews" or kind == "cancel" and ID.fullmatch(fields["job"]) and not minutes and not text):
             raise ValueError
+        delay = 0
+        if kind == "reviews":
+            if not re.fullmatch("[1-9][0-9]{0,4}", minutes) or int(minutes) > 10080:
+                raise ValueError
+            delay = int(minutes)*60
+            text = text or ("Ricontrolla" if fields["lang"] == "it" else "Review")
+        redirect = "/?" + urlencode({"view": "inspector", "lang": fields["lang"], "probe": probe, "case": case})
+        key = fields["key"]
+        payload = {"key": key, "language": fields["lang"], "seconds": delay, "text": text}
+        fingerprint = hashlib.sha256(json.dumps([sig, payload]).encode()).digest()
+        with self.lock:
+            self.used = {k: v for k, v in self.used.items() if v[0] >= now}
+            if key in self.used:
+                if self.used[key][1] == fingerprint:
+                    return redirect
+                raise ValueError
+            if len(self.used) >= 2048:
+                raise ValueError
+            self.used[key] = (int(fields["expires"]), None)
+        try:
+            if kind == "cancel":
+                self.call(actor, "DELETE", "reviews/" + fields["job"])
+            else:
+                self.call(actor, "POST", f"cases/{case}/{kind}", payload)
+        except Exception:
+            with self.lock:
+                self.used.pop(key, None)
+            raise
+        with self.lock:
+            self.used[key] = (int(fields["expires"]), fingerprint)
         server.emit("fleet_inspector_request", actor=actor, operation=kind, case=case, probe=probe)
-        return "/?" + urlencode({"view": "inspector", "lang": fields["lang"], "probe": probe, "case": case})
+        return redirect

@@ -137,14 +137,16 @@ VERSION = build_version()
 
 
 def identity(*, egress=False):
-    return {"version": VERSION, "protocol": PROTOCOL, "capabilities": [*CAPABILITIES, *([EGRESS] if egress else [])]}
+    # Protocol 1 peers in the field reject more than 16 advertised features.
+    caps = [*CAPABILITIES, *([EGRESS] if egress else [])]
+    return {"version": VERSION, "protocol": PROTOCOL, "capabilities": caps[:16]}
 
 
 def peer_identity(raw):
     if (not isinstance(raw, dict) or set(raw) != {"version", "protocol", "capabilities"}
             or not isinstance(raw["version"], str) or not VERSION_PATTERN.fullmatch(raw["version"])
             or type(raw["protocol"]) is not int or not 1 <= raw["protocol"] <= 999
-            or not isinstance(raw["capabilities"], list) or len(raw["capabilities"]) > 16
+            or not isinstance(raw["capabilities"], list) or len(raw["capabilities"]) > 64
             or any(not isinstance(value, str) or not CAPABILITY.fullmatch(value) for value in raw["capabilities"])):
         raise ValueError("invalid Fleet Guard peer identity")
     return raw
@@ -1956,8 +1958,8 @@ class Probe:
             self.services_ack = response["services_ack"]
         if outbox and "egress" in extensions and response.get("egress_ack") == wire.digest(extensions["egress"]):
             try:
-                outbox.unlink(missing_ok=True)
-            except OSError:
+                wire.acknowledge(outbox)
+            except (OSError, ValueError):
                 if time.monotonic() >= self.egress_warn_at:
                     self.egress_warn_at = time.monotonic() + 300
                     self.audit.emit("egress_ack_failed", 4)

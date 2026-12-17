@@ -18,6 +18,8 @@ CONTAINER = re.compile(r"(?:docker-|/docker/)([0-9a-f]{64})(?:\.scope)?(?:/|$)")
 
 
 def config(settings):
+    if not isinstance(settings, dict):
+        raise ValueError("invalid Egress settings")
     aliases = settings.get("containers", {})
     nets = settings.get("corporate", [])
     if (set(settings) - {"containers", "corporate"} or not isinstance(nets, list) or len(nets) > 64

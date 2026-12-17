@@ -43,16 +43,34 @@ if [ "$profile" != coordinator ]; then
         echo "Existing short.conf preserved. Rebuild and stage the matching object with --short before restart."
     fi
     queue="$root/var/lib/mojatinysec-egress"
+    if [ -L "$queue" ]; then echo "refusing symlinked queue" >&2; exit 1; fi
     if [ ! -d "$queue" ]; then install -d -m 0700 "$queue"; fi
+    main="$units/mojatinysec.service.d/egress-queue.conf"
     if [ "$profile" = probe-isolated ]; then
+        chmod 0750 "$queue"
+        if [ -z "$root" ] || [ "$root" = / ]; then chown root:mojatinysec-engine "$queue"; fi
+        if [ -f "$main" ] && cmp -s "$main" examples/systemd/mojatinysec-egress-queue.conf; then rm "$main"; fi
         for service in engine egress services; do
             folder="$units/mojatinysec-$service.service.d"
             install -d -m 0755 "$folder"
             install -m 0644 "examples/systemd/isolated-$service.conf" "$folder/egress-reporting.conf"
         done
+    else
+        chmod 0700 "$queue"
+        if [ -z "$root" ] || [ "$root" = / ]; then chown root:root "$queue"; fi
+        for service in engine egress services; do
+            drop="$units/mojatinysec-$service.service.d/egress-reporting.conf"
+            if [ ! -f "$drop" ]; then continue; fi
+            if cmp -s "$drop" "examples/systemd/isolated-$service.conf" ||
+                { [ "$service" = engine ] && cmp -s "$drop" examples/systemd/mojatinysec-egress-queue.conf; } ||
+                { [ "$service" = egress ] && [ "$(cat "$drop")" = "$(printf '[Service]\nGroup=mojatinysec-engine\nStateDirectoryMode=0770')" ]; }; then
+                rm "$drop"
+            else
+                echo "Review custom override $drop before restarting." >&2
+            fi
+        done
+        install -D -m 0644 examples/systemd/mojatinysec-egress-queue.conf "$main"
     fi
-    install -d -m 0755 "$units/mojatinysec.service.d"
     install -m 0644 mojatinysec_egress/observer.service "$units/mojatinysec-egress.service"
-    install -m 0644 examples/systemd/mojatinysec-egress-queue.conf "$units/mojatinysec.service.d/egress-queue.conf"
 fi
 echo "Egress files installed for $profile. JSON and running services unchanged."

@@ -4,10 +4,9 @@
 import ipaddress
 import json
 import re
-from pathlib import Path
 
 from .baseline import note, require
-from .wire import number
+from .wire import number, read_file
 
 
 class Dataset:
@@ -18,14 +17,16 @@ class Dataset:
         self.expires = 0
         if not path:
             return
-        with Path(path).open("rb") as f:
-            data = json.loads(f.read(4*1024*1024+1))
-        require(set(data) == {"source", "version", "expires", "networks"} and len(data["networks"]) <= 32768)
+        data = json.loads(read_file(path, 4*1024*1024))
+        require(isinstance(data, dict) and set(data) == {"source", "version", "expires", "networks"}
+                and isinstance(data["networks"], list) and len(data["networks"]) <= 32768)
         self.source = note(data["source"], 100)
         self.version = note(data["version"], 48)
         self.expires = data["expires"]
         require(number(self.expires, 1, 2**40))
-        for cidr, country, asn, risk in data["networks"]:
+        for row in data["networks"]:
+            require(isinstance(row, list) and len(row) == 4 and isinstance(row[0], str) and isinstance(row[1], str))
+            cidr, country, asn, risk = row
             net = ipaddress.ip_network(cidr)
             require(re.fullmatch(r"[A-Z]{2}|-", country) and number(asn, 0, 4294967295)
                     and risk in ("flagged", "unlisted", "unknown"))

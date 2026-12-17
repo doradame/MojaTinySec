@@ -93,6 +93,26 @@ class ResponsePolicyTests(unittest.TestCase):
         policy = dict(self.config["watchdog_response"], snapshot=str(snapshot))
         return sec.Config(raw=dict(self.config, watchdog_response=policy)).watchdog_response
 
+    def test_timing_never_extends_a_hold_or_charges_for_expiry_before_submission(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            policy = self.evidence(folder)
+            nft = Mock()
+            gate = response.LocalGate(folder / "receipt", nft, lambda _: {sec.address("192.0.2.10")})
+            now = int(time.time()) + .75
+
+            def hold():
+                return gate.hold(policy, "dev-app", policy.revision, 5, "1"*32, mode="enforce", trial=False)
+
+            with patch.object(time, "time", return_value=now), patch.object(time, "monotonic_ns", side_effect=[0, 4_900_000_000]):
+                with self.assertRaisesRegex(ValueError, "expires before"):
+                    hold()
+            nft.assert_not_called()
+            self.assertIsNone(gate.load())
+            with patch.object(time, "time", return_value=now), patch.object(time, "monotonic_ns", side_effect=[0, 50_000_000, 55_000_000]):
+                self.assertEqual(hold()["expires_at"], int(now)+6)
+            self.assertIn("timeout 4950ms", nft.call_args_list[0].kwargs["script"])
+
     def test_local_hold_is_idempotent_and_cancellation_removes_only_its_table(self):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)

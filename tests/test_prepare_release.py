@@ -166,6 +166,8 @@ class PrepareReleaseTests(unittest.TestCase):
             self.assertEqual((report["state"], report["files_checked"]), ("verified", 2))
             self.assertEqual(report["issues"], {})
 
+            (executable.parent / "mojatinysec_egress").mkdir()
+            self.assertIn("egress", verify_installed()["optional_unverified"])
             timer.chmod(0o755)
             self.assertEqual(verify_installed()["issues"], {str(timer): ["mode differs"]})
             timer.chmod(0o644)

@@ -114,6 +114,13 @@ def host_file_issues(files):
     return issues
 
 
+def optional_components():
+    if any(os.path.lexists(p) for p in (INSTALLED_COMMAND.parent / "mojatinysec_egress",
+                                       Path("/etc/systemd/system/mojatinysec-egress.service"))):
+        return {"egress": "outside host receipt, verify and stage separately from matching source"}
+    return {}
+
+
 def verify_installed():
     require_root("--verify-installed")
     with install_lock(exclusive=False):
@@ -126,11 +133,11 @@ def verify_installed():
             raise ValueError("invalid installed release record")
         identity = {key: receipt[key] for key in ("tag", "commit", "build")}
         if "files" not in receipt:
-            return {"release": identity, "state": "unverified", "files_checked": 0,
+            return {"release": identity, "optional_unverified": optional_components(), "state": "unverified", "files_checked": 0,
                     "issues": {"installation": ["the release record predates host file verification"]}}
         files = receipt["files"]
         issues = host_file_issues(files)
-        return {"release": identity, "state": "changed" if issues else "verified",
+        return {"release": identity, "optional_unverified": optional_components(), "state": "changed" if issues else "verified",
                 "files_checked": len(files), "issues": issues}
 
 
@@ -352,6 +359,8 @@ def main():
             report = verify_installed()
             print(json.dumps(report, indent=2))
             return int(report["state"] != "verified")
+        if args.install and optional_components():
+            print("Warning: Egress is installed separately. Verify its files and rebuild any short flow object.", file=sys.stderr)
         print(install_release(args) if args.install else prepare(args))
     except KeyboardInterrupt:
         parser.exit(130, "Release operation interrupted.\n")

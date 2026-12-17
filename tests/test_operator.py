@@ -41,6 +41,26 @@ class OperatorTests(unittest.TestCase):
         self.addCleanup(lambda: [follower.close() for follower in runtime.followers])
         return runtime
 
+    def test_clear_forgets_cached_leases_even_if_kernel_table_is_gone(self):
+        saved = self.root / "fleet-leases.json"
+        saved.write_text("{}")
+        with (patch("sys.argv", ["mojatinysec", "-c", str(self.installed), "clear"]),
+              patch.object(mojatinysec, "firewall_exists", return_value=False),
+              patch.object(mojatinysec, "update_saved_bans")):
+            self.assertEqual(mojatinysec.main(), 0)
+        self.assertFalse(saved.exists())
+
+    def test_fleet_capabilities_allow_future_peers_but_stay_within_old_limit(self):
+        fleet = mojatinysec.fleet
+        identity = fleet.identity(egress=True)
+        self.assertLessEqual(len(fleet.CAPABILITIES)+1, 16)
+        self.assertIn(fleet.EGRESS, identity["capabilities"])
+        identity["capabilities"] = [f"feature-{n}" for n in range(64)]
+        self.assertEqual(fleet.peer_identity(identity), identity)
+        identity["capabilities"].append("overflow")
+        with self.assertRaises(ValueError):
+            fleet.peer_identity(identity)
+
     def test_preview_replays_one_snapshot_for_both_configs(self):
         now = time.time()
         base = {"ts": now - 1, "ip": "192.0.2.4", "peer_ip": "192.0.2.4",

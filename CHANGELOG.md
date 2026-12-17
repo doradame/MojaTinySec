@@ -5,6 +5,9 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## Unreleased
 
 ### Fixed
+- Separate isolated Egress receipts from the producer queue. Bound reads of local inputs and reject unsafe file types, permissions and ownership.
+- Validate Inspector submissions and suppress form replay. Respect the remaining approval time for Watchdog holds and clear cached Fleet leases on ingress cleanup.
+- Report optional components outside core release verification and make the sample Fleet TLS settings explicit.
 - Accept a bare dashboard URL on Python 3.10 while retaining strict query validation.
 - Keep newly observed, confirmed exposures visible when many expected services disappear. Preserve previous Shadow reviews across incomplete observations.
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.

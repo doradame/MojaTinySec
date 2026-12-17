@@ -13,7 +13,6 @@ import struct
 import time
 from collections import Counter
 from contextlib import ExitStack
-from pathlib import Path
 
 from . import wire
 from .owners import UNKNOWN, Owners, config
@@ -194,7 +193,7 @@ def flush(pending, owners, window, short=None):
 
 def run():
     os.umask(0o077)
-    aliases, corporate = config(json.loads(Path("/etc/mojatinysec/egress.json").read_bytes()))
+    aliases, corporate = config(json.loads(wire.read_file("/etc/mojatinysec/egress.json", 65536, owners=(0,))))
     with ExitStack() as stack:
         short = ShortFlows(stack)
         sock = stack.enter_context(subscribe())
@@ -229,7 +228,16 @@ def run():
                     raise RuntimeError("Egress clock discontinuity")
                 short.report(window)
                 batches = window.batches(now)
-                removed = wire.publish(wire.OUTBOX, batches, now)
+                try:
+                    removed = wire.publish(wire.OUTBOX, batches, now)
+                except (OSError, ValueError):
+                    if last_issue != ("queue",) or current >= warn_at:
+                        print('{"event":"egress_incomplete","issues":["queue"]}', flush=True)
+                        warn_at = current+900
+                    last_issue = ("queue",)
+                    window = Window(now, corporate)
+                    start = current
+                    continue
                 issues = tuple(k for k in ("lost", "excluded", "partial") if window.quality[k])
                 if removed:
                     issues += ("evicted",)

@@ -22,7 +22,7 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec confirm` | Save an active trial candidate as the installed policy. |
 | `mojatinysec rollback` | End an active trial and restore the previous policy immediately. |
 | `mojatinysec unban IP` | Remove a temporary IPv4 ban or the IPv6 `/64` ban containing the address. Clears the saved ban and its decision cooldown. Use `--trial` for the trial set. |
-| `mojatinysec clear` | Remove MojaTinySec's table after stopping the service. |
+| `mojatinysec clear` | After stopping the service, remove the managed ingress table, saved bans and cached Fleet leases. Live leases may return on sync. Separate Watchdog holds have their own expiry and cancellation. |
 
 ## Guided setup
 

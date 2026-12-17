@@ -4,6 +4,7 @@
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -241,10 +242,15 @@ def public_source(value, target, exemptions):
     return str(ip)
 
 
-def hold_rules(target, seconds, exemptions=(), source_ip=None):
+def hold_rules(target, seconds, exemptions=(), source_ip=None, *, remaining_ms=None):
     """Build the dedicated one-hold transaction used by the local gate."""
     if type(seconds) is not int or not 1 <= seconds <= MAX_DURATION:
         raise ValueError("invalid ingress hold duration")
+    timeout = f"{seconds}s"
+    if remaining_ms is not None:
+        if type(remaining_ms) is not int or not 1 <= remaining_ms <= 1000*seconds:
+            raise ValueError("invalid ingress hold timeout")
+        timeout = f"{remaining_ms}ms"
     family = "ip" if ipaddress.ip_address(target.address).version == 4 else "ip6"
     scope = f"ct state new iifname {json.dumps(target.interface)}"
     transport = f"meta l4proto {target.protocol}"
@@ -276,7 +282,7 @@ def hold_rules(target, seconds, exemptions=(), source_ip=None):
         f"add table {table}\n"
         f"add chain {table} ingress {{ type filter hook {hook} priority -11; policy accept; }}\n"
         f"add set {table} held {{ type {set_type}; flags timeout; size 1; }}\n"
-        f"add element {table} held {{ {element} timeout {seconds}s }}\n"
+        f"add element {table} held {{ {element} timeout {timeout} }}\n"
         f"{exempt_rule}"
         f"add rule {table} ingress {scope} counter drop\n"
     )
@@ -413,7 +419,7 @@ class LocalGate:
             raise ValueError("verified Publish Lock already protects this ingress path")
 
         now, start = time.time(), time.monotonic_ns()
-        expiry = approval["expires_at"] if approval is not None else int(now) + seconds
+        expiry = approval["expires_at"] if approval is not None else math.ceil(now) + seconds
         usable = min(seconds, expiry - now)
         if usable < 1:
             raise ValueError("watchdog action expires before enforcement")
@@ -425,8 +431,18 @@ class LocalGate:
                    "authority": authority, "source_ip": source_ip,
                    "remote_issued": approval["issued_at"] if approval is not None else previous["remote_issued"] if previous else 0}
         watchdog.write_document(self.path, receipt)
-        remaining = (receipt["deadline_ns"] - time.monotonic_ns()) // watchdog.SECOND_NS
-        self.nft("-f", "-", script=hold_rules(target, remaining, policy.exemptions[name], source_ip), timeout=5)
+        remaining = (receipt["deadline_ns"] - time.monotonic_ns()) // 1_000_000
+        if approval is not None:
+            remaining = min(remaining, int((expiry-time.time())*1000))
+        if remaining < 1000:
+            # No kernel transaction has started. Restore the prior replay and cooldown state.
+            if previous is None:
+                self.path.unlink()
+            else:
+                watchdog.write_document(self.path, previous)
+            raise ValueError("watchdog action expires before enforcement")
+        script = hold_rules(target, seconds, policy.exemptions[name], source_ip, remaining_ms=remaining)
+        self.nft("-f", "-", script=script, timeout=5)
         self.kernel_element(source_ip or target.port)
         receipt["state"] = "applied"
         watchdog.write_document(self.path, receipt)

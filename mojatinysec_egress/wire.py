@@ -66,50 +66,124 @@ def validate(batch, now):
     return batch
 
 
+def read_file(path, limit, *, directory=None, owners=None, forbidden=0o022):
+    allowed = (0, os.geteuid()) if owners is None else owners
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in allowed
+                or info.st_mode & forbidden or info.st_size > limit):
+            raise ValueError("unsafe Egress file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit+1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise ValueError("oversized Egress file")
+    return data
+
+
+BATCH = re.compile(r"[0-9]{12}-[0-9a-f]{24}-[0-7][.]json")
+ACK_DIR = Path("/run/mojatinysec-egress-ack")
+
+
+def atomic(folder, name, data, *, shared):
+    directory = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        temporary = ".writing-" + secrets.token_hex(16)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(temporary, flags, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                if shared:
+                    os.fchmod(fd, 0o640)
+                os.fsync(fd)
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        except OSError:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(directory)
+
+
+def receipts():
+    # The worker may acknowledge existing batch names only. Never resolve a
+    # pathname supplied by it or let a damaged receipt stop the producer.
+    if os.getenv("MTS_EGRESS_ACK") != "1":
+        return set()
+    try:
+        fd = os.open(ACK_DIR, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            raw = read_file("received", MAX_FILES*48, directory=fd,
+                            owners=(os.fstat(fd).st_uid,), forbidden=0o027)
+        finally:
+            os.close(fd)
+        names = raw.decode("ascii").splitlines()
+        if len(names) <= MAX_FILES and all(BATCH.fullmatch(name) for name in names):
+            return set(names)
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def acknowledge(path):
+    if os.getenv("MTS_EGRESS_ACK") != "1":
+        path.unlink(missing_ok=True)
+        return
+    names = receipts().intersection(p.name for p in pending(path.parent))
+    names.add(path.name)
+    atomic(ACK_DIR, "received", "\n".join(sorted(names)[-MAX_FILES:]).encode(), shared=True)
+
+
 def pending(folder):
     files = []
     with os.scandir(folder) as entries:
         for index, item in enumerate(entries):
-            if index >= 2*MAX_FILES:
+            if index >= 4096:
                 raise ValueError("unexpected egress directory size")
-            if re.fullmatch(r"[0-9]{12}-[0-9a-f]{24}-[0-7][.]json", item.name) and item.is_file(follow_symlinks=False):
+            if BATCH.fullmatch(item.name) and item.is_file(follow_symlinks=False):
                 files.append(folder / item.name)
     return sorted(files)
 
 
 def publish(folder, batches, now, limit=MAX_FILES):
-    files = pending(folder)
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022 or info.st_uid != os.geteuid():
+        raise ValueError("unsafe Egress outbox")
+    acknowledged = receipts()
+    files = []
+    for path in pending(folder):
+        if path.name in acknowledged:
+            path.unlink(missing_ok=True)
+        else:
+            files.append(path)
     removed = 0
-    while files and (len(files)+len(batches) > limit or int(files[0].name[:12]) < now - MAX_AGE):
-        files.pop(0).unlink(missing_ok=True)
+    for path in files:
+        if len(files)-removed+len(batches) <= limit and int(path.name[:12]) >= now - MAX_AGE:
+            break
+        path.unlink(missing_ok=True)
         removed += 1
     for b in batches:
         b["quality"]["evicted"] = removed
-        target = folder / f'{b["end"]:012d}-{b["window"]}-{b["part"]}.json'
         data = encode(validate(b, now))
-        tmp = folder / ".writing"
-        tmp.unlink(missing_ok=True)
-        with tmp.open("xb") as stream:
-            stream.write(data)
-            if os.getegid() and folder.stat().st_gid == os.getegid():
-                os.fchmod(stream.fileno(), 0o640)
-        tmp.replace(target)
+        name = f'{b["end"]:012d}-{b["window"]}-{b["part"]}.json'
+        atomic(folder, name, data, shared=bool(os.getegid() and info.st_gid == os.getegid()))
     return removed
 
 
 def read(now, folder=OUTBOX):
-    # Keep one scan bounded even when older entries have been damaged.
+    acknowledged = receipts()
     for path in pending(folder)[:MAX_FILES]:
-        if int(path.name[:12]) < now - MAX_AGE:
+        if path.name in acknowledged or int(path.name[:12]) < now - MAX_AGE:
             continue
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
-                        or info.st_mode & 0o022 or info.st_size > MAX_BYTES):
-                    raise ValueError("unsafe egress file")
-                return path, validate(json.load(stream), now)
+            return path, validate(json.loads(read_file(path, MAX_BYTES)), now)
         except (ValueError, RecursionError, OSError):
             continue
     return None, None

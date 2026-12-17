@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import diagnostics
 from .owners import UNKNOWN
-from .wire import digest
+from .wire import digest, read_file
 
 SECOND = 1_000_000_000
 MAX_AGE = SECOND
@@ -26,9 +26,10 @@ def api(lib, name, result, *args):
 
 def attach(stack: ExitStack):
     # Require libbpf 1.x and FD-scoped links. No pins, legacy attach or shell commands.
+    data = read_file(OBJECT, 1024*1024, owners=(0,))
     lib = c.CDLL("libbpf.so.1", use_errno=True)
     ptr, string, integer = c.c_void_p, c.c_char_p, c.c_int
-    obj = api(lib, "bpf_object__open_file", ptr, string, ptr)(os.fsencode(OBJECT), None)
+    obj = api(lib, "bpf_object__open_mem", ptr, ptr, c.c_size_t, ptr)(data, len(data), None)
     if not obj:
         raise OSError("open")
     stack.callback(api(lib, "bpf_object__close", None, ptr), obj)

@@ -10,7 +10,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .baseline import active, require, review_interval, study
-from .wire import ID, NAME, digest, encode, number
+from .wire import ID, NAME, digest, encode, number, read_file
 
 FILTERS = {"workload", "method", "protocol", "destination", "port", "country", "asn", "risk", "conformance",
            "evidence", "zone", "instance"}
@@ -136,11 +136,11 @@ def page(folder, args, now):
     require(isinstance(key, str) and re.fullmatch("[a-f0-9]{64}", key) and number(offset, 0, 127))
     fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        require(not os.fstat(fd).st_mode & 0o022)
-        with os.fdopen(os.open("egress-"+key+".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as f:
-            info = os.fstat(f.fileno())
-            require(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o027 and info.st_size <= MAX_SIZE)
-            data = json.loads(f.read(MAX_SIZE+1))
+        parent = os.fstat(fd)
+        require(not parent.st_mode & 0o022)
+        # An isolated MCP reader and the trusted view publisher have different UIDs.
+        data = json.loads(read_file("egress-"+key+".json", MAX_SIZE, directory=fd,
+                                    owners=(0, parent.st_uid), forbidden=0o027))
     finally:
         os.close(fd)
     require(isinstance(data, dict) and digest(data) == key and data.get("probe") == args["probe"]

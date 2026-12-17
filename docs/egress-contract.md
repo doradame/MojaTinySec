@@ -43,3 +43,7 @@ Only an authorized Fleet operator can submit a signed form. Each change checks t
 A changed revision invalidates stale forms. Reload and request a new comparison of undecided entries. Reassessing the same study suppresses decisions already made, including rejections. An explicit new study starts a new decision scope. Rollback creates a new revision with the selected earlier policy. The role and private-only constraints belong to the current study. Review those separately when restoring a policy.
 
 The observation, proposal and approval stages can be reused for a different domain by defining its own evidence selector, validator and publisher. This version only publishes monitoring expectations for outbound traffic.
+
+## Local delivery
+
+The isolated worker records confirmed batch names in `/run/mojatinysec-egress-ack/received`. The observer matches a bounded list against existing queue entries and removes matches on publish. Missing or invalid receipts leave the normal retry and retention limits in force. A compromised worker can suppress its own reporting. It has no write access to the producer directory. Classic single-user delivery still removes a confirmed file directly. Neither profile changes the v1 wire protocol.

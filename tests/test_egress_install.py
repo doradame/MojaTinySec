@@ -39,6 +39,27 @@ class OptionalInstallation(unittest.TestCase):
                 self.assertNotIn("User=", path.read_text())
             self.assertFalse((root / "usr/local/sbin/mojatinysec_egress/store.py").exists())
 
+    def test_queue_access_follows_profile_and_preserves_local_overrides(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            units = root / "etc/systemd/system"
+            queue = root / "var/lib/mojatinysec-egress"
+            main = units / "mojatinysec.service.d/egress-queue.conf"
+            self.assertEqual(self.stage(root, "probe").returncode, 0)
+            self.assertTrue(main.is_file())
+            self.assertEqual(self.stage(root, "probe-isolated").returncode, 0)
+            self.assertFalse(main.exists())
+            self.assertEqual(queue.stat().st_mode & 0o777, 0o750)
+            worker = units / "mojatinysec-engine.service.d/egress-reporting.conf"
+            self.assertIn("ReadOnlyPaths=", worker.read_text())
+            custom = units / "mojatinysec-services.service.d/egress-reporting.conf"
+            custom.write_text("# local override")
+            self.assertEqual(self.stage(root, "probe").returncode, 0)
+            self.assertFalse(worker.exists())
+            self.assertEqual(queue.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(custom.read_text(), "# local override")
+            self.assertTrue(main.exists())
+
     def test_coordinator_needs_no_privileged_unit_and_unknown_profiles_fail(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
