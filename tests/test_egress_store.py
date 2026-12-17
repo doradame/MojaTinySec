@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -215,3 +216,22 @@ class HistoryTests(unittest.TestCase):
             reply["egress_ack"] = wire.digest(batch)
             probe.exchange(base, [])
             self.assertFalse(file.exists())
+            file.write_text("pending")
+            with patch.object(wire, "acknowledge"):
+                del wire.acknowledge
+                with patch.dict(os.environ, MTS_EGRESS_ACK="1"):
+                    probe.exchange(base, [])
+                    self.assertTrue(file.exists())
+                    probe.audit.emit.assert_any_call("egress_ack_failed", 4)
+                with patch.dict(os.environ, MTS_EGRESS_ACK="0"):
+                    probe.exchange(base, [])
+                    self.assertFalse(file.exists())
+
+    def test_peer_feature_limits_preserve_old_readers(self):
+        actual = fleet.identity(egress=True)
+        self.assertEqual(actual["capabilities"], [*fleet.CAPABILITIES, fleet.EGRESS])
+        self.assertLessEqual(len(actual["capabilities"]), 16)
+        extended = dict(actual, capabilities=[f"future-{i}" for i in range(64)])
+        self.assertEqual(fleet.peer_identity(extended), extended)
+        with self.assertRaises(ValueError):
+            fleet.peer_identity(dict(extended, capabilities=extended["capabilities"]+["overflow"]))

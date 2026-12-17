@@ -1958,7 +1958,13 @@ class Probe:
             self.services_ack = response["services_ack"]
         if outbox and "egress" in extensions and response.get("egress_ack") == wire.digest(extensions["egress"]):
             try:
-                wire.acknowledge(outbox)
+                # A core upgrade can precede the separately installed v1 extension.
+                if hasattr(wire, "acknowledge"):
+                    wire.acknowledge(outbox)
+                elif os.getenv("MTS_EGRESS_ACK") != "1":
+                    outbox.unlink(missing_ok=True)
+                else:
+                    raise ValueError("isolated receipt support missing")
             except (OSError, ValueError):
                 if time.monotonic() >= self.egress_warn_at:
                     self.egress_warn_at = time.monotonic() + 300

@@ -208,6 +208,18 @@ class ResponsePolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "outside a trial"):
                     gate.hold_remote(policy, request, mode="enforce", trial=True)
                 nft.assert_not_called()
+                # A slow durable write or wall-clock correction consumes the signed budget.
+                write = response.watchdog.write_document
+                with patch.object(time, "time", return_value=now) as clock:
+                    def delayed_write(path, data):
+                        write(path, data)
+                        clock.return_value = now + 29.25
+
+                    with patch.object(response.watchdog, "write_document", side_effect=delayed_write):
+                        with self.assertRaisesRegex(ValueError, "expires before"):
+                            gate.hold_remote(policy, request, mode="enforce", trial=False)
+                nft.assert_not_called()
+                self.assertIsNone(gate.load())
                 result = gate.hold_remote(policy, request, mode="enforce", trial=False)
                 read.assert_called_with(snapshot, root_only=True)
             self.assertEqual((result["authority"], result["state"], result["expires_at"]),

@@ -183,7 +183,9 @@ def read(now, folder=OUTBOX):
         if path.name in acknowledged or int(path.name[:12]) < now - MAX_AGE:
             continue
         try:
-            return path, validate(json.loads(read_file(path, MAX_BYTES)), now)
+            # A previous split installation could have had a group-writable queue.
+            owners = (0,) if folder == OUTBOX else None
+            return path, validate(json.loads(read_file(path, MAX_BYTES, owners=owners)), now)
         except (ValueError, RecursionError, OSError):
             continue
     return None, None
