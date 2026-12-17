@@ -109,7 +109,9 @@ def main():
             results["probe_on" if enabled else "probe_off"] = probe(Path(folder), enabled)
     failed = [f"{name}.{key}" for name, result in results.items() for key, value in result.items()
               if value >= CEILINGS[key]]
-    print(json.dumps({"results": results, "ceilings": CEILINGS, "failed": failed}, indent=2))
+    headroom = CEILINGS["installed_bytes"] - results["package"]["installed_bytes"]
+    print(json.dumps({"results": results, "ceilings": CEILINGS,
+                      "package_headroom_bytes": headroom, "failed": failed}, indent=2))
     if failed:
         raise SystemExit(1)
 

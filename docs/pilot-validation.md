@@ -117,10 +117,49 @@ A sparse week triggered a request for confirmation. An operator accepted one dep
 
 ## Before a stable release
 
-Repeat the final signed artifacts on both target distributions. Include the real SSO gateway and MFA, the selected Graylog receiver, a production-like backup and deployment cycle, Docker traffic crossing a real NAT boundary, a longer disconnected queue, an exhausted history volume and an agreed recovery window. Confirm the deployment's own model endpoint and memory budget if enabled. A GPU-backed vLLM service, separate-host relay and a real 7–30 day study were unavailable in this lab. Keep new capabilities opt-in and stop the pilot if access, ingress, accuracy or heartbeat cadence regresses.
+Repeat the final signed artifacts on both target distributions. Include the real SSO gateway and MFA, the selected Graylog receiver, a production-like backup and deployment cycle, Docker traffic crossing the operator's Internet NAT path, a longer disconnected queue, an exhausted history volume and an agreed recovery window. Confirm the deployment's own model endpoint and memory budget if enabled. A GPU-backed vLLM service, separate-host relay and a real 7–30 day study were unavailable in this lab. Keep new capabilities opt-in and stop the pilot if access, ingress, accuracy or heartbeat cadence regresses.
 
 ## Isolated queue and Docker NAT follow-up
 
 With the revised split profile on Debian, the unprivileged engine account could read the 0640 batch and could not write the 0750 producer queue. Staging a test receipt left the batch in place and suppressed repeat selection. The observer removed it on the next publish. This exercised the local handoff with a simulated receipt. Fleet digest handling is covered separately. The guest also accepted a 4950 ms nftables timeout in check mode.
 
 Two bridge containers on Debian sent ten immediate-close TCP connections and ten unconnected UDP datagrams each to a separate Ubuntu guest. A private NIC connected the guests. The receiver counted ten per protocol on each of ports 43131 and 43132, all from the Debian host address. Docker's masquerade counter advanced by 40. With short attribution enabled the corresponding window contained four groups of ten with the correct container aliases, peer and ports. No loss, ambiguity, exclusion, partial data, eviction or unknown ownership was reported in that window. An earlier window reported 18 expired queue entries from the reused fixture. These results cover IPv4 across a real Docker bridge and a second guest. Public Internet routing, provider NAT and other network drivers remain pilot checks.
+
+### Repeat on a private pair
+
+1. Use two disposable guests on an isolated network with no public route. Assign 192.0.2.10 to the Docker host and 192.0.2.20 to the receiver. Confirm the Docker bridge uses source NAT on this path. Keep a separate management interface. Record the initial masquerade counter and receiver time.
+2. On the receiver run `python3 tests/benchmark_egress_nat.py receive`. It waits at most three minutes for the first 40 arrivals on the two fixture ports. Restrict access to the private test interface.
+3. Prepare two unprivileged bridge containers from a trusted local Python image with the script mounted read-only. Map their actual IDs to `nat.web` and `nat.worker` in the approved [short-flow profile](egress.md#attribute-short-flows). Confirm the hook is attached. Run the script in the first container with argument `nat.web` and in the second with `nat.worker`. Each waits 24 seconds, sends its fixed traffic and remains alive for 15 seconds. No Docker socket or added capabilities are needed in the containers.
+4. Require the translated source 192.0.2.10 for all four receiver counts and confirm the host counter delta. Compare complete observer windows across the test, including adjacent minutes. Require ten TCP and ten UDP events per alias, only 43131 for `nat.web` and only 43132 for `nat.worker`, all to 192.0.2.20. Report misses, duplicates, unknown and wrong owners separately. Reject a degraded run. Stop the fixtures, restore the previous observer settings and verify the heartbeat.
+
+The two-guest measurement used a small compiled sender. The portable Python version reproduced its four counts on loopback with shortened waits. Repeat the two-guest check on the candidate artifact before extrapolating to other deployments.
+
+## Bounded duration and resource checks
+
+Run in a disposable Linux workspace as an unprivileged user, from the checkout root. The following commands use local fixtures.
+
+```sh
+PYTHONPATH=. python3 tests/benchmark_pulse.py
+PYTHONPATH=. python3 tests/benchmark_egress_sync.py
+python3 tests/benchmark_soak.py --seconds 360 --rate 1000
+```
+
+The soak starts a single observe-mode process with Pulse and a synthetic Caddy log. It rotates at 4 MiB and retains one predecessor. Use a private temporary filesystem with sufficient free space. For longer trials choose a dedicated memory-backed `TMPDIR` to avoid writing many GiB of generated logs. Run 86,400 seconds first and 259,200 only after reviewing the first result. Each minute produces a progress record. Interrupt with Ctrl+C to stop the probe and clean up its temporary directory. The generator rejects root, durations above 72 hours and rates above 5,000 per second. It aborts on a stalled generator, a missing marker or a failed process. The default limits are 64 MiB peak RSS, 20% of a core and five seconds per marker.
+
+| Measurement | Development result |
+| --- | --- |
+| Six-minute soak after queue hardening | 360,000 benign requests generated, 14 rotations, all 37 distinct rule markers detected, 300 ms p95 and maximum detection delay |
+| Probe alone in that soak | 2.247% of one core, 51,128 KiB peak RSS, zero storage write bytes charged to the probe by Linux |
+| Core manifest at `9dd7ed4` | 609,424 bytes, 4,976 bytes left below the existing 614,400-byte ceiling |
+| Short smoke at `9dd7ed4` | Peak RSS 51,164 KiB with Pulse, loaded CPU 2.285% of one core. All budget checks passed |
+| Loopback HTTPS at `9dd7ed4` | 13 syncs, 35,224 unique bytes and 3,468 retried bytes, p95 138.31 ms. The repeated receipt had no duplicate effect |
+
+The marker verifies progress. It cannot establish that every benign line was processed. Process accounting excludes the generator, journald, external log storage, the optional observer, Fleet and kernel packet costs. The host manifest includes shared native coordinator components used in release verification and build identification. Keep the existing size check until a separately verifiable profile has an upgrade path. The six-minute sample cannot establish long-term memory stability. On a pilot record per-service CPU, peak RSS, free disk, write rate, sync lag, queue depth, missed attributions and coverage during normal and exceptional workflows.
+
+## Study and gateway checks
+
+Fleet tests seed 10,080 synthetic minute intervals for a seven-day study and exercise overlap, loss, gaps at job time, attribution, new destinations, retention, stale windows, authorization and form replay. They check both dashboard languages and keep policy unchanged. This is a deterministic clock fixture. The pilot still needs a real [study with operator evidence](egress.md#interpret-baseline-maturity).
+
+MojaAgent `5012153` exercised a real LiteLLM 1.114.0 Proxy, its Together adapter, verified TLS and a Unix stream relay. A loopback fixture accepted one exposure and one outbound request with synthetic records. Neither fixture credential appeared in the captured gateway log. Reproduce from the separate MojaAgent checkout using `tests/litellm_lab.py`. No provider account, GPU, paid inference, real evidence or provider-side spending policy was exercised.
+
+At `9dd7ed4` the MojaTinySec suite discovered 312 tests per Python version. Python 3.10 and 3.11 skipped the two optional agent integrations. Python 3.12 and 3.13 ran the entire suite. Coverage on 3.13 was 80%. MojaAgent passed 26 tests on Python 3.12. Ruff and mypy passed on the MojaTinySec tree.

@@ -25,6 +25,12 @@ These roles can coexist. An operator who only asks for resource visibility does 
 5. **Observe one operational cycle.** Include normal activity, a planned deployment, a backup and quiet time. Record CPU, peak RSS, free space and write rate, heartbeat lag, alerts, unknown ownership, incomplete windows and recovery. Use the [lab report](../../../../docs/pilot-validation.md) as a reference. Repeat the operator's own workload instead of running synthetic load on a live VPS.
 6. **Decide.** Continue only if policy, client access, visibility, event delivery and recovery meet the agreed criteria. If a check fails, stop expanding, restore just the changed component and verify the earlier working state. Preserve observations and case history.
 
+## Rehearse stability checks
+
+Keep synthetic load on a disposable lab host. Read the [bounded checks](../../../../docs/pilot-validation.md#bounded-duration-and-resource-checks) and inspect free space, memory, process limits and CPU headroom. Start with the short sample. Use a dedicated temporary filesystem for an approved 24-hour or 72-hour run. Stop on missed markers, resource pressure, process failures or growing backlog. Distinguish probe cost from fixture, observer and coordinator cost. Record the actual elapsed time and the exit status.
+
+For Docker use the [two-guest fixture](../../../../docs/pilot-validation.md#repeat-on-a-private-pair) only on the reserved isolated network. Verify the receiver and the observer independently. Do not equate this with a provider NAT test. For a live study use [cycle evidence](egress.md#assess-one-study). For a local gateway rehearsal use [the Inspector lab](inspector.md#test-a-litellm-route). Preserve evidence locally and report outstanding checks without exposing sensitive data.
+
 ## Explain the result
 
 Return a small table with one row per host and service. Include protocol and original host port, configured scope, effective protections, observation time, unresolved gaps and the next check. Add the build channel, changes made, components deliberately left disabled, and a concise rollback path. For a certificate distinguish trust, expiry, leaf key and negotiated session group. For DNS or NAT, identify the observation point. Never infer public reachability from a local listener alone.

@@ -10,6 +10,8 @@ Use this workflow for “connect Inspector”, “what happened on this VPS?”,
 
 ## Test a LiteLLM route
 
+For an offline rehearsal use a disposable Linux lab with outbound access disabled. Follow the MojaAgent `docs/litellm.md` procedure for `tests/litellm_lab.py` with a separate LiteLLM environment. This checks both structured calls through a real gateway and a local Together fixture. It needs no deployment keys. Report the simulated destination explicitly. For a live alias continue only with an approved budget and synthetic scope.
+
 1. Check whether the operator already runs LiteLLM. Prefer that gateway. Do not install proxy dependencies on the probes or request a provider key in chat. Check `python3 -m mojaagent --help` for `check-model` or inspect the agent image. Preserve old loopback configs. Upgrade only the agent if it lacks support. See [Fleet instructions](../../../../docs/inspector.md#test-litellm-with-together-ai) and the matching MojaAgent `docs/litellm.md`.
 2. Confirm the gateway hostname, port, approved alias, trusted CA and budget for up to two synthetic requests. For Together AI verify the structured-output model and upstream credential on LiteLLM. The agent gets only a separate virtual key restricted to this alias. Have the operator provision it as a mode 0600 service-owned file. Never print the key, reuse the IPC token or request a master key.
 3. Stage the agent's separate `examples/litellm-check.json` outside Git. Keep `allow_evidence` false. For native use omit `relay_socket`. For offline Compose configure the private single-target relay in the agent examples and preserve `network_mode: none`. Verify mount paths and UID mapping. Never expose a public model listener or disable certificate checks.
