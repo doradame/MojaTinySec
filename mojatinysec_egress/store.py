@@ -160,7 +160,7 @@ class Store:
                              dict(values, context=context))
             yield {"kind": kind, "alert": cur.lastrowid, "revision": item["revision"], "evidence": key}
 
-    def coverage(self, db, probe, start, end):
+    def coverage(self, db, probe, start, end, *, clean=None):
         result = dict.fromkeys(wire.METRICS, 0)
         seconds = missing = lag = total = 0
         last = None
@@ -174,7 +174,16 @@ class Store:
             total += 1
             lag = max(lag, r["lag"])
             last = r["end"]
-            for field, value in json.loads(r["quality"]).items():
+            quality = json.loads(r["quality"])
+            if clean is not None and r["received"] == r["parts"] and not any(
+                    quality[k] for k in ("partial", "lost", "evicted", "excluded")):
+                # Windows arrive in end order. Merge overlap, including nested retries.
+                begin = max(start, r["start"])
+                if begin < r["end"]:
+                    while clean and clean[-1][1] >= begin:
+                        begin = min(clean.pop()[0], begin)
+                    clean.append((begin, r["end"]))
+            for field, value in quality.items():
                 result[field] += value
         return dict(result, windows=total, seconds=seconds, latest=last, max_lag=lag,
                     gaps=missing+int(end-(last or start) > 90), uncovered=max(0, end-start-seconds),

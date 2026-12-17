@@ -28,7 +28,7 @@ For a broad request such as “set this up for me” or “what is protecting th
 | See which VPS, ports and certificates are protected | [Review service coverage](references/coverage.md). Show the local preview before opting into Fleet reporting. |
 | Ask about an incident or schedule a follow-up | [MojaAgent Inspector](references/inspector.md). Check access, data freshness and evidence before interpretation. |
 | Test Together AI or a private model via LiteLLM | [Check the gateway](references/inspector.md#test-a-litellm-route) with synthetic data before discussing access to operational evidence. |
-| Learn outbound behavior or explain a destination | [Egress Watchdog](references/egress.md). Verify support, data quality and the operator's scope before interpreting a connection or reviewing a proposal. |
+| Learn outbound behavior, assess baseline maturity or explain a destination | [Egress Watchdog](references/egress.md). Verify support, data quality and the operator's scope before interpreting a connection or reviewing a proposal. |
 | Identify short TCP or UDP flows | [Check short flow support](references/egress.md#short-tcp-and-udp-flows). Measure unknown owners before offering the optional per-host kernel observer. |
 | Remember a task without monitoring a server | Use the [standalone reminder profile](references/inspector.md#standalone-reminders). It runs independently of Fleet. |
 | Connect multiple hosts | [Coordinator](references/fleet-coordinator.md), then one observing probe. Add SSO or shared decisions only as requested. |

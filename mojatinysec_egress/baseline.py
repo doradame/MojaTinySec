@@ -11,6 +11,9 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS learning(
  probe TEXT PRIMARY KEY,id TEXT UNIQUE,start INTEGER,end INTEGER,timezone TEXT,role TEXT,
  private TEXT,maintenance TEXT,actor TEXT,base INTEGER);
+CREATE TABLE IF NOT EXISTS study_cycles(
+ probe TEXT,plan TEXT,kind TEXT,observed INTEGER,reason TEXT,actor TEXT,created INTEGER,
+ PRIMARY KEY(probe,plan,kind));
 CREATE TABLE IF NOT EXISTS revisions(
  probe TEXT,revision INTEGER,created INTEGER,actor TEXT,reason TEXT,policy TEXT,change TEXT,
  PRIMARY KEY(probe, revision));
@@ -61,6 +64,7 @@ def learn(db, probe, actor, now, days, timezone, role, private, maintenance, pre
                     and number(t[1], t[0]+1, end) for t in maintenance))
     current = db.execute("SELECT id FROM learning WHERE probe=?", (probe,)).fetchone()
     require((current[0] if current else "") == previous)
+    db.execute("DELETE FROM study_cycles WHERE probe=?", (probe,))
     plan = secrets.token_hex(12)
     db.execute("INSERT OR REPLACE INTO learning VALUES(?,?,?,?,?,?,?,?,?,?)",
                (probe, plan, now, end, timezone, note(role), json.dumps(private), json.dumps(maintenance),

@@ -13,6 +13,7 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
+- Show bilingual study readiness, coverage, ownership, new destinations and operator-confirmed cycles in Fleet Outbound.
 - [Outbound observation](docs/egress.md) with a separately installed Linux collector, negotiated transport, bounded history, local map, scoped access and independent change and reputation alerts.
 - Optional [short flow attribution](docs/egress.md#attribute-short-flows) for outbound TCP and UDP uses a bounded eBPF map. It keeps existing Fleet payloads and falls back to live sockets if the hook is unavailable.
 - Inspector can propose exact outbound expectations. Fleet records human decisions, retains previous deferrals and restores approved revisions. The default installation leaves collection, transmission and inference off.

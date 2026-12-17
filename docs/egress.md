@@ -179,6 +179,19 @@ A completed hour can be compared after five minutes against three comparable hou
 
 The coordinator prunes completed review records after 35 days from creation while the review worker is enabled. Current plans, decisions, deferral history and published revisions persist independently of observation retention. A decision can retain its cited proposal. Backups and MojaAgent have independent retention. A revoked probe loses dashboard access to its outbound view. Follow the operator's data policy for retained evidence.
 
+## Interpret baseline maturity
+
+Choose one probe in **Outbound**. **Baseline maturity** uses the entire current study, regardless of the map filters. It runs locally on the coordinator even when Inspector is offline. The indicator never changes policy, creates an approval or blocks a manual decision.
+
+- **Insufficient evidence** means the first full day is missing, the sample lacks activity, or a completed study falls short of a requirement below.
+- **Learning** means at least one usable day and some traffic are present while the scheduled period is still running.
+- **Ready for human review** requires the full 7, 14 or 30 days. Each consecutive 24-hour period from the UTC start needs at least 95% clean seconds. Overlap counts once. Incomplete multipart reports and windows reporting loss, eviction, exclusions or partial collection contribute no clean time. At least 95% of counted flows must have an owner. The final day needs traffic and no new workload, method, protocol, destination IP and port combination. All three operational cycles must be accounted for.
+- **Reassess** flags an expired study or a sample above 32,768 hourly rows. After the deadline it also flags a quiet or changing final day, new combinations since the study, or a missing, degraded or over-three-minute-old latest complete window. Check alerts and each network family's visibility separately. Frequent traffic alone cannot prove legitimacy.
+
+Use **Record an operational cycle** to document an actual backup, software update or deployment. Enter a UTC minute in the study and a brief note safe for authorized viewers. Check the original job log first. A minute outside clean coverage is shown as a gap. For an inapplicable cycle select **Not applicable**, explain why and leave the time empty. A planned maintenance window never confirms a job. Each correction replaces that cycle's note. Starting a new study clears the three entries. Older coordinator versions ignore the extra table. Preserve a consistent side database backup before rollback.
+
+Hourly rows crossing a study edge are omitted from the flow counts. New combinations compare first sightings within the sample. Missing data can hide changes. Once 35 days have elapsed from the start, plan a new study. Use a longer period for infrequent jobs and separate review for recurring CDN address changes.
+
 ## Disable and roll back
 
 1. Turn off `fleet.report_egress` and verify normal Fleet sync. Remove the key completely before using a parser that predates this feature.

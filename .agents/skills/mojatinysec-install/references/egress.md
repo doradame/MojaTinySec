@@ -30,6 +30,14 @@ Use an operator-approved, controlled local test service. Observe a known outgoin
 | No country or ASN | Local dataset availability, validity, version and prefix match. No external fallback |
 | Inspector unavailable | Check authorized probe scope, MCP view freshness, private socket, credentials and model health in that order. Keep analysis pending |
 
+## Assess one study
+
+Select **Outbound** and one probe. Explain [baseline maturity](../../../../docs/egress.md#interpret-baseline-maturity) in the dashboard language. Older pages may lack it. Report elapsed days separately from full days with at least 95% clean coverage, owner share, new combinations in the final day and changes since the deadline. Identify gaps, stale sources, quiet families and partial samples before making recommendations. A synthetic or sparse week cannot replace a real study. Keep current policy active.
+
+Verify backups, updates and deployments against authorized job histories. Help the operator record the UTC minute and a short non-sensitive note. Use **Not applicable** only with an explicit reason. Never infer completion from a scheduled window. If the event falls in a gap, wait for a representative observed cycle. Starting another study replaces the role, constraints, timing and cycle entries. Preserve them first and obtain the operator's decision. A ready label still requires human review.
+
+For Docker NAT validation, agree on a controlled recipient and unique destination ports per test container. Compare counts and source addresses there with the aliases and original tuples in Fleet, for TCP and UDP separately. Confirm translation independently on the host. A local connection alone cannot establish the Internet path. Keep capture off and never send probes to arbitrary public targets.
+
 ## Review and recovery
 
 Use only controls actually present in the deployed revision. Show the exact workload, address, protocol and port for each proposed expectation. Include the evidence window, gaps, uncertain ownership, conflicting constraints, feed state, previous decision and active revision. Never promote a suggestion because it is frequent. A model reply or chat instruction cannot approve a baseline. Require an authenticated human decision in Fleet. If the base revision changes, reload and compare before resubmitting. Record the actor, reason and resulting revision.

@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 from mojatinysec_console import Actions, clock, esc, pill
 
-from . import baseline, evidence
+from . import baseline, evidence, maturity
 
 IT = {
     "expected": "Atteso", "ask": "Chiedi conferma", "investigate": "Indaga", "alert": "Segnala",
@@ -151,7 +151,9 @@ def render(desk, data, actor, options, now):
         if probe:
             quality = desk.store.coverage(db, probe, start, now)
             if plan:
-                progress = desk.store.coverage(db, probe, plan["start"], min(now, plan["end"]))
+                clean = []
+                progress = desk.store.coverage(db, probe, plan["start"], min(now, plan["end"]), clean=clean)
+                score = maturity.assess(db, plan, now, clean)
                 identified = db.execute("""SELECT count(DISTINCT workload) FROM observations WHERE probe=?
                                         AND first>=? AND last<? AND method!='unknown'""",
                                         (probe, plan["start"], plan["end"])).fetchone()[0]
@@ -251,6 +253,48 @@ def render(desk, data, actor, options, now):
                   + " · "+esc(", ".join(plan["private"]) or "—")+"</p>")
         state += ("<p>"+t("Identified workloads", "Workload identificati")+f' · {identified} · '
                   + t("Unattributed", "Non attribuiti")+f' · {progress["unattributed"]}</p>')
+        label = {"immature": t("Insufficient evidence", "Dati insufficienti"),
+                 "learning": t("Learning", "In apprendimento"),
+                 "ready": t("Ready for human review", "Pronta per la verifica umana"),
+                 "reassess": t("Reassess", "Da riesaminare")}[score["state"]]
+        state += ("<h3>"+t("Baseline maturity", "Maturità della baseline")+" · "+pill(label)+"</h3>"
+                  + "<p>"+t("Full days with ≥95% clean coverage", "Giorni completi con copertura valida ≥95%")
+                  + f' <strong>{score["good"]}/{score["days"]}</strong> · {score["clean"]/3600:.1f} h · '
+                  + t("Attributed flows", "Flussi attribuiti")+f' {score["known"]}/{score["total"]} · '
+                  + t("New flow combinations in last 24h", "Nuove combinazioni nelle ultime 24 ore")+f' {score["novelty"]} · '
+                  + t("New since study", "Nuove dopo lo studio")+f' {score["changes"]}</p>')
+        for flag, en, italian in [
+            ("limited", "Sample limit reached. Counts are partial.", "Limite del campione raggiunto. Conteggi parziali."),
+            ("stale", "Latest complete window is missing, old or degraded.", "Ultima finestra completa assente, vecchia o degradata."),
+            ("quiet", "No flows in the last study day.", "Nessun flusso nell’ultimo giorno osservato."),
+            ("expired", "History expired. Start a new study.", "Storico scaduto. Avvia un nuovo studio.")]:
+            if score[flag]:
+                state += "<p>"+t(en, italian)+"</p>"
+        names = {"backup": "Backup", "update": t("Update", "Aggiornamento"), "deploy": t("Deployment", "Rilascio")}
+        rows = []
+        for kind, name in names.items():
+            item = score["cycles"].get(kind)
+            when = t("Unconfirmed", "Da confermare")
+            if item:
+                when = clock(item["observed"])+" UTC" if item["observed"] else t("Not applicable", "Non pertinente")
+                if not item["covered"]:
+                    when += " · "+t("Coverage gap", "Copertura assente")
+            rows.append((name, when, esc(item["actor"]) if item else "—", esc(item["reason"]) if item else "—"))
+        state += table([t("Cycle", "Ciclo"), t("Status", "Stato"), t("Operator", "Operatore"),
+                        t("Note", "Nota")], rows, empty)
+        state += "<p>"+t("Review needs ≥95% attribution, a stable final day and all cycles accounted for. No automatic approvals.",
+                         "La verifica richiede attribuzione ≥95%, ultimo giorno stabile e tutti i cicli documentati. Nessuna approvazione automatica.")+"</p>"
+        if write and not score["expired"]:
+            title = t("Record an operational cycle", "Registra un ciclo operativo")
+            inputs = (select("cycle", t("Cycle", "Ciclo"), list(names.items()), any_value=False)
+                      + select("applicability", t("Status", "Stato"), [("observed", t("Observed", "Osservato")),
+                               ("na", t("Not applicable", "Non pertinente"))], any_value=False)
+                      + '<label>'+t("Observed at", "Osservato alle")+' UTC<input type=datetime-local name=observed></label>'
+                      + text("reason", t("Note without secrets", "Nota senza segreti"), 160, True))
+            state += ("<details><summary>"+title+"</summary><p>"
+                      + t("Use a past UTC minute in this study. Leave time empty only if inapplicable. Replaces the selected entry.",
+                          "Indica un minuto UTC passato dello studio. Lascia vuoto solo se non pertinente. Sostituisce la voce scelta.")
+                      + "</p>"+form("cycle", title, inputs)+"</details>")
         if plan["maintenance"]:
             state += "<p>"+t("Maintenance","Manutenzioni")+" · "+" / ".join(
                 f"{clock(a)} → {clock(b)} UTC" for a, b in plan["maintenance"])+"</p>"

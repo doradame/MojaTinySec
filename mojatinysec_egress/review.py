@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, urlencode
 from mojatinysec_console import Actions
 from mojatinysec_fleet import ADMIN_IDENTITY, NAME, database
 
-from . import baseline, evidence, trends, wire
+from . import baseline, evidence, maturity, trends, wire
 from .baseline import note, require
 
 SCHEMA = """
@@ -100,7 +100,7 @@ class Desk:
         fingerprint = wire.digest(fields)
         signature = fields.pop("sig", "")
         args = {k: fields.pop(k) for k in ("reason", "decision", "role", "days", "timezone", "private",
-                                             "maintenance", "question", "delay", "revision",
+                                             "maintenance", "cycle", "observed", "applicability", "question", "delay", "revision",
                                              "start0", "end0", "start1", "end1", "start2", "end2") if k in fields}
         require(signature.isascii() and hmac.compare_digest(signature, Actions.signature(self.key, actor, fields))
                 and now <= int(fields["expires"]) <= now+600)
@@ -126,6 +126,8 @@ class Desk:
                 db.execute("UPDATE reviews SET status='cancelled' WHERE probe=? AND mode='plan' AND status='pending'", (probe,))
                 until = baseline.study(db, probe)["end"]
                 schedule(db, key, probe, actor, "plan", now, until, fields["lang"], new, base, "", {}, now, until)
+            elif action == "cycle":
+                maturity.record(db, baseline.study(db, probe), actor, now, args)
             elif action in ("analyze", "changes"):
                 study = baseline.study(db, probe)
                 require(study and study["end"] <= now)

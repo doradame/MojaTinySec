@@ -1,11 +1,12 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import mojatinysec_fleet as fleet
-from mojatinysec_egress import baseline, trends, wire
+from mojatinysec_egress import baseline, maturity, trends, wire
 from mojatinysec_egress.enrich import Dataset
 from mojatinysec_egress.store import Store
 
@@ -34,6 +35,58 @@ class HistoryTests(unittest.TestCase):
         with self.store.db() as db:
             return baseline.learn(db, "demo", "alice", self.study, 7, "Europe/Rome", "Review database", [self.name]
                                   if private else [], [], "")
+
+    def test_study_maturity_requires_clean_days_attribution_stability_and_cycles(self):
+        self.start()
+        self.ingest(self.study+120)
+        self.ingest(self.now-90)
+
+        def score(db, now=None):
+            clean = []
+            at = self.now if now is None else now
+            self.store.coverage(db, "demo", self.study, min(at, self.now), clean=clean)
+            return maturity.assess(db, baseline.study(db, "demo"), at, clean)
+
+        with self.store.db() as db:
+            plan = baseline.study(db, "demo")
+            self.assertEqual(score(db)["good"], 0)
+            db.executemany("INSERT INTO windows VALUES('demo',?,?,?,?,1,1,0)",
+                           ((str(i), i-60, i, json.dumps(dict.fromkeys(wire.METRICS, 0)))
+                            for i in range(self.study+60, self.now+1, 60)))
+            result = score(db)
+            self.assertEqual((result["good"], result["clean"], result["state"]), (7, 604800, "immature"))
+            self.assertEqual(score(db, self.now-60)["state"], "learning")
+            observed = datetime.fromtimestamp(self.study+7200, timezone.utc).strftime("%Y-%m-%dT%H:%M")
+            for kind in maturity.CYCLES:
+                maturity.record(db, plan, "alice", self.now,
+                                {"observed": observed, "applicability": "observed", "cycle": kind, "reason": "verified"})
+            self.assertEqual(score(db)["state"], "ready")
+            self.assertEqual(score(db, self.now+181)["state"], "reassess")
+            self.assertTrue(score(db, self.now+30*86400)["expired"])
+            with patch.object(maturity, "LIMIT", 1):
+                self.assertEqual(score(db)["state"], "reassess")
+            db.execute("UPDATE observations SET method='unknown' WHERE first<?", (self.study+120,))
+            self.assertEqual(score(db)["state"], "immature")
+            db.execute("UPDATE observations SET method='unit'")
+            db.execute("UPDATE windows SET received=0 WHERE start=?", (self.study+7200,))
+            self.assertEqual((score(db)["confirmed"], score(db)["state"]), (0, "immature"))
+            db.execute("UPDATE windows SET received=1")
+            db.execute("UPDATE windows SET quality=? WHERE end<=?", (json.dumps(dict.fromkeys(wire.METRICS, 1)),
+                                                                      self.study+7200))
+            self.assertEqual(score(db)["good"], 6)
+            db.execute("UPDATE windows SET quality=?", (json.dumps(dict.fromkeys(wire.METRICS, 0)),))
+            self.assertEqual(baseline.active(db, "demo"), (0, {}))
+        self.ingest(self.now+60, port=444)
+        with self.store.db() as db:
+            self.assertEqual(score(db, self.now+60)["changes"], 1)
+            self.assertEqual(score(db, self.now+60)["state"], "reassess")
+        self.ingest(self.now-180, port=888)
+        with self.store.db() as db:
+            self.assertEqual(score(db)["novelty"], 1)
+            self.assertEqual(score(db)["state"], "reassess")
+            db.execute("DELETE FROM observations")
+            self.assertTrue(score(db)["quiet"])
+            self.assertNotEqual(score(db)["state"], "ready")
 
     def test_deferred_review_keeps_previous_decision(self):
         plan = self.start()

@@ -100,6 +100,35 @@ class EgressDeskTests(unittest.TestCase):
                  "internet", end-40, end-38, 2] for port in ports]
         return wire.split(rows, end-60, end, {})[0]
 
+    def test_study_cycle_is_scoped_signed_idempotent_and_bilingual(self):
+        with self.store.db() as db:
+            plan = baseline.learn(db, "demo", "alice", self.now-1800, 7, "UTC", "shop", [], [], "")
+        page = self.fetch()[1]
+        self.assertIn("Maturità della baseline", page)
+        self.assertIn("Baseline maturity", self.fetch(self.url.replace("lang=it", "lang=en"))[1])
+        self.assertNotIn('name="action" value="cycle"', self.fetch(actor="reader")[1])
+        form = dict(self.form(page, "cycle"), cycle="backup", applicability="observed",
+                    observed=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(self.now-900)), reason="<b>verified</b>")
+        for invalid in [{"observed": ""}, {"observed": "9999-12-01T10:00"}, {"reason": " "},
+                        {"cycle": "other"}, {"applicability": "na"}, {"observed": "2020-04-04T00:00"}]:
+            self.assertEqual(self.fetch(form={**form, **invalid})[0], 403)
+        self.assertEqual(self.fetch(form=form, actor="reader")[0], 403)
+        for _ in range(2):
+            self.assertEqual(self.fetch(form=form)[0], 303)
+        self.assertEqual(self.fetch(form=dict(form, reason="changed"))[0], 403)
+        page = self.fetch()[1]
+        self.assertIn("Copertura assente", page)
+        self.assertIn("&lt;b&gt;verified&lt;/b&gt;", page)
+        skip = dict(self.form(page, "cycle"), cycle="deploy", applicability="na", reason="No deploys")
+        self.assertEqual(self.fetch(form=skip)[0], 303)
+        self.assertIn("Non pertinente", self.fetch(actor="reader")[1])
+        old = dict(self.form(self.fetch()[1], "cycle"), cycle="update", applicability="na", reason="unused")
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM study_cycles").fetchone()[0], 2)
+            baseline.learn(db, "demo", "alice", self.now, 14, "UTC", "shop", [], [], plan)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM study_cycles").fetchone()[0], 0)
+        self.assertEqual(self.fetch(form=old)[0], 403)
+
     def test_real_sync_egress_ack_is_independent_of_ingress(self):
         def sync(batch, token):
             conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
