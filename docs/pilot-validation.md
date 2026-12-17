@@ -29,7 +29,7 @@
 
 ## Resource measurements
 
-The standard host benchmark uses the existing limits and 1,000 benign log events per second in observation mode. It includes a test detection to confirm the reader caught up. Its code inventory covers the host manifest. The five optional collector modules add 27,197 bytes separately.
+The standard host benchmark uses the existing limits and 1,000 benign log events per second in observation mode. It includes a test detection to confirm the reader caught up. Its code inventory covers the host manifest. The five optional collector modules added 27,197 bytes separately at that revision.
 
 | Host sample | Pulse off | Pulse on |
 | --- | ---: | ---: |
@@ -79,6 +79,33 @@ sudo systemd-run --collect --wait --pipe --unit=mts-bench \
   --working-directory="$PWD" --setenv=PYTHONPATH=. \
   /usr/bin/python3 -B tests/benchmark_egress.py --isolated-lab
 ```
+
+## Short flow validation
+
+The opt-in observer uses the existing Egress service and v1 payload. The earlier mixed fixture above held ten TCP sockets open and left all twenty short senders unknown. The additional test closes every client immediately. It generates twenty TCP and twenty unconnected UDP attempts per family. An unknown label counts against coverage. A single wrong label, missing attempt or duplicate fails the check. The lab target with the hook is at least 90% correct in **each** family. This threshold is specific to the controlled fixture.
+
+Run with a verified checkout in a disposable dual-stack VM, an active Egress observer, working tracking for both families and no queue consumer. Wait for the observer to finish startup first. Compare the standard profile without `--expect-short` and the [optional profile](egress.md#attribute-short-flows) with that flag. No remote peer or firewall change is part of this fixture.
+
+```sh
+sudo systemd-run --collect --wait --pipe --unit=mts-short-test \
+  --working-directory="$PWD" --setenv=PYTHONPATH=. \
+  /usr/bin/python3 -B tests/benchmark_egress_short.py --isolated-lab --expect-short
+```
+
+| Guest and workload | TCP IPv4 | UDP IPv4 | TCP IPv6 | UDP IPv6 | Wrong owner |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Debian 13 system service | 20/20 | 20/20 | 20/20 | 20/20 | 0 |
+| Ubuntu 24.04 system service | 20/20 | 20/20 | 20/20 | 20/20 | 0 |
+| Debian Docker bridge to its gateway | 10/10 | 10/10 | — | — | 0 |
+| Debian Docker host network to loopback | 10/10 | 10/10 | — | — | 0 |
+
+On Ubuntu, restarting with the requested object deliberately absent produced `egress_short_unavailable` at attachment. The standard path still observed all 80 attempts in a repeat of the same fixture. All 80 remained unknown and the window carried `partial=1`. Its high-water RSS was 19,208 KiB. This comparison measures a fallback run with libbpf loaded.
+
+In an additional Ubuntu check, two UDP sockets reused the same source and destination tuple in one second. The one tracked exchange stayed unknown. The table covers only the named fixtures. Other traffic in the same windows included unknown senders.
+
+An early 250 ms cutoff rejected 15 of 80 valid service matches in a diagnostic run on the emulated CPU. The observed queue delay reached 516 ms under throttling. The final implementation accepts a matching first observation up to one sampling interval before receipt. A separate Docker fixture ran alongside the Debian service test. It used two distinct aliases and immediate client closes. No off-host NAT, Internet peer or IPv6 Docker path was exercised.
+
+The observer reported a high-water RSS of 20,164 KiB on Debian and 19,360 KiB on Ubuntu. The kernel reported 557,984 bytes of map memlock and 4,096 bytes for the program. These figures describe a short smoke test. They exclude system-wide per-packet CPU costs. The running service had zero effective and permitted capabilities after initialization. Removing the optional drop-in restored the standard CAP_NET_ADMIN startup bound. Recheck CPU under sustained throughput and compare unknown and wrong-owner counts on the target deployment before expansion.
 
 ## Outbound review demonstration
 

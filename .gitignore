@@ -29,3 +29,4 @@ authelia-state/
 /fleet.sqlite3*
 /dbip-country-lite*.csv
 /dbip-country-lite*.csv.gz
+*.bpf.o

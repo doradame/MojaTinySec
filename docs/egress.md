@@ -9,10 +9,10 @@ This is a development feature. Test on a disposable host before considering a pi
 | Capability | What the observer measures | What remains unknown |
 | --- | --- | --- |
 | TCP over IPv4 and IPv6 | New conntrack entries with original source among discovered local addresses and TCP state SYN_SENT | Application success, data transfer, duration, failed attempts that never produced a tracking event |
-| UDP | Original tuple of a new tracked exchange, including unconnected UDP | Datagram count, reply direction after tracking expires, attribution of short-lived senders |
+| UDP | Original tuple of a new tracked exchange, including unconnected UDP | Datagram count, reply direction after tracking expires, short-lived senders without matching evidence |
 | Host namespaces | Local IPv4 and IPv6 from proc, including host networking | Other network stacks, untracked flows, addresses between discovery passes |
 | Docker bridge | Original source before host NAT if a container namespace and local address were discovered | Other hosts, unsupported cgroup layouts, host-invisible namespace traffic |
-| Ownership | Live socket tuple, inode and stable process metadata observed together | Closed sockets, ambiguous owners and inaccessible processes |
+| Ownership | Live socket and cgroup evidence, or optional [short flow attribution](#attribute-short-flows) | Ambiguous owners, unsupported or vanished workloads, unmatched closed sockets |
 | Volume | Number of observed new tracked entries | Bytes, payloads, unique application requests |
 | Destination | Actual peer address and port | Final destination behind a proxy or resolver, account, organization or person |
 
@@ -78,6 +78,58 @@ sudo du -sh /var/lib/mojatinysec-egress
 The service requests CAP_NET_ADMIN to join the kernel event group, then drops it immediately. No general network access is required. The default service has no additional process inspection capabilities. Proc restrictions can limit workload coverage. Check this explicitly on hardened hosts. Do not give the service an unrestricted container engine socket or globally relax proc permissions. An unavailable event group, missing local addresses or a failed capability drop should stop observation. A silent conntrack provider can still produce empty windows. Verify with a controlled local flow.
 
 After at least one minute, check that a valid window has been written. Setting the boolean `report_egress` in the existing `fleet` configuration to true authorizes transmission of the queue, including retained preactivation windows. Review that data scope first. Use the normal configuration validation process and restart the main service in a maintenance window so it picks up the queue override. Verify current heartbeats, acknowledgements and file removal. Enable the observer for subsequent boots only after the canary succeeds. A normal trial does not send Egress batches.
+
+## Attribute short flows
+
+A TCP socket can close before the next one-second scan. A UDP sender can use `sendto` without ever connecting its socket. Both can appear in the outbound totals with workload `unknown`. Measure this gap first. Only opt into the additional Linux observer when the missing attribution matters.
+
+| Profile | Where it runs | Privileges and cost |
+| --- | --- | --- |
+| Standard | Native Egress service | CAP_NET_ADMIN at startup for conntrack. No BPF object, compiler, extra daemon or packet hook. |
+| Short flows | Same native service plus a [cgroup egress program](https://docs.ebpf.io/linux/program-type/BPF_PROG_TYPE_CGROUP_SKB/) on `system.slice` | Adds CAP_BPF at startup and permits the bpf syscall. The service drops both startup capabilities. Each outgoing packet in scope incurs some kernel work, outside the observer CPU quota. |
+| Fleet and Inspector | Existing receivers | No extra privileges, object, service, fields or capability negotiation. Compatible with the existing Egress v1 reader. |
+
+The optional program always returns pass. It reads IP and transport header fields for TCP SYN without ACK and for UDP. It keeps the original addresses and ports seen at this hook, protocol, monotonic timestamp, socket cookie and [socket cgroup ID](https://docs.ebpf.io/linux/helper-function/bpf_skb_cgroup_id/) in a [bounded LRU map](https://docs.kernel.org/bpf/bpf_map_hash.html) with 4,096 entries. It stores no packet bodies. Entries age out under pressure. An idle entry can remain in kernel memory until eviction or service stop. Nothing is pinned on disk.
+
+Only a local conntrack NEW event can create a row. At the next sample, the observer checks the complete tuple in the receipt second and the preceding second. The first matching packet must precede receipt by at most one second. A trace from after receipt cannot supply an owner. Repeated NEW events for the same tuple within a sample, different socket cookies, a competing cgroup, an unmapped workload or disagreement with live evidence leave attribution unknown. A map miss keeps the standard result. Bridge traffic also needs an unambiguous namespace address and the same configured container ID. Earlier baseline approvals and workload identities are unchanged. An improved observation can reveal a previously unknown dependency.
+
+Attribution identifies the socket's workload, which can differ from the current caller of a shared socket. It cannot prove a particular process, user, successful transfer or intent. A service that disappears before sampling, a busy or unsupported host, rapid address reuse, a missing family, fragments, IPv6 extension headers, address translation between hooks and overlapping networks can all reduce accuracy. The correlation is best effort. Never approve a dependency from attribution alone.
+
+### Try it on one probe
+
+Use an authorized native Linux canary with cgroup v2, `system.slice`, conntrack and libbpf 1.x. Preserve local overrides and confirm the standard observer works first. Leave any existing cgroup policy in place. If an existing policy or the kernel rejects the attachment, keep the standard profile. Never grant CAP_SYS_ADMIN, disable lockdown or run a privileged container to make this work.
+
+Build from the reviewed checkout as a normal user in a private directory. The build host needs Clang with a BPF backend, libbpf headers and Linux userspace headers. The probe only needs the matching object and `libbpf.so.1` at runtime. On Debian 13 or Ubuntu 24.04 with a local build, use the following commands. For an isolated engine substitute `probe-isolated` for `probe`.
+
+```sh
+sudo apt install --no-install-recommends libbpf1 clang gcc linux-libc-dev libbpf-dev
+test -f /sys/fs/cgroup/cgroup.controllers && test -d /sys/fs/cgroup/system.slice
+build=$(mktemp -d)
+clang -target bpf -O2 -g -Wall -Werror -I/usr/include/"$(gcc -dumpmachine)" \
+  -c examples/egress/short.bpf.c -o "$build/short.bpf.o"
+sudo sh examples/install-egress.sh probe --short "$build/short.bpf.o"
+sudo systemctl daemon-reload
+sudo systemctl cat mojatinysec-egress
+sudo systemctl restart mojatinysec-egress
+sudo journalctl -u mojatinysec-egress --since '5 minutes ago'
+```
+
+The installer stages the object and `short.conf` without restarting anything. Treat the object as privileged code. Never use an object from an unverified source. Rebuild and stage it with each observer upgrade. A standard install preserves existing drop-ins. Do not mix the object and reader from different revisions.
+
+Wait for `egress_short_attached` in the current invocation. Check the observer's effective and permitted capabilities after initialization. Both should be zero with the supplied units.
+
+```sh
+pid=$(systemctl show -p MainPID --value mojatinysec-egress)
+sudo grep -E '^(CapEff|CapPrm|NoNewPrivs):' "/proc/$pid/status"
+```
+
+Use a known unit to make a short connection to an approved local peer. Compare its label, destination, port and count in the next complete window and in Fleet if reporting is enabled. The [lab benchmark](pilot-validation.md#short-flow-validation) can check all four protocol families in a disposable VM.
+
+The journal reports `egress_short_counts` for active windows. Missing counters mean zero. `recovered` adds a label where no live match existed, `confirmed` agrees with a live match, `miss` keeps the standard result and `rejected` withholds an uncertain assignment. The counters describe observations before sampling limits. Fleet shows ordinary workload labels, unknown counts and partial coverage. Only the local journal distinguishes recovered and confirmed totals. On attachment or lookup failure, `egress_short_unavailable` identifies the stage. The observer continues with standard attribution and marks windows partial until restart. A failed service start still requires operator attention.
+
+### Return to standard attribution
+
+Move only the installed `/etc/systemd/system/mojatinysec-egress.service.d/short.conf` to a protected backup outside the drop-in directory. Reload systemd and restart the observer. Closing its link descriptor detaches the program. Confirm the new service invocation has no short flow setting or CAP_BPF, verify another fresh window and record any gap. Keep other overrides, container mappings, queued observations and Fleet history intact. Do this before a downgrade to a build without short flow support.
 
 ## Data handling and failure recovery
 

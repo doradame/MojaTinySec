@@ -12,6 +12,7 @@ import socket
 import struct
 import time
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import wire
@@ -119,9 +120,10 @@ def subscribe():
     return sock
 
 
-def receive(sock, owners, pending, quality, now):
+def receive(sock, owners, pending, quality, now, short=False):
     try:
         data, _, flags, sender = sock.recvmsg(65536)
+        stamp = time.monotonic_ns() if short else None
         if sender[0] != 0 or flags & socket.MSG_TRUNC:
             quality["lost"] += 1
             return
@@ -134,7 +136,7 @@ def receive(sock, owners, pending, quality, now):
                 if key not in pending and len(pending) >= 1024:
                     quality["excluded"] += 1
                     continue
-                row = pending.setdefault(key, [now, now, 0])
+                row = pending.setdefault(key, [now, now, 0, stamp])
                 row[1], row[2] = now, row[2]+1
     except (ValueError, KeyError, struct.error):
         quality["lost"] += 1
@@ -145,19 +147,59 @@ def receive(sock, owners, pending, quality, now):
             quality["lost"] += 1
 
 
-def flush(pending, owners, window):
+class ShortFlows:
+    def __init__(self, stack):
+        self.enabled = os.getenv("MTS_EGRESS_SHORT") == "1"
+        self.handles = stack.enter_context(ExitStack())
+        self.stats = Counter()
+        self.read = None
+        if self.enabled:
+            try:
+                from . import short
+                self.read = short.attach(self.handles)
+                self.reconcile = short.reconcile
+            except (OSError, AttributeError, ImportError):
+                self.disable("attach")
+
+    def disable(self, stage):
+        self.handles.close()
+        self.read = None
+        print(json.dumps({"event": "egress_short_unavailable", "stage": stage}), flush=True)
+
+    def supplement(self, pending, owners, live):
+        if self.read:
+            try:
+                self.reconcile(self.read, pending, owners, live, self.stats)
+            except OSError:
+                self.disable("lookup")
+
+    def report(self, window):
+        if self.enabled and not self.read:
+            window.quality["partial"] += 1
+        if self.stats:
+            print(json.dumps({"event": "egress_short_counts", **self.stats}), flush=True)
+            self.stats.clear()
+
+
+def flush(pending, owners, window, short=None):
     if pending:
         resolved, partial = owners.resolve(pending)
         window.quality["partial"] += int(partial)
+        if short:
+            short.supplement(pending, owners, resolved)
         for key, times in pending.items():
-            window.observe(key, resolved.get(key, UNKNOWN), *times)
+            window.observe(key, resolved.get(key, UNKNOWN), *times[:3])
         pending.clear()
 
 
 def run():
     os.umask(0o077)
     aliases, corporate = config(json.loads(Path("/etc/mojatinysec/egress.json").read_bytes()))
-    with subscribe() as sock:
+    with ExitStack() as stack:
+        short = ShortFlows(stack)
+        sock = stack.enter_context(subscribe())
+        if short.read:
+            print(json.dumps({"event": "egress_short_attached"}), flush=True)
         owners = Owners(aliases)
         if not owners.addresses:
             raise RuntimeError("no local address inventory")
@@ -168,12 +210,12 @@ def run():
         start = tick = refresh = time.monotonic()
         while True:
             if select.select([sock], [], [], max(0, tick + 1 - time.monotonic()))[0]:
-                receive(sock, owners, pending, window.quality, int(time.time()))
+                receive(sock, owners, pending, window.quality, int(time.time()), short.read is not None)
             current = time.monotonic()
             if current - tick < 1:
                 continue
             tick = current
-            flush(pending, owners, window)
+            flush(pending, owners, window, short)
             if current - refresh >= 10:
                 owners.refresh()
                 refresh = current
@@ -185,6 +227,7 @@ def run():
                 now = int(time.time())
                 if abs((now - window.start) - (current - start)) > 2 or now-window.start > 120:
                     raise RuntimeError("Egress clock discontinuity")
+                short.report(window)
                 batches = window.batches(now)
                 removed = wire.publish(wire.OUTBOX, batches, now)
                 issues = tuple(k for k in ("lost", "excluded", "partial") if window.quality[k])

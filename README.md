@@ -106,7 +106,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Operations](docs/operations.md) | Commands, trial workflow, Graylog, rollback, and troubleshooting |
 | [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
 | [Fleet Guard](docs/fleet.md) | Private quarantines, probe enrollment, [English and Italian console](docs/fleet.md#fleet-console), and Wazuh coexistence |
-| [Outbound observation](docs/egress.md) | Optional Linux collector, local map, learning and human-approved monitoring expectations |
+| [Outbound observation](docs/egress.md) | Optional Linux collector, [short flow attribution](docs/egress.md#attribute-short-flows), local map, learning and human-approved monitoring expectations |
 | [Pilot results](docs/pilot-validation.md) | Development builds, lab checks, measured costs and outstanding checks |
 | [MojaAgent Inspector](docs/inspector.md) | Optional private case history, questions and scheduled reviews |
 | [VPS services and TLS](docs/fleet.md#vps-services-and-tls) | Opt-in address inventory, controls per ingress port and certificate checks |

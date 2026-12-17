@@ -6,8 +6,8 @@ from pathlib import Path
 
 
 class OptionalInstallation(unittest.TestCase):
-    def stage(self, dest, profile):
-        return subprocess.run(["sh", "examples/install-egress.sh", profile],
+    def stage(self, dest, profile, *extra):
+        return subprocess.run(["sh", "examples/install-egress.sh", profile, *extra],
                               env={"PATH": os.defpath, "DESTDIR": str(dest)}, capture_output=True, timeout=10, check=False)
 
     def test_probe_has_no_coordinator_code_and_does_not_enable_collection(self):
@@ -49,3 +49,23 @@ class OptionalInstallation(unittest.TestCase):
             self.assertTrue((root / "usr/local/sbin/mojatinysec_egress/store.py").exists())
             self.assertFalse((root / "etc").exists())
             self.assertFalse((root / "var").exists())
+
+    def test_short_profile_requires_explicit_probe_object_and_preserves_isolation(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            obj = root / "short.bpf.o"
+            self.assertNotEqual(self.stage(root, "probe", "--short").returncode, 0)
+            self.assertNotEqual(self.stage(root, "probe", "--short", str(obj)).returncode, 0)
+            obj.write_bytes(b"fixture")
+            self.assertNotEqual(self.stage(root, "coordinator", "--short", str(obj)).returncode, 0)
+            modules = root / "usr/local/sbin/mojatinysec_egress"
+            folder = root / "etc/systemd/system/mojatinysec-egress.service.d"
+            for _ in range(2):
+                result = self.stage(root, "probe-isolated", "--short", str(obj))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((modules / "short.py").is_file())
+                self.assertEqual((modules / obj.name).read_bytes(), b"fixture")
+                self.assertIn("CAP_BPF", (folder / "short.conf").read_text())
+                self.assertTrue((folder / "egress-reporting.conf").is_file())
+                self.assertFalse(any(f.is_symlink() for f in root.rglob("*")))
+            self.assertIn(b"short.conf preserved", self.stage(root, "probe-isolated").stdout)
