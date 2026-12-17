@@ -26,7 +26,7 @@ For a broad request such as “set this up for me” or “what is protecting th
 | --- | --- |
 | Protect one site or mail port | Inventory and validate the specific ingress path below. Include only the selected feeds and log sources. |
 | See which VPS, ports and certificates are protected | [Review service coverage](references/coverage.md). Show the local preview before opting into Fleet reporting. |
-| Ask about an incident or schedule a follow-up | [MojaAgent Inspector](references/inspector.md). Check access, data freshness and evidence before interpretation. |
+| Investigate an incident, review priorities or schedule a follow-up | [MojaAgent Inspector](references/inspector.md). Check access, data freshness and evidence before interpretation. |
 | Test Together AI or a private model via LiteLLM | [Check the gateway](references/inspector.md#test-a-litellm-route) with synthetic data before discussing access to operational evidence. |
 | Learn outbound behavior, assess baseline maturity or explain a destination | [Egress Watchdog](references/egress.md). Verify support, data quality and the operator's scope before interpreting a connection or reviewing a proposal. |
 | Identify short TCP or UDP flows | [Check short flow support](references/egress.md#short-tcp-and-udp-flows). Measure unknown owners before offering the optional per-host kernel observer. |

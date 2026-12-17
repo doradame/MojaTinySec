@@ -36,6 +36,7 @@ class Client:
         self.key = secrets.token_bytes(32)
         self.slots = BoundedSemaphore(2)
         self.lock, self.used = Lock(), {}
+        self.outbound = None
 
     def call(self, actor, method, route, fields=None):
         if not self.slots.acquire(False):
@@ -107,6 +108,19 @@ class Client:
                     "expires": str(now + 600)}
             data["sig"] = Actions.signature(self.key, actor, data)
             fields = "".join(f'<input type=hidden name="{k}" value="{esc(v)}">' for k, v in data.items())
+            if kind == "feedback":
+                choices = [("forget", "Forget my decision and notes", "Cancella valutazione e note"),
+                           ("deploy", "Deployment", "Rilascio"), ("update", "Update", "Aggiornamento"),
+                           ("backup", "Backup", "Backup")]
+                if row["status"] == "open":
+                    choices.insert(0, ("watch", "Watch", "Segui"))
+                if brief["can_quiet"]:
+                    choices += [("ack", "Seen · 24h", "Presa in carico · 24h"), ("expected", "Expected", "Prevista")]
+                fields += '<label>'+t("Decision or event", "Valutazione o evento")
+                fields += '<select name=decision required><option value="">—</option>' + "".join(
+                    f'<option value="{v}">{t(a,b)}</option>' for v, a, b in choices) + "</select></label>"
+                fields += f'<label>{t("Private note", "Nota privata")}<input name=text maxlength=160></label>'
+                fields += f'<label>{t("Operation only", "Solo interventi")} UTC<input type=datetime-local name=at></label>'
             if kind == "messages":
                 fields += f'<label>{t("Question", "Domanda")}<input name=text required maxlength=600></label>'
             if kind == "reviews":
@@ -138,6 +152,15 @@ class Client:
                          + t("Resolved", "Risolti")+f' · {int(daily["totals"].get("resolved", 0))}</p><p>'
                          + t("Earliest retained case", "Primo caso conservato")+" · "+local_time(daily["first_case"])
                          + " · "+t("Gaps may hide changes.", "Le lacune possono nascondere variazioni.")+"</p></details>")
+            if attention := data.get("attention"):
+                body += "<h3>"+t("Needs attention", "Da verificare")+f' · {int(attention["count"])} · '
+                body += t("Quiet", "In silenzio")+f' · {int(attention["quiet"])}</h3>'
+                if attention["limited"]:
+                    body += pill(t("Partial list", "Elenco parziale"), "warn")
+                for f in data["focus"][:5]:
+                    if not probe or f["probe"] == probe:
+                        body += "<p>"+link(f["probe"], probe=f["probe"], case=f["case"])+" · "
+                        body += binding(f["binding"])+" · "+pill(f["label"][lang])+"</p>"
             if self.trusted and data.get("write"):
                 for focus in data.get("focus", [])[:5]:
                     case, probe = focus["case"], focus["probe"]
@@ -184,11 +207,29 @@ class Client:
             body += pill(t("Incomplete evidence", "Evidenze incomplete"), "warn")
         body += "<p>" + t("Internet reachability and owner are unknown.",
                           "Raggiungibilità da Internet e processo responsabile da verificare.") + "</p>"
+        brief = row.get("brief")
+        if brief and brief["v"] == 1:
+            body += "<h3>"+t("Investigation", "Indagine")+"</h3>"
+            body += "".join("<p>"+esc(line)+"</p>" for line in brief["lines"][lang][:12])
+            for other in brief["related"][:9]:
+                body += "<p>"+link(other["label"][lang]+" · "+other["probe"], probe=other["probe"], case=other["case"])
+                body += " · "+local_time(other["sampled"])+"</p>"
+            if self.outbound:
+                body += self.outbound(actor, probe, brief["sampled"], now, it)
+            body += "<p>"+t("Timing alone cannot establish cause.", "La coincidenza temporale non prova la causa.")+"</p>"
+            if write:
+                body += "<details><summary>"+t("Private feedback", "Valutazione privata")+"</summary><p>"
+                body += t("Only you can see these notes. Watch and Expected last 7 days. Give a reason without secrets. "
+                          "For deployments, updates and backups enter UTC within one hour of the finding. Otherwise leave time empty.",
+                          "Solo tu puoi vedere le note. Segui e Prevista durano 7 giorni. Indica il motivo senza segreti. "
+                          "Per rilasci, aggiornamenti e backup indica l’ora UTC entro un’ora dal rilievo. Altrimenti lasciala vuota.")
+                body += "</p>"+form("feedback", t("Save", "Salva"), job=brief["token"])+"</details>"
         body += "<h3>" + t("Evidence and assessments", "Evidenze e valutazioni") + "</h3>"
         for ev in row["timeline"]:
             if ev["actor"] != "system":
                 continue
             label = {"opened": t("Case opened", "Caso aperto"),
+                     "investigation": t("Automatic check", "Verifica automatica"),
                      "assessment_queued": t("Assessment queued", "Valutazione in coda"),
                      "assessment_done": t("Assessment", "Valutazione"),
                      "assessment_incomplete": t("Assessment incomplete", "Valutazione incompleta"),
@@ -224,13 +265,16 @@ class Client:
         return body + "</section>"
 
     def submit(self, server, actor, raw, now):
-        pairs = parse_qsl(raw, strict_parsing=True, errors="strict", keep_blank_values=True, max_num_fields=9)
+        pairs = parse_qsl(raw, strict_parsing=True, errors="strict", keep_blank_values=True, max_num_fields=11)
         fields = dict(pairs)
         if len(pairs) != len(fields):
             raise ValueError
         sig = fields.pop("sig", "")
         text = fields.pop("text", "")
         minutes = fields.pop("minutes", "")
+        feedback = fields.get("kind") == "feedback"
+        if feedback:
+            decision, at = fields.pop("decision", ""), fields.pop("at", "")
         if (not self.trusted or set(fields) != {"case", "probe", "kind", "job", "lang", "key", "expires"}
                 or not sig.isascii() or not hmac.compare_digest(sig, Actions.signature(self.key, actor, fields))
                 or not now <= int(fields["expires"]) <= now + 600):
@@ -240,7 +284,11 @@ class Client:
                 or len(text) > 600 or not text.isprintable()):
             raise ValueError
         text = text.strip()
-        if kind == "messages" and text and not minutes:
+        if feedback:
+            if (minutes or not ID.fullmatch(fields["job"]) or len(text) > 160
+                    or decision not in ("watch", "forget", "expected", "ack", "deploy", "update", "backup")):
+                raise ValueError
+        elif kind == "messages" and text and not minutes:
             match = re.fullmatch(
                 r"(?:ricontrolla (?:tra|fra)|(?:check again|recheck) in) ([0-9]+) (?:minut[io]|minutes?)[.!]?",
                 text, re.IGNORECASE)
@@ -257,6 +305,8 @@ class Client:
         redirect = "/?" + urlencode({"view": "inspector", "lang": fields["lang"], "probe": probe, "case": case})
         key = fields["key"]
         payload = {"key": key, "language": fields["lang"], "seconds": delay, "text": text}
+        if feedback:
+            payload = {"key": key, "token": fields["job"], "action": decision, "note": text, "at": at}
         fingerprint = hashlib.sha256(json.dumps([sig, payload]).encode()).digest()
         with self.lock:
             self.used = {k: v for k, v in self.used.items() if v[0] >= now}

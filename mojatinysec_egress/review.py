@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import time
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from threading import Event, Thread
 from urllib.parse import parse_qsl, urlencode
@@ -16,6 +17,7 @@ from mojatinysec_console import Actions
 from mojatinysec_fleet import ADMIN_IDENTITY, NAME, database
 
 from . import baseline, evidence, maturity, trends, wire
+from . import context as correlation
 from .baseline import note, require
 
 SCHEMA = """
@@ -74,6 +76,9 @@ class Desk:
         self.thread = None
         self.cleanup_at = 0
         self.enabled = bool(self.inspector and self.directory and self.operators)
+
+        if self.inspector:
+            self.inspector.outbound = partial(correlation.panel, self)
 
     def start(self):
         self.thread = Thread(target=self.run, name="egress-review", daemon=True)

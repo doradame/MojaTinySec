@@ -100,6 +100,24 @@ class EgressDeskTests(unittest.TestCase):
                  "internet", end-40, end-38, 2] for port in ports]
         return wire.split(rows, end-60, end, {})[0]
 
+    def test_outbound_context_requires_independent_scope_and_active_probe(self):
+        panel = self.server.inspector.outbound
+        self.assertTrue(self.store.accept("demo", self.sample(self.now-50), self.now))
+        stamp = self.now-60
+        self.assertEqual(panel("other", "demo", stamp, self.now, True), "")
+        text = panel("reader", "demo", stamp, self.now, True)
+        self.assertIn("Avvisi in uscita", text)
+        self.assertIn("Rete segnalata", text)
+        self.assertIn("198.51.100.3", text)
+        self.assertIn("incompleta", text)
+        self.assertNotIn("198.51.100.3", panel("alice", "demo", stamp-1800, self.now, False))
+        self.assertIn("Flagged network", panel("alice", "demo", stamp, self.now, False))
+        with patch.object(self.store, "db", side_effect=OSError):
+            self.assertIn("unavailable", panel("alice", "demo", stamp, self.now, False))
+        with fleet.database(self.state) as db:
+            db.execute("UPDATE probes SET revoked=1 WHERE name='demo'")
+        self.assertEqual(panel("alice", "demo", stamp, self.now, False), "")
+
     def test_study_cycle_is_scoped_signed_idempotent_and_bilingual(self):
         with self.store.db() as db:
             plan = baseline.learn(db, "demo", "alice", self.now-1800, 7, "UTC", "shop", [], [], "")

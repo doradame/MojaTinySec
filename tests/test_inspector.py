@@ -124,7 +124,7 @@ class InspectorTests(unittest.TestCase):
         fleet.export_exposure_view(state, view)
         cfg = self.root / "agent.json"
         cfg.write_text(json.dumps({"socket": str(self.sock), "credential": str(self.key), "scope": "demo",
-                                  "state": str(self.root / "cases"), "probes": ["demo"],
+                                  "state": str(self.root / "cases"), "probes": ["demo"], "investigations": True,
                                   "actors": {"alice": {"probes": ["demo"], "write": True},
                                              "reader": {"probes": ["demo"]},
                                              "basic-reader": {"probes": ["demo"], "write": True}},
@@ -180,6 +180,24 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(html.count(message["text"]), 1)
         self.assertIn(review["text"], html)
         self.assertIn("evidence-", html)
+        self.assertIn("Indagine", html)
+        self.assertIn("Next automatic check", fetch(url.replace("lang=it", "lang=en"))[1])
+        self.assertNotIn("Valutazione privata", fetch(url, "reader")[1])
+        feedback = dict(self.form(html, "feedback"), decision="expected", text="<b>private</b>", at="")
+        self.assertEqual(fetch(path, "reader", feedback)[0], 403)
+        self.assertEqual(fetch(path, form=feedback, origin="null")[0], 403)
+        self.assertEqual(fetch(path, form=feedback)[0], 303)
+        self.assertEqual(fetch(path, form=feedback)[0], 303)
+        self.assertEqual(fetch(path, form=dict(feedback, decision="watch"))[0], 403)
+        personal = fetch(url)[1]
+        self.assertIn("&lt;b&gt;private&lt;/b&gt;", personal)
+        self.assertNotIn("<b>private</b>", personal)
+        self.assertNotIn("private&lt;", fetch(url, "reader")[1])
+        self.assertIn("In silenzio · 1", fetch("/?lang=it")[1])
+        self.assertIn("In silenzio · 0", fetch("/?lang=it", "reader")[1])
+        forget = dict(self.form(personal, "feedback"), decision="forget", text="", at="")
+        self.assertEqual(fetch(path, form=forget)[0], 303)
+        self.assertNotIn("private&lt;", fetch(url)[1])
         if os.getenv("MTS_INSPECTOR_SCREEN"):
             for _ in range(40):
                 html = fetch(url)[1]

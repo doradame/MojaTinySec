@@ -13,6 +13,7 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
+- Show optional Inspector investigations, personal feedback and authorized outbound context in both dashboard languages.
 - Add bounded Linux rotation and load tests, a two-guest Docker NAT exercise and visible host package headroom.
 - Show bilingual study readiness, coverage, ownership, new destinations and operator-confirmed cycles in Fleet Outbound.
 - [Outbound observation](docs/egress.md) with a separately installed Linux collector, negotiated transport, bounded history, local map, scoped access and independent change and reputation alerts.
