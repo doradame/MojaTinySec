@@ -269,8 +269,23 @@ class EgressDeskTests(unittest.TestCase):
                     duration="900", reason="test", confirm="yes")
         self.assertEqual(self.fetch(form=form, actor="bob")[0], 403)
         self.assertEqual(self.fetch(form=dict(form, peer="0.0.0.0/0"))[0], 403)
+        status, preview = self.fetch(form=form)
+        self.assertEqual(status, 200)
+        self.assertIn("Conferma blocco", preview)
+        self.assertEqual(poll("", self.credential)[1]["rules"], [])
+        confirmed = self.form(preview, "confirm_block")
+        with self.store.db() as db:
+            db.execute("UPDATE peer_receipts SET seen=seen-180")
+        self.assertEqual(self.fetch(form=confirmed)[0], 403)
+        self.assertNotIn('value="block"', self.fetch()[1])
+        self.assertEqual(poll("", self.credential)[1]["rules"], [])
+        self.assertEqual(self.fetch(form=dict(confirmed, duration="0"))[0], 403)
+        self.assertEqual(self.fetch(form=dict(confirmed, target=confirmed["target"].replace("IT", "FR")))[0], 403)
+        self.desk.block_admins.clear()
+        self.assertEqual(self.fetch(form=confirmed)[0], 403)
+        self.desk.block_admins.add("alice")
         for _ in range(2):
-            self.assertEqual(self.fetch(form=form)[0], 303)
+            self.assertEqual(self.fetch(form=confirmed)[0], 303)
         rules = poll("", self.credential)[1]["rules"]
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0][1:3], ["out", "IT"])
@@ -281,6 +296,41 @@ class EgressDeskTests(unittest.TestCase):
         self.assertIn("Confermato dalla sonda", page)
         self.assertEqual(self.fetch(form=self.form(page, "unblock"))[0], 303)
         self.assertEqual(poll("", self.credential)[1]["rules"], [])
+
+    def test_new_enrollment_drops_blocks_and_rejects_a_previous_confirmation(self):
+        from mojatinysec_egress import blocks
+
+        def poll(token):
+            with hub.database(self.state) as db:
+                row = db.execute("SELECT joined FROM probes WHERE name='demo'").fetchone()
+            return blocks.sync(self.store, "demo", "", self.now, fleet.hash_token(fleet.hash_token(token)), row[0])
+
+        self.desk.block_admins = {"alice"}
+        poll(self.credential)
+        def preview(peer):
+            fields = dict(self.form(self.fetch()[1], "block"), direction="out", peer=peer,
+                          duration="900", reason="reviewed", confirm="yes")
+            return self.form(self.fetch(form=fields)[1], "confirm_block")
+        old = preview("1.1.1.1")
+        hub.revoke(self.state, "demo", self.now)
+        _, invite = fleet.decode_invite(hub.create_invite(self.state, "demo", self.now))
+        with self.assertRaises(hub.Denied):
+            hub.redeem(self.state, invite, self.credential, self.now)
+        new = secrets.token_urlsafe(32)
+        hub.redeem(self.state, invite, new, self.now)
+        self.assertEqual(self.fetch(form=old)[0], 403)
+        self.assertFalse(poll(new)["rules"])
+        self.assertEqual(self.fetch(form=old)[0], 403)
+        self.assertEqual(self.fetch(form=preview("8.8.8.8"))[0], 303)
+        self.assertEqual(len(poll(new)["rules"]), 1)
+        hub.revoke(self.state, "demo", self.now)
+        _, invite = fleet.decode_invite(hub.create_invite(self.state, "demo", self.now))
+        replacement = secrets.token_urlsafe(32)
+        hub.redeem(self.state, invite, replacement, self.now)
+        page = self.fetch()[1]
+        self.assertNotIn('value="unblock"', page)
+        self.assertNotIn('value="block"', page)
+        self.assertFalse(poll(replacement)["rules"])
 
     def test_real_sync_egress_ack_is_independent_of_ingress(self):
         def sync(batch, token):

@@ -3,6 +3,7 @@
 
 import ctypes
 import errno
+import importlib
 import ipaddress
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import secrets
 import select
 import socket
+import stat
 import struct
 import time
 from collections import Counter
@@ -84,7 +86,9 @@ class Incoming:
         self.peers = Counter() if endpoints else None
 
     def observe(self, ip, proto=None, port=None):
-        if zone(ip, self.corporate) != "internet":
+        address = ipaddress.ip_address(ip)
+        if (zone(ip, self.corporate) != "internet" or getattr(address, "is_site_local", False)
+                or getattr(address, "ipv4_mapped", None) is not None):
             return
         try:
             row = self.reader.get(ip) or {}
@@ -93,7 +97,7 @@ class Incoming:
             code = None
         code = code if isinstance(code, str) and re.fullmatch("[A-Z]{2}", code) else "-"
         self.counts[code] += 1
-        if self.peers is not None and proto and port and not getattr(ipaddress.ip_address(ip), "is_site_local", False):
+        if self.peers is not None and proto and port:
             key = (ip, proto, port, code)
             if key in self.peers or len(self.peers) < 256:
                 self.peers[key] += 1
@@ -241,17 +245,19 @@ def flush(pending, owners, window, short=None, process_names=False):
     if pending:
         resolved, partial = owners.resolve(pending)
         window.quality["partial"] += int(partial)
-        if short:
-            short.supplement(pending, owners, resolved)
         names = {}
-        if process_names:
+        if process_names and not partial:
             candidates = {key for key, owner in resolved.items() if owner != UNKNOWN and pending[key][2] == 1}
             if candidates:
                 workloads = {resolved[key] for key in candidates}
-                checked, _ = owners.proc_owners(candidates, budget=0.45, names=names, workloads=workloads)
+                checked, incomplete = owners.proc_owners(candidates, budget=0.45, names=names, workloads=workloads)
+                # A partial scan may have missed another owner of a shared socket.
                 names = {key: name for key, name in names.items()
-                         if key in checked and checked[key][0] == resolved[key][0]
+                         if not incomplete and key in checked and checked[key][0] == resolved[key][0]
                          and checked[key][2] == resolved[key][2]}
+        if short:
+            # Closed flows can get a workload, never a later socket's executable.
+            short.supplement(pending, owners, resolved)
         for key, times in pending.items():
             window.observe(key, resolved.get(key, UNKNOWN), *times[:3], names.get(key, ""))
         pending.clear()
@@ -265,13 +271,17 @@ def run():
         incoming = None
         if settings.get("incoming_countries"):
             try:
-                import maxminddb
+                maxminddb = importlib.import_module("maxminddb")
             except ImportError:
                 print(json.dumps({"event": "ingress_country_unavailable", "reason": "reader"}), flush=True)
             else:
-                errors = (OSError, ValueError, AttributeError, maxminddb.InvalidDatabaseError)
+                errors = (OSError, ValueError, AttributeError, TypeError, OverflowError, maxminddb.InvalidDatabaseError)
                 try:
-                    reader = stack.enter_context(maxminddb.open_database("/etc/mojatinysec/egress-country.mmdb"))
+                    path = "/etc/mojatinysec/egress-country.mmdb"
+                    info = os.lstat(path)
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                        raise ValueError("unsafe country database")
+                    reader = stack.enter_context(maxminddb.open_database(path))
                     incoming = Incoming(reader, corporate, errors, endpoints=settings.get("incoming_endpoints", False))
                 except errors:
                     print(json.dumps({"event": "ingress_country_unavailable", "reason": "database"}), flush=True)

@@ -151,11 +151,11 @@ def render(desk, data, actor, options, now):
         jobs = db.execute("""SELECT * FROM reviews WHERE probe=? AND (mode='plan' OR actor=?)
                           ORDER BY created DESC,rowid DESC LIMIT 20""", (probe, actor)).fetchall()
         if manage:
-            requested = [list(r) for r in blocks.active(db, probe, now)]
+            requested, receipt = blocks.snapshot(db, probe, now, desk.enrollments({probe}).get(probe))
+            change_key = blocks.revision(db, probe, requested)
             authors = {r["id"]: (r["actor"], r["reason"]) for r in db.execute(
                 "SELECT id,actor,reason FROM peer_rules WHERE probe=? AND removed IS NULL AND (expires=0 OR expires>?)",
                 (probe, now))}
-            receipt = db.execute("SELECT seen,applied FROM peer_receipts WHERE probe=?", (probe,)).fetchone()
         if probe:
             quality = desk.store.coverage(db, probe, start, now)
             if plan:
@@ -183,7 +183,7 @@ def render(desk, data, actor, options, now):
                + options_for("conformance", "Baseline", "expected alert review private_only no_baseline unattributed")
                + text("evidence", t("Evidence ID", "ID evidenza"), 24) + "</div></details></form>")
     content = CSS + section(t("Outbound connections", "Connessioni in uscita"),
-        f'<p>{clock(start)} → {clock(now)} UTC · {t("Observation only · no blocks", "Sola osservazione · nessun blocco")}</p>'
+        f'<p>{clock(start)} → {clock(now)} UTC · {t("Observed attempts · traffic alone never triggers a block", "Tentativi osservati · nessun blocco automatico dal traffico")}</p>'
         + '<details class=out-filter><summary>'+t("Filters", "Filtri")+" · "+esc(probe or t("All probes", "Tutte le sonde"))
         + f' · {days}d' + (" · "+esc(" / ".join(selected.values())) if selected else "") + "</summary>"
         + filters + '</details>' + f'<p>{t("New tracked flows", "Nuovi flussi tracciati")} · {totals[0] or 0}　IP · {totals[1]}　'
@@ -197,7 +197,7 @@ def render(desk, data, actor, options, now):
                 + link(t("All countries", "Tutti i paesi"), country="")+"</details>"
                 + "<p>" + " · ".join(link(tr(zone)+" "+str(count), zone=zone) for zone, count in networks)+"</p>")
     if manage:
-        online = receipt and receipt["seen"] >= now-150
+        online = receipt and now-150 <= receipt["seen"] <= now
         revision = wire.digest(requested)
         if not online:
             status = t("Waiting for the local firewall agent", "In attesa del servizio firewall locale")
@@ -205,7 +205,15 @@ def render(desk, data, actor, options, now):
             status = t("Confirmed by probe", "Confermato dalla sonda")
         else:
             status = t("Pending confirmation", "In attesa di conferma")
-        controls = "<p>"+esc(probe)+" · "+status+"</p>"
+        controls = "<p>"+esc(probe)+" · "+pill(status, "ok" if online and receipt["applied"] == revision else "warn")+"</p>"
+        if receipt:
+            controls += "<p>"+t("Last firewall report", "Ultimo riscontro firewall")+" · "+clock(receipt["seen"])+" UTC</p>"
+        if not online:
+            controls += "<p>"+t("Check the local peer-blocks timer and journal. Earlier blocks may still be active.",
+                                "Verifica timer e log di peer-blocks sulla sonda. I blocchi precedenti potrebbero essere ancora attivi.")+"</p>"
+        elif receipt["applied"] != revision:
+            controls += "<p>"+t("Requested state below. Wait for the next local check before assuming the change is active.",
+                                 "Di seguito le regole richieste. Attendi il prossimo riscontro locale per verificarne l’applicazione.")+"</p>"
         directions = {"out": t("Outbound", "Uscita"), "in": t("Inbound", "Ingresso")}
         permanent = t("Until removed", "Fino a revoca")
         if requested:
@@ -218,7 +226,7 @@ def render(desk, data, actor, options, now):
             choice = selected.get("destination") or selected.get("country", "")
             if choice == "-":
                 choice = ""
-            controls += form("block", t("Block", "Blocca"),
+            controls += form("block", t("Review block", "Verifica blocco"),
                 text("peer", t("Public IP, CIDR or country code", "IP pubblico, CIDR o codice paese"), 64, True, choice)
                 + select("direction", t("Direction", "Direzione"),
                          [("", t("Choose direction", "Scegli direzione")), *directions.items()], any_value=False, required=True)
@@ -227,7 +235,7 @@ def render(desk, data, actor, options, now):
                 + text("reason", t("Reason", "Motivo"), 160, True)
                 + '<label><input type=checkbox name=confirm value=yes required> '
                 + t("I confirm all ports and workloads on this probe", "Confermo tutte le porte e i workload di questa sonda")
-                + "</label>", revision)
+                + "</label>", change_key)
         content += '<div id="peer-blocks">' + section(t("Peer blocks", "Blocchi di rete"), controls) + "</div>"
     records = []
     for row in results[:50]:

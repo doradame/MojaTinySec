@@ -556,8 +556,7 @@ def geo_blocks(path, countries):
     return blocks
 
 
-def dbip_blocks(path, countries):
-    blocks = []
+def dbip_ranges(path, countries):
     found = set()
     try:
         with feed_file(path, MAX_GEO_BYTES) as raw:
@@ -569,14 +568,22 @@ def dbip_blocks(path, countries):
                         first, last = ipaddress.ip_address(start), ipaddress.ip_address(end)
                         if first.version != last.version:
                             raise ValueError(f"mixed IP address families in DB-IP file {path}, line {rows.line_num}")
+                        if last < first:
+                            raise ValueError(f"reversed range in DB-IP file {path}, line {rows.line_num}")
                         found.add(country)
-                        blocks.extend(ipaddress.summarize_address_range(first, last))
-                        if len(blocks) > MAX_GEO_RANGES:
-                            raise ValueError("too many DB-IP ranges in the selected countries")
+                        yield country, first, last
     except EOFError as error:
         raise ValueError(f"incomplete DB-IP file: {path}") from error
     if missing := countries - found:
         raise ValueError("no GeoIP ranges for " + ", ".join(sorted(missing)))
+
+
+def dbip_blocks(path, countries):
+    blocks = []
+    for _, first, last in dbip_ranges(path, countries):
+        blocks.extend(ipaddress.summarize_address_range(first, last))
+        if len(blocks) > MAX_GEO_RANGES:
+            raise ValueError("too many DB-IP ranges in the selected countries")
     return blocks
 
 
@@ -5700,7 +5707,8 @@ def main():
     fleet_arguments(commands)
     http_guard_arguments(commands)
     audit_test_argument(commands)
-    commands.add_parser("peer-blocks", help="reconcile the separately authorized Fleet peer firewall")
+    peer = commands.add_parser("peer-blocks", help="reconcile the separately authorized Fleet peer firewall")
+    peer.add_argument("--check", action="store_true", help="check the uplink, Fleet DNS and local exemptions without applying rules")
     commands.add_parser("check", help="validate configuration and local data")
     feed_check = commands.add_parser("check-feed", help="validate a proposed replacement for one configured feed")
     feed_check.add_argument("provider", choices=("geo", "local-csv", "reportedip", "spamhaus-drop", "crowdsec"))
@@ -5827,9 +5835,15 @@ def main():
     try:
         if args.command == "peer-blocks":
             require_profile("probe")
-            from mojatinysec_egress.blocks import reconcile
-
-            reconcile(sys.modules[__name__])
+            try:
+                from mojatinysec_egress import blocks
+            except ImportError as error:
+                raise ValueError("install the matching Egress probe add-on before using peer-blocks") from error
+            if args.check:
+                report = blocks.preflight(sys.modules[__name__])
+                print(json.dumps(report))
+                return int(not report["fleet_exempt"])
+            blocks.reconcile(sys.modules[__name__])
             return 0
         if args.command == "ssh-trial":
             return ssh_policy_trial(args)

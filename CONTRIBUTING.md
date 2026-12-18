@@ -13,6 +13,10 @@ sh -n install.sh
 sh -n tests/firewall-smoke.sh
 ```
 
+For traffic changes, run `PYTHONPATH=. python3 tests/benchmark_egress_sync.py` with and without `--context` for the TLS replay. With Playwright and its Chromium browser installed in a development environment, run `PYTHONPATH=. python3 tests/traffic-browser.py` to exercise the bilingual Control Room against loopback fixtures. No production service or external IP lookup is required.
+
+Only inside a disposable Linux guest with nftables, iproute2, util-linux and iputils-ping, run `sudo unshare -n env PYTHONPATH=. python3 -B tests/peer-firewall.py`. The test requires an empty namespace and creates a second one for its peer. It never needs a route to the Internet.
+
 Run `PYTHONPATH=. python3 tests/benchmark_pulse.py` on Linux before tagging a release. The [footprint check](docs/pulse.md#release-budget) runs on pull requests, main and version tags. Record the JSON for comparison and investigate a failed budget before publishing.
 
 CI also lints and type-checks every change. To run the same checks locally, `pip install ruff mypy coverage` and run:

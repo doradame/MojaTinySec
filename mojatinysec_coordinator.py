@@ -216,8 +216,9 @@ def redeem(path, invite, node_token, now):
             raise Denied("Fleet Guard probe limit reached")
         db.execute("INSERT INTO probes (name,token,joined) VALUES (?,?,?) "
                    "ON CONFLICT(name) DO UPDATE SET token=excluded.token, joined=excluded.joined, "
-                   "seen=0, mode='observe', applied=0, revoked=0 WHERE probes.revoked=1", (probe, node_hash, now))
-        if not db.execute("SELECT 1 FROM probes WHERE name=? AND token=?", (probe, node_hash)).fetchone():
+                   "seen=0, mode='observe', applied=0, revoked=0 WHERE probes.revoked!=0 AND probes.token!=excluded.token",
+                   (probe, node_hash, now))
+        if not db.execute("SELECT 1 FROM probes WHERE name=? AND token=? AND revoked=0", (probe, node_hash)).fetchone():
             raise Denied("probe already enrolled")
         db.execute("UPDATE invites SET redeemed=? WHERE token=?", (node_hash, digest))
     return probe
@@ -1115,7 +1116,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw) != int(lengths[0]):
                 raise ValueError
             content = actions.submit(self.server, actor, raw.decode("ascii"), int(time.time()))
-            if inspector or outbound or (access and content.startswith("/?")):
+            if inspector or ((outbound or access) and content.startswith("/?")):
                 self.respond(303, {}, headers=(("Location", content),))
                 return
         except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
@@ -1188,7 +1189,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise Denied("probe is not authorized")
                 node_token = headers[0][7:]
                 with database(self.server.path) as db:
-                    polling_probe = authorized_probe(db, hash_token(node_token))
+                    authorized_probe(db, hash_token(node_token))
             body = self.rfile.read(int(lengths[0]))
             if len(body) != int(lengths[0]):
                 raise ValueError("incomplete Fleet Guard request")
@@ -1203,7 +1204,13 @@ class Handler(BaseHTTPRequestHandler):
             elif self.server.desk and isinstance(payload, dict) and set(payload) == {"peer_blocks"}:
                 from mojatinysec_egress import blocks
 
-                answer = blocks.sync(self.server.egress, polling_probe, payload["peer_blocks"], now)
+                with database(self.server.path) as db:
+                    db.execute("BEGIN")
+                    digest = hash_token(node_token)
+                    polling_probe = authorized_probe(db, digest)
+                    joined = db.execute("SELECT joined FROM probes WHERE name=?", (polling_probe,)).fetchone()[0]
+                    answer = blocks.sync(self.server.egress, polling_probe, payload["peer_blocks"], now,
+                                         hash_token(digest), joined)
             else:
                 extensions = {}
                 probe, leases, created = sync(self.server.path, node_token, payload, now, optional_reply=extensions)

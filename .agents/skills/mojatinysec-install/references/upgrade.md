@@ -18,6 +18,8 @@ Check the installed profile, receipt and excluded paths before restarting. Verif
 
 ## Prepare a recoverable canary
 
+For mixed probe versions, map permissions, process reporting, inbound endpoints or peer blocks, follow [Traffic and Control Room](traffic.md). Inventory existing manual rules and the recovery path before changing enrollment or rolling back.
+
 For a fleet with multiple generations, use [the pilot checklist](pilot.md) and keep the deployment profile for each node. A checkout can contain a newer CLI than the running services. Check both. Keep signed release installations on their approved release channel. The optional Egress package and MojaAgent use separate installation paths. A core upgrade alone does not update those copies or the MCP reader. Report any optional_unverified entry separately. Verify local provenance and use the [matched Egress upgrade and rollback](egress.md) before resuming the observer. Do not infer extension integrity from the core signature.
 
 - Take a verified, private backup before the first change. Include the main SQLite database, the outbound side database if present, agent state, private config, enrollment and signing files, images, systemd overrides and the ordered Compose arguments. Use a private destination and umask 077. Restore a copy offline and check integrity, UID and mode 0600. A structurally valid but group-readable Fleet database can cause HTTP 400 on sync. Check mode before resetting credentials.

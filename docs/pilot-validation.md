@@ -2,6 +2,21 @@
 
 **Recommendation** — Use one noncritical observing canary for the next authorized pilot. Keep the existing ingress policy, preserve a recovery path and measure at least one deployment, backup and quiet period. The tests below cover development revisions. They do not qualify a stable release or authorize production changes.
 
+## Process map and manual firewall lab checks
+
+These checks cover the development branch based on `4d0cc65`. Results use synthetic data. They do not establish production latency, classification accuracy or a safe deployment on a particular VPS.
+
+| Exercise | Result |
+| --- | --- |
+| Upgrade compatibility | Local TLS with certificate validation enabled. Probes from v0.2.0, v0.2.1-rc.1, v0.3.0-rc.1 and v0.3.0-rc.2 each completed two authenticated exchanges with the development coordinator. No live credentials or pilot hosts were used. |
+| Firewall | Disposable Debian 13 and Ubuntu 24.04 guests. Two isolated network namespaces exercised IPv4 and IPv6 directions, reply traffic, exemptions, chain repair, missing-table recovery, rule removal and country timeout. The control response was simulated. |
+| Browser | Chromium with synthetic reports and offline locations. Checked 390, 768, 1280 and 1420 pixel widths, English and Italian, refresh during route selection, pausing, a 503 followed by recovery and loss of access. |
+| Core footprint | The Linux Pulse smoke measured 431,702 installed bytes for standalone and 475,875 for the Fleet probe, excluding optional Egress files. Standalone peak RSS stayed below 45 MiB with Pulse off and on. Both runs passed the smoke budgets. |
+| Egress transport | Four windows, 320 outbound rows, 13 loopback TLS exchanges including a duplicate. Unique serialized batches occupied 35,224 bytes without context and 41,720 with executable labels and 128 inbound peers. Retried data added 3,468 and 4,708 bytes respectively. Both runs recorded the original totals exactly once. These sizes exclude HTTP and TLS overhead. |
+| Country policy generation | A local run generated an nftables script for eight countries from 65,536 interleaved synthetic ranges in 0.50 CPU seconds. Peak process RSS increased by about 10.4 MiB. This measures the Python generator alone and excludes kernel set storage. |
+
+Before rollout, use one authorized canary with a recovery console. Test actual SSH and DNS exemptions, the public gateway and SSO, both Internet address families, forwarded and NATed Docker traffic and country database updates. Compare attribution, CPU, RSS, queue lag, event loss and disk growth over a full operational week. Verify a timed unblock and a return to the previous deployment before expanding.
+
 ## Revisions and environments
 
 | Component | Revision and scope |

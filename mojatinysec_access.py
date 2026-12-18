@@ -214,6 +214,12 @@ def confirmation(lang, user, old, new, values, reduced):
     if reduced:
         warning = ("Senza il ruolo Operatore, i permessi di gestione vengono ridotti a lettura."
                    if it else "Without the operator role, management permissions are reduced to read access.")
+    if not new["suspended"] and (new["all"] == "block" or "block" in new["probes"].values()):
+        warning = ("Il profilo consente blocchi manuali in entrambe le direzioni, su tutte le porte, anche in osservazione."
+                   if it else "This profile permits manual blocks in both directions on every port, even in observe mode.")
+    elif new["suspended"]:
+        warning = ("La sospensione nega l’accesso a Fleet. I blocchi esistenti restano attivi."
+                   if it else "Suspension denies Fleet access. Existing blocks remain active.")
     before = describe(old, lang) if old else ("Nuovo profilo" if it else "New profile")
     back = esc(address(lang, user if old else "", not old))
     return page(lang, f"""<main class="confirm"><a href="{back}">← {"Indietro" if it else "Back"}</a>

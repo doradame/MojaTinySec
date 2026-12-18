@@ -33,6 +33,8 @@ Check the [native package](../../../../docs/releases.md#native-host-profiles) on
 
 ## Console preferences and integrations
 
+For mixed probe versions, map permissions, process reporting, inbound endpoints or peer blocks, follow [Traffic and Control Room](traffic.md). Inventory existing manual rules and the recovery path before changing enrollment or rolling back.
+
 1. Identify the running build, gateway and Compose project. Read the [console guide](../../../../docs/fleet.md) and [integration procedure](../../../../docs/fleet-integrations.md). For timed views select 30, 60 or 120 seconds and bookmark the filtered URL. Watch a new timestamp, open a detail and verify the timer pauses. Save edits or reload to resume. Off removes the interval. This does not change probe frequency.
 2. On bundled SSO, verify both factors in a private browser. Offer the 30-day box only on a trusted personal device. Explain the shorter ordinary session, possible early sign-out after restart and the risk of leaving a refreshing display unlocked. Use `FLEET_REMEMBER_30D=0` to remove the option on shared consoles. Preserve private state, rebuild the branded image and recreate Authelia when upgrading. Never capture the cookie value.
 3. For web controls, confirm named admins and any permitted GELF destinations. Preserve overrides, environment, state and gateway. Set only the intended `FLEET_INTEGRATION_ADMINS` and `FLEET_GRAYLOG_TARGETS`, validate quietly and recreate the coordinator. Test an authorized and an unrelated identity. Keep authentication, Resend and model authorization outside this interface.

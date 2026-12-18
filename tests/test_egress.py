@@ -157,6 +157,25 @@ class CollectorTests(unittest.TestCase):
             (pid / "fd/4").unlink()
             self.assertEqual(who.proc_owners({self.key})[0], {})
 
+    def test_process_only_for_complete_live_matches(self):
+        live = ("web.service", "a"*16, "unit")
+        for partial, late, expected in ((True, False, False), (False, True, False), (False, False, True)):
+            window = collector.Window(self.now, [])
+            def named(keys, *, names, partial=partial, **kwargs):
+                names[self.key] = "nginx"
+                return {self.key: live}, partial
+            who = Mock()
+            who.resolve.return_value = ({} if late else {self.key: live}, False)
+            who.proc_owners.side_effect = named
+            short = Mock()
+            short.supplement.side_effect = lambda pending, owners, matches: matches.update({self.key: live})
+            collector.flush({self.key: [self.now, self.now, 1, None]}, who, window, short, True)
+            row = window.batches(self.now+60)[0]["rows"][0]
+            self.assertEqual(row[0], "web.service")
+            self.assertEqual(row[10:], ["nginx"] if expected else [])
+            if late:
+                who.proc_owners.assert_not_called()
+
     def test_reservoir_tail_survives_and_disk_is_bounded(self):
         with patch("mojatinysec_egress.collector.secrets.randbelow", return_value=0):
             for port in range(1, collector.LIMIT+2):
@@ -257,7 +276,7 @@ class FlowContextTests(unittest.TestCase):
         from mojatinysec_egress import blocks
 
         config = {"interface": "eth0", "protect": ["1.1.1.1"], "dbip": "/tmp/test"}
-        reader = Mock(return_value=[ipaddress.ip_network("8.8.8.0/24")])
+        reader = Mock(return_value=[("US", ipaddress.ip_address("8.8.8.0"), ipaddress.ip_address("8.8.8.255"))])
         rules = [["a"*24, "out", "US", 0], ["b"*24, "in", "2606:4700::/32", 1000]]
         text = blocks.ruleset(config, rules, 900, reader)
         self.assertIn("timeout 100s", text)
@@ -265,13 +284,49 @@ class FlowContextTests(unittest.TestCase):
         self.assertIn("peer_in ip6 saddr @rb", text)
         self.assertLess(text.index("1.1.1.1/32 return"), text.index("counter drop"))
         self.assertNotIn("2606:4700", blocks.ruleset(config, rules, 1000, reader))
-        for value in ("0.0.0.0/0", "10.0.0.1", "::1", "8.8.8.8; drop", "8.8.8.8/24"):
+        for value in ("0.0.0.0/0", "172.0.0.0/8", "100.0.0.0/8", "10.0.0.1", "::1", "8.8.8.8; drop", "8.8.8.8/24"):
             with self.assertRaises(ValueError):
                 blocks.target(value)
 
-    def test_country_intervals_preserve_gaps_and_families(self):
-        from mojatinysec_egress.blocks import intervals
+    def test_only_matching_enrollment_recovers_after_outage(self):
+        import mojatinysec_fleet as fleet
+        from mojatinysec_egress import blocks
 
-        nets = list(map(ipaddress.ip_network, ["8.8.8.128/25", "8.8.8.0/25", "8.8.9.1/32", "2606:4700::/128"]))
-        self.assertEqual(intervals(nets, 4), ["8.8.8.0-8.8.8.255", "8.8.9.1"])
-        self.assertEqual(intervals(nets, 6), ["2606:4700::"])
+        config = {"interface": "uplink", "protect": ["1.1.1.1"], "probe": "demo", "credentials": "/unused"}
+        url = "https://fleet.example.test"
+        cache = {"identity": wire.digest(["peer-cache", "demo", url, "initial"]),
+                 "rules": [["a"*24, "out", "8.8.8.8", 0], ["b"*24, "in", "8.8.4.4", 100]]}
+        with tempfile.TemporaryDirectory() as work:
+            state = Path(work)
+            (state / "applied").touch()
+            for credential, status, recover in (("initial", 503, True), ("initial", 403, False),
+                                                 ("replacement", 503, False)):
+                core = Mock()
+                with (patch.object(fleet, "credentials", return_value=(url, credential)),
+                      patch.object(fleet, "request", side_effect=fleet.RequestRejected(status)),
+                      patch.object(wire, "read_file", return_value=wire.encode(cache)),
+                      patch.object(blocks, "fingerprint", return_value=None),
+                      self.assertRaises(fleet.RequestRejected)):
+                    blocks.update(core, state, config)
+                self.assertEqual(core.nft.called, recover)
+                if recover:
+                    script = core.nft.call_args.kwargs["script"]
+                    self.assertIn("8.8.8.8", script)
+                    self.assertNotIn("8.8.4.4", script)
+
+    def test_country_intervals_preserve_gaps_and_families(self):
+        import mojatinysec as core
+        from mojatinysec_egress.blocks import country_members
+
+        with tempfile.TemporaryDirectory() as root:
+            data = Path(root) / "country.csv"
+            data.write_text("8.8.8.128,8.8.8.255,US\n8.8.8.0,8.8.8.127,US\n8.8.9.0,8.8.9.0,CA\n"
+                            "8.8.9.1,8.8.9.1,US\n2606:4700::,2606:4700::,US\n")
+            reader = Mock(wraps=core.dbip_ranges)
+            members = country_members({"dbip": str(data)}, {"US", "CA"}, reader)
+            reader.assert_called_once()
+            self.assertEqual(members["US"][4], ["8.8.8.0-8.8.8.255", "8.8.9.1"])
+            self.assertEqual(members["US"][6], ["2606:4700::"])
+            self.assertEqual(members["CA"][4], ["8.8.9.0"])
+            with self.assertRaises(ValueError):
+                country_members({"dbip": str(data)}, {"US", "IT"}, reader)

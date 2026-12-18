@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including IPinfo, dashboard auto-refresh, remembered sessions, Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Fleet Control Room, process names, inbound traffic coverage, per-probe access, manual peer blocks, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including IPinfo, dashboard auto-refresh, remembered sessions, Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
 ---
 
 # Install MojaTinySec
@@ -28,6 +28,8 @@ For a broad request such as “set this up for me” or “what is protecting th
 | See which VPS, ports and certificates are protected | [Review service coverage](references/coverage.md). Show the local preview before opting into Fleet reporting. |
 | Investigate an incident, review priorities or schedule a follow-up | [MojaAgent Inspector](references/inspector.md). Check access, data freshness and evidence before interpretation. |
 | Test Together AI or a private model via LiteLLM | [Check the gateway](references/inspector.md#test-a-litellm-route) with synthetic data before discussing access to operational evidence. |
+| Understand a route, fix a silent map or grant access | [Traffic and Control Room](references/traffic.md). Verify the selected scope, latest samples and consent before collecting more data. |
+| Block a peer or country on one uplink | [Check impact and recovery](references/traffic.md#manual-peer-blocks). Use ingress port policy for a single service. Manual peer blocks apply across ports even in observe mode. |
 | Learn outbound behavior, assess baseline maturity or explain a destination | [Egress Watchdog](references/egress.md). Verify support, data quality and the operator's scope before interpreting a connection or reviewing a proposal. |
 | Identify short TCP or UDP flows | [Check short flow support](references/egress.md#short-tcp-and-udp-flows). Measure unknown owners before offering the optional per-host kernel observer. |
 | Remember a task without monitoring a server | Use the [standalone reminder profile](references/inspector.md#standalone-reminders). It runs independently of Fleet. |

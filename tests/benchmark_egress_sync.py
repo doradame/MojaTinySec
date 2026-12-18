@@ -1,5 +1,6 @@
 """Offline TLS replay and latency smoke. Run with PYTHONPATH=. python3 tests/benchmark_egress_sync.py."""
 
+import argparse
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import mojatinysec_fleet as fleet
 from mojatinysec_egress import wire
 
 
-def replay(root):
+def replay(root, *, context=False):
     cert, key, state = root/"test.pem", root/"test.key", root/"fleet.db"
     subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                     "-days", "1", "-keyout", str(key), "-out", str(cert), "-subj", "/CN=fleet.test",
@@ -41,7 +42,14 @@ def replay(root):
         t = now-60*(4-i)
         rows = [["shop.service", "b"*16, "unit", "tcp", f"192.0.2.{j}", 443, "internet", t, t+10, 1]
                 for j in range(1, 81)]
-        wire.publish(queue, wire.split(rows, t, t+60, {}), now)
+        if context:
+            for row in rows:
+                row.append("nginx")
+        batches = wire.split(rows, t, t+60, {})
+        if context:
+            batches[0].update(incoming={"US": 32}, sources=[
+                [f"8.8.8.{j}", "tcp", 443, "US", 1] for j in range(1, 33)])
+        wire.publish(queue, batches, now)
     files = wire.pending(queue)
     size = sum(p.stat().st_size for p in files)
     original, first = files[0], files[0].read_bytes()
@@ -58,6 +66,8 @@ def replay(root):
             data = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
             probe.exchange(data, None)
             assert fleet.EGRESS in probe.coordinator["capabilities"]
+            if context:
+                assert {fleet.FLOW_CONTEXT, fleet.FLOW_ENDPOINTS} <= set(probe.coordinator["capabilities"])
             samples = []
             start = time.process_time()
             children = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -73,6 +83,9 @@ def replay(root):
             workers = resource.getrusage(resource.RUSAGE_CHILDREN)
             with server.egress.db(write=False) as db:
                 assert db.execute("SELECT SUM(count) FROM observations").fetchone()[0] == 320
+                if context:
+                    assert db.execute("SELECT SUM(count) FROM ingress_peers").fetchone()[0] == 128
+                    assert db.execute("SELECT process FROM executables").fetchone()[0] == "nginx"
             assert not wire.pending(queue)
             print(json.dumps({"syncs": len(samples), "unique_bytes": size, "retried_bytes": len(first),
                               "p95_ms": round(sorted(samples)[math.ceil(.95*len(samples))-1], 2),
@@ -84,5 +97,8 @@ def replay(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--context", action="store_true", help="Include process labels and synthetic inbound endpoints")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        replay(Path(work))
+        replay(Path(work), context=args.context)

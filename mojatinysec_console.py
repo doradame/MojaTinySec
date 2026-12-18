@@ -194,6 +194,8 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         pairs = {"lang": lang, "range": period, "view": view, **filters, **change}
         if pairs["view"] in ("integrations", "access"):
             pairs = {"view": pairs["view"], "lang": pairs["lang"]}
+        if pairs["view"] == "access" and view == "access" and "lang" in change:
+            pairs.update({k: v for k, v in (selection or {}).items() if k in ("user", "new")})
         if pairs["view"] == "egress":
             retained = selection if view == "egress" and selection else {}
             pairs = {**retained, "lang": lang, "probe": filters["probe"], "view": "egress", **change}
@@ -288,7 +290,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     modern = view == "all" and '<section id="traffic-map"' in traffic
     attribution = info.credit() if info and view != "integrations" else ""
     credit = "" if modern else attribution
-    if view != "integrations" and not modern:
+    if view not in ("access", "integrations") and not modern:
         links = []
         for seconds in ("0", "30", "60", "120"):
             params = {**(selection or {}), "lang": lang, "view": view}
@@ -535,10 +537,12 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
             heading = t(f"{enrolled-on} probes without contact", f"Sonde senza contatto · {enrolled-on}")
         elif issues_total:
             heading = t("Checks needed", "Verifiche richieste")
+        elif blind:
+            heading = t("Online · incomplete coverage", "Online · copertura incompleta")
         else:
             heading = t("All probes online", "Tutte le sonde online")
         jump = "#checks" if problems or blind else "#fleet"
-        status = "urgent" if on < enrolled or alerting else "check" if issues_total else ""
+        status = "urgent" if on < enrolled or alerting else "check" if issues_total or blind else ""
         summary_line = (f'<div class="state-line {status}"><a href="{jump}">{heading}</a>'
                         f'<span>Pulse {sampled}/{enrolled} · Watchdog {observed}/{enrolled}</span>')
         if blind:
@@ -546,8 +550,8 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         summary_line += '</div>'
         tiles = tile("fleet", t("Fleet", "Flotta"), f"{on}<em> / {enrolled}</em>",
                      t("Probes online", "Sonde online"), "#fleet", "M3 4H21V10H3Z M3 14H21V20H3Z M6 7H8 M6 17H8")
-        tiles += tile("defense", t("Protection","Protezione"), f"{enforced}<em> / {enrolled}</em>",
-                      t("Online in enforce", "Online in enforce"), "#policies", "M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6Z M8 12L11 15L16 9")
+        tiles += tile("defense", t("Fleet protection","Protezione Fleet"), f"{enforced}<em> / {enrolled}</em>",
+                      t("Online in enforce mode", "Online in modalità enforce"), "#policies", "M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6Z M8 12L11 15L16 9")
         tiles += tile("blocks", t("Local blocks","Blocchi locali"), fmt(bans),
                       f'<time id="ban-start" data-start="{start_hour}">' + t("Since ", "Dal ") +
                       datetime.fromtimestamp(start_hour, timezone.utc).strftime("%d/%m · %H UTC") + '</time>'

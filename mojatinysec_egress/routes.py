@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Endpoint flow routes and optional current coordinator resolver hints."""
 
+import importlib
 import ipaddress
 import json
 import os
@@ -101,12 +102,15 @@ def script_hash():
 
 @lru_cache(maxsize=1)
 def city_reader(path, mtime):
-    import maxminddb
+    maxminddb = importlib.import_module("maxminddb")
 
     reader = maxminddb.open_database(str(path))
-    if reader.metadata().database_type != "DBIP-City-Lite":
+    try:
+        if reader.metadata().database_type != "DBIP-City-Lite":
+            raise ValueError("unexpected City database")
+    except Exception:
         reader.close()
-        raise ValueError("unexpected City database")
+        raise
     return reader
 
 
@@ -122,6 +126,10 @@ def location(reader, ip):
         name = row.get("city", {}).get("names", {}).get("en", "")
         code = row.get("country", {}).get("iso_code", "")
         # Same equirectangular projection as world.json. Keep precision for zoom.
+        if not isinstance(name, str) or not name.isprintable():
+            name = ""
+        if not isinstance(code, str) or not re.fullmatch("[A-Z]{2}", code):
+            code = ""
         return [round(540 + 3*lon, 4), round(261 - 3*lat, 4), name[:80], code]
     except Exception:  # MMDB errors are optional enrichment failures.
         return None
@@ -211,7 +219,8 @@ def activity(store, scope, manage, data, now):
         # No sample is different from a sample with no Internet traffic.
         for probe, bucket, samples, incomplete in db.execute(f"""
             SELECT probe,end/3600*3600,count(*),sum(received!=parts OR json_extract(quality,'$.lost')>0
-                OR json_extract(quality,'$.excluded')>0 OR json_extract(quality,'$.partial')>0)
+                OR json_extract(quality,'$.excluded')>0 OR json_extract(quality,'$.partial')>0
+                OR json_extract(quality,'$.evicted')>0)
             FROM windows WHERE probe IN ({slots}) AND end BETWEEN ? AND ? GROUP BY probe,end/3600""", params):
             bins[probe, bucket] = [None, 0, samples, incomplete, 0]
         for table, index in (("observations", 1), ("incoming", 0), ("ingress_peers", 0)):
@@ -225,21 +234,24 @@ def activity(store, scope, manage, data, now):
         minutes = [list(row) for row in db.execute(f"""
             SELECT c.probe,c.end/60*60,sum(inbound),sum(outbound),count(*),
                    sum(json_extract(w.quality,'$.lost')>0 OR json_extract(w.quality,'$.excluded')>0
-                       OR json_extract(w.quality,'$.partial')>0)
+                       OR json_extract(w.quality,'$.partial')>0 OR json_extract(w.quality,'$.evicted')>0)
             FROM traffic_counts c JOIN windows w USING(probe,window)
             WHERE c.probe IN ({slots}) AND c.end BETWEEN ? AND ? AND w.received=w.parts
             GROUP BY c.probe,c.end/60""", (*sorted(scope), now//60*60-59*60, now))]
+        reporting = dict(db.execute(f"""
+            SELECT c.probe,max(c.end) FROM traffic_counts c JOIN windows w USING(probe,window)
+            WHERE c.probe IN ({slots}) AND c.end BETWEEN ? AND ? AND c.inbound IS NOT NULL AND w.received=w.parts
+            GROUP BY c.probe""", (*sorted(scope), now-7200, now)))
         for name in manage:
-            requested = [list(r) for r in blocks.active(db, name, now)]
-            receipt = db.execute("SELECT seen,applied FROM peer_receipts WHERE probe=?", (name,)).fetchone()
-            status = "unknown" if not receipt or receipt[0] < now-150 else (
+            requested, receipt = blocks.snapshot(db, name, now, manage[name])
+            status = "unknown" if not receipt or not now-150 <= receipt[0] <= now else (
                 "applied" if wire.digest(requested) == receipt[1] else "pending")
             rules.append([name, status, [r[1:] for r in requested]])
     for name, bucket, count in data.get("ban_totals", ()):
         if name in scope and bucket >= start:
             bins.setdefault((name, bucket), [None, None, 0, 0, 0])[4] = count
     return {"now": now, "hours": [[*key, *values] for key, values in bins.items()],
-            "minutes": minutes, "latest": latest, "rules": rules}
+            "minutes": minutes, "latest": latest, "reporting": reporting, "rules": rules}
 
 
 def timeline(t):
@@ -262,6 +274,16 @@ def timeline(t):
   </div>
   <div class="plot-status"><span id="coverage"></span><span id="hint"></span>
     <button id="clear-span" hidden>{t("Reset map interval","Ripristina periodo mappa")} ×</button>
+    <details id="flow-help">
+      <summary>{t("Check coverage", "Verifica copertura")}</summary>
+      <p>{t("A dash means no sample. Zero means no matching attempts. Amber marks loss, incomplete coverage or fewer than 55 samples per probe in a past hour. An attempt can fail.",
+            "Il trattino indica un dato assente. Zero indica nessun tentativo corrispondente. L’ambra segnala perdite, copertura parziale o meno di 55 campioni per sonda in un’ora conclusa. Un tentativo può fallire.")}</p>
+      <p>{t("The chart follows the probe selection. Search and protocol filter the map only. Route totals include all workloads. The label describes the latest observation.",
+            "Il grafico segue la sonda selezionata. Ricerca e protocollo filtrano solo la mappa. I totali di rotta includono tutti i servizi. Il nome si riferisce all’ultima osservazione.")}</p>
+      <div id="flow-samples"></div>
+      <p>{t("For missing data check the observer, the reporting queue and Fleet sync. Inbound reporting is optional.",
+            "Se mancano dati, verifica il servizio di osservazione, la coda e la sincronizzazione Fleet. Il monitoraggio degli ingressi è facoltativo.")}</p>
+    </details>
   </div>
 </section>"""
 
@@ -283,7 +305,7 @@ def flows(store, scope, now, days, span=None):
                            FROM observations WHERE {where} AND zone='internet'
                            GROUP BY probe,ip,protocol,port ORDER BY volume DESC,probe,ip,protocol,port LIMIT 2049""",
                              params).fetchall()
-        legacy = db.execute(f"""SELECT probe,country,sum(count) FROM incoming WHERE {where}
+        legacy = db.execute(f"""SELECT probe,country,sum(count) FROM incoming WHERE {where} AND count>0
                           GROUP BY probe,country ORDER BY 3 DESC LIMIT 4097""", params).fetchall()
         incoming = db.execute(f"""SELECT probe,'in',ip,protocol,port,sum(count) AS volume,max(last),
                            country,'','' FROM ingress_peers WHERE {where}
@@ -320,7 +342,7 @@ def overview(desk, data, actor, options, now):
     payload = esc(json.dumps({"probes": probes, "rows": rows, "days": data["days"], "legacy": legacy,
                               "anchors": anchors, "hubs": locations, "addresses": addresses, "truncated": truncated,
                               "manage": manage, "span": span,
-                              "activity": activity(desk.store, scope, manage, data, now)}, separators=(",", ":")))
+                              "activity": activity(desk.store, scope, desk.enrollments(set(manage)), data, now)}, separators=(",", ":")))
     period = "24 h" if data["days"] == 1 else t("7 days", "7 giorni")
     if span:
         period = clock(span[0]) + " – " + clock(min(now, span[1]+3600))

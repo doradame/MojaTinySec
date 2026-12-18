@@ -120,6 +120,13 @@ document.addEventListener("DOMContentLoaded", () => {
       (!protocol.value || r.proto===protocol.value) &&
       (byISO.has(code) ? r.code===code : query.split(/\s+/).every(word=>r.terms.includes(word)));
     const historic = countries.filter(matchesFilter);
+    const observed = {in:false,out:false};
+    for (const [source,stamp,inbound,outbound] of activity.hours) {
+      if ((probe.value && source!==probe.value) || (span && (stamp<span[0] || stamp>span[1]))) continue;
+      if(inbound!=null) observed.in=true;
+      if(outbound!=null) observed.out=true;
+      if(observed.in && observed.out) break;
+    }
     const matches = routes.filter(matchesFilter);
     if (aggregates.checked) matches.push(...historic);
     find(".flow-key").hidden = !historic.length || direction==="out";
@@ -129,7 +136,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const counter = button.querySelector("b");
       if (counter) {
         const volume=sum(matches.filter(r=>r.way===key));
-        counter.textContent = number(volume);
+        counter.textContent = volume || observed[key] ? number(volume) : "—";
       }
     }
     const grouped = new Map();
@@ -155,13 +162,17 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     const empty = find(".flow-empty");
     empty.hidden = !!visible.length;
-    empty.textContent = t("No routes match these filters","Nessuna rotta per questi filtri");
+    empty.textContent = routes.length || countries.length ?
+      t("No routes match these filters","Nessuna rotta per questi filtri") :
+      t("No endpoints for this period. Check coverage above.","Nessun endpoint nel periodo. Verifica la copertura qui sopra.");
     const notes = [visible.length + "/" + filtered.length + t(" routes"," rotte"),
       activeHubs.size===1?t("1 probe","1 sonda"):activeHubs.size+t(" probes"," sonde")];
     if (visible.length===150 && filtered.length>150) notes.push(t("Refine search to see more","Restringi la ricerca per vedere gli altri"));
     if (truncated) notes.push(t("Partial totals · 2,048 routes sampled","Totali parziali · 2.048 rotte selezionate"));
     if (visible.some(e=>e.point) || [...activeHubs.values()].some(Boolean))
       notes.push(t("Approximate IP locations · nearby points spaced apart","Posizioni IP stimate · punti vicini distanziati"));
+    if (visible.length && !visible.some(e=>e.point && !e.aggregate))
+      notes.push(t("Schematic · no endpoint coordinates","Schema · coordinate degli endpoint assenti"));
     find(".flow-foot").textContent = notes.join(" · ");
   }
 
@@ -215,12 +226,17 @@ document.addEventListener("DOMContentLoaded", () => {
         node(card,"span","  " + number(r.count) + " · " + r.proto.toUpperCase());
         node(card,"small",[r.service==="unknown" ? t("Unattributed","Non attribuito") : r.service,
           r.process,stamp(r.last)].filter(Boolean).join(" · "));
+        if(r.way==="out") node(card,"small",r.process ?
+          t("Executable at the last observation","Eseguibile all’ultima osservazione") :
+          t("Executable unavailable · no verified socket match or reporting off",
+            "Eseguibile assente · socket non verificato o rilevamento disattivato"));
+        else node(card,"small",t("Public source · destination port on probe","Sorgente pubblica · porta di arrivo sulla sonda"));
         const peer = {probe:r.name,destination:r.ip};
         if (r.way === "out") link(card,t("Details","Dettagli"),{...peer,protocol:r.proto,port:r.port});
         if (manage.includes(r.name)) {
           link(card,t("IP blocks","Blocchi IP"),peer,"#peer-blocks");
-          if (/^[A-Z]{2}$/.test(e.code)) link(card,t("Blocks · ","Blocchi · ")+e.code,
-            {probe:r.name,country:e.code},"#peer-blocks");
+          if (/^[A-Z]{2}$/.test(r.code)) link(card,t("Blocks · ","Blocchi · ")+r.code,
+            {probe:r.name,country:r.code},"#peer-blocks");
         }
       }
     }
@@ -362,6 +378,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function draw() {
+    if(!root.isConnected) return;
     width=svg.clientWidth;
     height=svg.clientHeight;
     if (!width || !height) return;
@@ -616,28 +633,46 @@ document.addEventListener("DOMContentLoaded", () => {
         if (j<2) {bin.coverage[j]++;sources[j].add(name);}
       }
       bin.bad+=bad;
+      if (!minute && n>0 && n<55 && bin!==bins[count-1]) bin.bad++;
       bin.samples+=n;
     }
     const total=probe.value?1:names.length;
+    for(const bin of bins){
+      if(bin.samples && bin.coverage[1]<total) bin.bad++;
+    }
     return sources.map((set,i)=>labelsFor[i]+" "+set.size+"/"+total).join(" · ");
   }
 
   function chart() {
+    if(!root.isConnected) return;
     chartProbe=probe.value;
     const coverage=timeBins();
     const scope=probe.value?[probe.value]:names;
     const stale=scope.filter(n=>!activity.latest[n]||activity.now-activity.latest[n]>150);
     const cover=byId("coverage");
+    const samples=byId("flow-samples");
+    samples.replaceChildren();
+    for(const name of scope){
+      const row=node(samples,"div");
+      link(row,name,{probe:name});
+      const latest=activity.latest[name], inbound=activity.reporting[name];
+      node(row,"span",latest ? t("Last complete window · ","Ultimo intervallo completo · ")+date.format(latest*1000)
+        : t("No complete windows","Nessun intervallo completo")).className=stale.includes(name)?"unknown":"";
+      node(row,"span",inbound ? t("Inbound · ","Ingressi · ")+date.format(inbound*1000)
+        : t("No recent inbound data","Nessun dato recente sugli ingressi"));
+    }
+    const partial=bins.filter(bin=>bin.bad>0).length;
     cover.textContent=(probe.value||t("All probes","Tutte le sonde"))+" · "+coverage+
-      (stale.length?" · "+t("Stale or missing","In ritardo o assenti")+" "+stale.join(", "):"");
-    cover.classList.toggle("warn",!!stale.length);
+      (partial?" · "+t("Partial intervals","Intervalli parziali")+" "+partial:"")+
+      (stale.length?" · "+t("Stale or missing","In ritardo o assenti")+" "+stale.length:"");
+    cover.classList.toggle("warn",!!(stale.length||partial));
     cover.title=scope.map(n=>n+" · "+(activity.latest[n]?date.format(activity.latest[n]*1000):"—")).join("\n");
     const spaced=minute?t("per minute","al minuto"):t("per hour","all’ora");
     const noData=!bins.some(b=>b.values[0]!=null||b.values[1]!=null);
     const hint=noData?t("No samples yet","In attesa di campioni"):
       minute?t("Map uses hourly data","Mappa su base oraria"):
         t("Select hours to filter the map","Seleziona le ore per filtrare la mappa");
-    byId("hint").textContent=t("Flows ","Flussi ")+spaced+" · "+hint;
+    byId("hint").textContent=t("Attempts ","Tentativi ")+spaced+" · "+hint;
     byId("clear-span").hidden=!span;
     byId("minute").setAttribute("aria-pressed",String(minute));
     byId("hourly").setAttribute("aria-pressed",String(!minute));
@@ -717,7 +752,7 @@ document.addEventListener("DOMContentLoaded", () => {
       ...b.values.map((v,k)=>labelsFor[k]+"  "+showValue(v)+(k===2?"":"  ·  "+b.coverage[k]+"/"+(probe.value?1:names.length))).slice(0,minute?2:3)];
     if(!b.samples) summary.push(t("No traffic sample","Traffico senza campioni"));
     else if(b.bad) summary.push(t("Partial measurements","Campioni incompleti"));
-    else if (!minute && b.samples<55*(probe.value?1:names.length) && i!==bins.length-1) summary.push(t("Incomplete hour","Ora parziale"));
+
     if(i===bins.length-1) summary.push(t("In progress","In corso"));
     graph.setAttribute("aria-valuenow",i);
     graph.setAttribute("aria-valuetext",summary.join(", "));
@@ -780,6 +815,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return s+t(" ago"," fa");
   }
   function tick(){
+    if(!root.isConnected) return;
     const elapsed=(performance.now()-lastSync)/1000, delay=period();
     const status=busy?t("Updating…","Aggiorno…"):failure?failure:delay&&paused()?t("Paused","In pausa"):
       immersive()?"Live · "+period()+" s":t("Updated","Aggiornato");
@@ -828,9 +864,9 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
     if(activity.rules.length){
+      // Automatic Fleet mode and manual network rules are independent.
       const defense=byId("tile-defense").querySelector("small");
-      defense.textContent="Enforce · "+applied+t(" network blocks"," blocchi di rete");
-      if(waiting) defense.textContent+=" · "+waiting+t(" pending"," in attesa");
+      if(waiting) defense.textContent+=" · "+waiting+t(" blocks pending"," blocchi in attesa");
       const meta=node(rules,"p",t("Applied","Applicati")+" "+applied+" · "+t("Unconfirmed","Da confermare")+" "+waiting+
         " · "+t("Synchronized","Allineate")+" "+ready+"/"+activity.rules.length);
       rules.prepend(meta);
@@ -840,9 +876,17 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function reauthorize(){
+    // Discard the previous operator's data before any login or access change.
+    document.body.replaceChildren();
+    history.replaceState(null,"");
+    location.reload();
+  }
   async function refresh(nextSpan){
     if(busy)return;
     const changed=nextSpan!==span;
+    const editing=()=>document.querySelector("#op-bottom :focus, #op-bottom details[open]");
+    const initial=editing();
     const url=new URL(location.href);
     url.hash="";
     if(nextSpan)url.searchParams.set("span",nextSpan.join("-"));
@@ -851,16 +895,20 @@ document.addEventListener("DOMContentLoaded", () => {
     const timer=setTimeout(()=>control.abort(),12000);
     busy=true;failure="";tick();
     try{
-      const response=await fetch(url,{mode:"same-origin",credentials:"same-origin",redirect:"error",cache:"no-store",signal:control.signal});
+      const response=await fetch(url,{mode:"same-origin",credentials:"same-origin",redirect:"manual",cache:"no-store",signal:control.signal});
+      if(response.type==="opaqueredirect" || [401,403].includes(response.status)) return reauthorize();
       if(!response.ok || !response.headers.get("content-type")?.startsWith("text/html"))throw Error();
       const page=new DOMParser().parseFromString(await response.text(),"text/html");
       const map=page.getElementById("traffic-map");
+      if(!map) return reauthorize();
       const payload=JSON.parse(map.dataset.traffic);
       if(!payload.activity || !page.getElementById("op-top") || !page.getElementById("op-bottom"))throw Error();
-      if(Object.keys(payload.probes).join(",")!==names.join(",") || payload.manage.join(",")!==manage.join(",")){
-        location.reload();return;
+      const rights=doc=>[".fleet-head .pill",".overview nav .tabs"].map(sel=>doc.querySelector(sel)?.textContent).join("|");
+      if(rights(page)!==rights(document) || Object.keys(payload.probes).join(",")!==names.join(",") ||
+          payload.manage.join(",")!==manage.join(",")){
+        return reauthorize();
       }
-      if(pointers.size || drag!=null)return;
+      if(pointers.size || drag!=null || (editing() && editing()!==initial))return;
       const scroll=list.scrollTop, top=detail.scrollTop;
       for(const id of ["op-top","op-bottom"]){
         const el=page.getElementById(id);
@@ -883,7 +931,8 @@ document.addEventListener("DOMContentLoaded", () => {
       failure=t("Sync failed","Dati non aggiornati");
     }finally{
       clearTimeout(timer);
-      busy=false;attempted=performance.now();tick();
+      busy=false;attempted=performance.now();
+      if(root.isConnected) tick();
     }
   }
   function setRoom(on){
@@ -907,6 +956,8 @@ document.addEventListener("DOMContentLoaded", () => {
   byId("sync-now").onclick=()=>refresh(span);
   interval.onchange=()=>{
     const url=new URL(location.href);
+    const hidden=document.querySelector('.filters [name="refresh"]') || node(document.querySelector(".filters"),"input");
+    hidden.type="hidden";hidden.name="refresh";hidden.value=interval.value;
     if(period())url.searchParams.set("refresh",interval.value);
     else url.searchParams.delete("refresh");
     for (const a of document.querySelectorAll(".overview nav a,.fleet-head .seg a")){

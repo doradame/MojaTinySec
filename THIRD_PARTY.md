@@ -36,4 +36,6 @@ The Authelia image uses Ubuntu packages with their own terms and notices under `
 
 ## Egress map
 
+Optional offline city estimates use [DB-IP City Lite](https://db-ip.com/db/download/ip-to-city-lite) by [DB-IP](https://db-ip.com/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The coordinator projects coordinates for the map. The database is supplied by the operator. Keep the DB-IP link on pages using these results.
+
 Made with Natural Earth. The local coordinator asset `mojatinysec_egress/world.json` contains simplified projected country outlines and labels derived from [Natural Earth 1:110m Admin 0 Countries v5.1.2](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_110m_admin_0_countries.geojson), [public domain](https://www.naturalearthdata.com/about/terms-of-use/). The input SHA-256 is `6866c877d39cba9c357620878839b336d569f8c662d3cfab4cb1dbe2d39c977f`. Small territories can be absent at this scale. The table retains country filters independently of map coverage.

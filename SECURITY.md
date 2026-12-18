@@ -8,6 +8,12 @@ MojaTinySec's main security boundaries are firewall enforcement, trusted client-
 
 Fleet Guard trusts the private Authelia gateway to authenticate administrators and replace browser-supplied identity headers. [Optional console operators](docs/fleet-sso.md#optional-console-actions) can withdraw shared quarantines and change voting permissions. Protect the gateway, coordinator network namespace and operator list accordingly. Treat dashboard exports as sensitive operational data.
 
+## Optional traffic visibility and manual blocks
+
+Treat endpoint history, process basenames, deployment labels and reasons as private operational data. Grant map access per probe. Search filters narrow the display after data reaches the authorized browser. A suspended viewer may retain a previously delivered page or export. Protect the private coordinator listener even when the authenticated gateway is public.
+
+The [optional firewall helper](docs/egress.md#authorize-manual-peer-blocks) delegates high-impact authority to the coordinator. It runs separately from observation. One authorized request can interrupt every port in a direction on the configured uplink, including forwarded workloads. Limit operators, keep management exemptions current and retain independent recovery access. Removing a role or revoking a probe cannot recall rules already installed. An acknowledgement is a local report from a trusted probe. Verify packet behavior separately. Use the [local recovery procedure](docs/egress.md#recover-a-peer-firewall) if contact is lost.
+
 ## Fleet integration administration
 
 Treat a remembered session on an unlocked device as access to the operator's privileges. Disable the option on shared consoles. Automatic refresh can count as ongoing activity. Keep the dashboard behind the trusted gateway and restrict the cookie domain. A separate integration administrator can change coordinator forwarding, submit a replacement IPinfo token and enable explicit public IP disclosures. Only allow trusted receivers. Protect the private settings file and backups as credentials and avoid request-body or download query logging. The agent independently authorizes its own settings on a private socket. See [Fleet integrations](docs/fleet-integrations.md) for rollback and data handling.

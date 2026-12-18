@@ -11,6 +11,8 @@ Use this guide when the operator wants to understand where a VPS, service or con
 
 ## Preflight and installation
 
+For mixed probe versions, map permissions, process reporting, inbound endpoints or peer blocks, follow [Traffic and Control Room](traffic.md). Inventory existing manual rules and the recovery path before changing enrollment or rolling back.
+
 1. Read the local version, running unit, deployment type, active configuration path and Fleet identity. Check the installed files as well as the checkout. Never infer support from the branch name. Make a private backup of the current units, configuration and databases using the existing upgrade procedure.
 2. Confirm that the coordinator includes the optional Egress package and has space for its separate SQLite history. Enable `FLEET_EGRESS=1` on the coordinator first. Verify `egress-v1` in the authenticated sync response before enabling any sender. If absent, keep the old probe running with its existing settings. Do not add a new key to an old parser.
 3. Confirm the operator wants to transfer workload labels, peer IPs, ports, network class, times and counters to Fleet. Inspect corporate prefixes for scope. Use only a verified inventory to associate a full container ID with a stable service alias. Refresh the mapping after container replacement. Do not mount the Docker socket in the observer or Inspector. Avoid including private customer names in aliases.

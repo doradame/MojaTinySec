@@ -124,6 +124,9 @@ class Store:
                           inbound=coalesce(excluded.inbound,inbound),outbound=outbound+excluded.outbound""",
                        (probe, wid, batch["end"], inbound, outbound))
             # Keep residual country totals disjoint from opt-in endpoint counts.
+            if inbound == 0:
+                # A quiet, enabled hour must not look like missing observation.
+                db.execute("INSERT OR IGNORE INTO incoming VALUES(?,?,?,0)", (probe, batch["end"]//3600*3600, "-"))
             remaining = dict(batch.get("incoming", {}))
             for ip, proto, port, code, count in batch.get("sources", []):
                 db.execute("""INSERT INTO ingress_peers VALUES(?,?,?,?,?,?,?,?)

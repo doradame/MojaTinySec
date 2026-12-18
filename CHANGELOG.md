@@ -5,6 +5,8 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## Unreleased
 
 ### Fixed
+- Allow a revoked name to enroll with a new credential. Bind manual peer rules and previews to enrollment and repair missing firewall tables on sync.
+- Suppress uncertain process names and distinguish quiet, missing and incomplete traffic samples. Refresh the authorized dashboard scope after access changes.
 - Retain isolated Egress receipts across worker restarts. Reject unsafe optional BPF objects while continuing standard observation with partial coverage.
 - Separate isolated Egress receipts from the producer queue. Bound reads of local inputs and reject unsafe file types, permissions and ownership.
 - Validate Inspector submissions and suppress form replay. Respect the remaining approval time for Watchdog holds and clear cached Fleet leases on ingress cleanup.
@@ -14,6 +16,7 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
+- Bilingual Fleet Control Room, per-probe access, optional process and inbound context, and separately authorized peer blocks with preflight and a signed review. See the [operator guide](docs/egress.md#authorize-manual-peer-blocks) before enabling enforcement.
 - Optional timed dashboard refresh with pauses during interaction and a bilingual 30-day remember-me option for the bundled Authelia portal.
 - Separate SSO administration of [Fleet integrations](docs/fleet-integrations.md), including offline IPinfo Lite, deliberate online checks, ReportedIP refresh, approved Graylog receivers and optional MojaAgent settings.
 - Split native installations into standalone, Fleet probe and coordinator profiles. Preserve existing installs, verify each signed profile and support recovery after a failed promotion. Use `mojatinysec --profile` to inspect the installed components.

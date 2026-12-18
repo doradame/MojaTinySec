@@ -14,9 +14,9 @@ from pathlib import Path
 from threading import Event, Thread
 from urllib.parse import parse_qsl, urlencode
 
-from mojatinysec_console import Actions
+from mojatinysec_console import Actions, esc, page
 from mojatinysec_coordinator import database
-from mojatinysec_fleet import ADMIN_IDENTITY, NAME
+from mojatinysec_fleet import ADMIN_IDENTITY, NAME, hash_token
 
 from . import baseline, blocks, evidence, maturity, routes, trends, wire
 from . import context as correlation
@@ -106,6 +106,13 @@ class Desk:
             return level == "block" or (level == "manage" and not block)
         return probe in self.authorized(actor) and (not block or actor in self.block_admins)
 
+    def enrollments(self, probes):
+        if not probes:
+            return {}
+        with database(self.server.path) as db:
+            return {name: hash_token(digest) for name, digest in db.execute(
+                "SELECT name,token FROM probes WHERE revoked=0") if name in probes}
+
     def authorized(self, actor):
         if access := getattr(self.server, "access", None):
             return access.scope(actor)
@@ -116,6 +123,28 @@ class Desk:
         require(self.can_write(actor, probe))
         with database(self.server.path) as db:
             require(db.execute("SELECT 1 FROM probes WHERE name=? AND revoked=0", (probe,)).fetchone())
+
+    def preview(self, actor, fields, rule, now):
+        it = fields["lang"] == "it"
+        direction = {"in": ("Inbound", "Ingresso"), "out": ("Outbound", "Uscita")}[rule["direction"]][it]
+        duration = {"900": "15 min", "3600": "1 h", "86400": "24 h", "604800": "7 d",
+                    "0": "Fino a revoca" if it else "Until removed"}[rule["duration"]]
+        values = {**fields, "action": "confirm_block", "expires": str(now + 180),
+                  "target": json.dumps([fields["target"], rule], separators=(",", ":"), ensure_ascii=False)}
+        values["sig"] = Actions.signature(self.key, actor, values)
+        hidden = "".join(f'<input type=hidden name="{k}" value="{esc(v)}">' for k, v in values.items())
+        back = esc("/?"+urlencode({"view": "egress", "probe": fields["probe"], "lang": fields["lang"]}))
+        impact = ("Tutte le porte e i container sull’interfaccia configurata. Le risposte e le eccezioni locali restano escluse. "
+                  "Il blocco è indipendente dalla modalità di osservazione. Verifica prima gli accessi di gestione, Fleet e DNS."
+                  if it else "All ports and containers on the configured interface. Replies and local exemptions are excluded. "
+                  "This block is independent of observe mode. Check management, Fleet and DNS access first.")
+        return page(fields["lang"], f"""<main class="confirm"><section>
+            <h2>{"Verifica blocco" if it else "Review block"} · {esc(fields["probe"])}</h2>
+            <p>{direction} · <strong>{esc(rule["peer"])}</strong> · {duration}</p>
+            <p>{esc(rule["reason"])}</p><p>{impact}</p>
+            <form class=out-inputs method=post action="/admin/egress">{hidden}
+            <button>{"Conferma blocco" if it else "Confirm block"}</button></form>
+            <a href="{back}#peer-blocks">{"Annulla" if it else "Cancel"}</a></section></main>""")
 
     def submit(self, server, actor, body, now):
         pairs = parse_qsl(body, errors="strict", keep_blank_values=True, strict_parsing=True, max_num_fields=22)
@@ -141,11 +170,23 @@ class Desk:
             require(base == baseline.active(db, probe)[0] and plan == (baseline.study(db, probe) or {}).get("id", ""))
             db.execute("INSERT INTO submissions VALUES(?,?,?,?)", (key, now, actor, fingerprint))
             db.execute("DELETE FROM submissions WHERE created<?", (now-3600,))
-            if action in ("block", "unblock"):
+            if action in ("block", "confirm_block", "unblock"):
                 require(self.can_write(actor, probe, block=True))
-                if action == "block":
-                    require(db.execute("SELECT 1 FROM peer_receipts WHERE probe=? AND seen>=?", (probe, now-150)).fetchone())
-                blocks.change(db, probe, actor, action, target, key, args, now)
+                with database(server.path) as fleet_db:
+                    node = fleet_db.execute("SELECT token FROM probes WHERE name=? AND revoked=0", (probe,)).fetchone()
+                    require(node and hash_token(node[0]) == blocks.epoch(db, probe))
+                if action != "unblock":
+                    require(db.execute("SELECT 1 FROM peer_receipts WHERE probe=? AND seen BETWEEN ? AND ?",
+                                       (probe, now-150, now)).fetchone())
+                if action == "confirm_block":
+                    require(not args)
+                    target, args = json.loads(target)
+                    args["confirm"] = "yes"
+                proposed = blocks.change(db, probe, actor, action, target, key, args, now)
+                if proposed:
+                    db.rollback()
+                    return self.preview(actor, fields, proposed, now)
+                location += "#peer-blocks"
             elif action == "learn":
                 role = args.get("role", "")
                 private = [s.strip() for s in args.get("private", "").split(",") if s.strip()]
@@ -192,6 +233,10 @@ class Desk:
                                  interval=(row["start"], row["end"]))
             else:
                 raise ValueError("unknown action")
+        if action in ("confirm_block", "unblock"):
+            server.emit("fleet_peer_block_requested", probe=probe, actor=actor, operation=action,
+                        rule_id=key if action == "confirm_block" else target, duration=args.get("duration"),
+                        direction=args.get("direction"))
         server.emit("fleet_egress_decision", probe=probe, actor=actor, operation=action, request=key, base=base)
         return location
 

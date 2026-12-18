@@ -25,6 +25,10 @@ class OptionalInstallation(unittest.TestCase):
                 self.assertEqual((root / "var/lib/mojatinysec-egress").stat().st_mode & 0o777, 0o700)
                 unit = root / "etc/systemd/system/mojatinysec-egress.service"
                 self.assertIn(str(modules.relative_to(root).parent), unit.read_text())
+                firewall = unit.with_name("mojatinysec-peer-blocks.service")
+                self.assertIn("ConditionPathExists=/etc/mojatinysec/peer-blocks.json", firewall.read_text())
+                self.assertTrue(firewall.with_suffix(".timer").is_file())
+                self.assertFalse(settings.with_name("peer-blocks.json").exists())
                 self.assertFalse(any(f.is_symlink() for f in root.rglob("*")))
 
     def test_isolated_queue_requires_explicit_profile(self):
@@ -83,7 +87,9 @@ class OptionalInstallation(unittest.TestCase):
             self.assertEqual(list(root.iterdir()), [])
             result = self.stage(root, "coordinator")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue((root / "usr/local/sbin/mojatinysec_egress/store.py").exists())
+            for asset in ("store.py", "blocks.py", "traffic.js", "traffic.css", "world.json"):
+                source = Path("mojatinysec_egress") / asset
+                self.assertEqual((root / "usr/local/sbin" / source).read_bytes(), source.read_bytes())
             self.assertFalse((root / "etc").exists())
             self.assertFalse((root / "var").exists())
 

@@ -66,11 +66,12 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iproute2 procps curl clang libbpf-dev linux-libc-dev
+          sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping procps curl clang libbpf-dev linux-libc-dev
       - name: Compile the optional short flow observer without attaching it
         run: |
           clang -target bpf -O2 -g -Wall -Werror -I/usr/include/"$(gcc -dumpmachine)" -c examples/egress/short.bpf.c -o "$RUNNER_TEMP/short.bpf.o"
       - run: sudo ./tests/firewall-smoke.sh
+      - run: sudo unshare -n env PYTHONPATH=. python3 -B tests/peer-firewall.py
 
   secrets:
     runs-on: ubuntu-24.04

@@ -118,6 +118,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
 | [Fleet Guard](docs/fleet.md) | Private quarantines, probe enrollment, [English and Italian console](docs/fleet.md#fleet-console), and Wazuh coexistence |
 | [Outbound observation](docs/egress.md) | Optional Linux collector, [short flow attribution](docs/egress.md#attribute-short-flows), local map, learning and human-approved monitoring expectations |
+| [Fleet traffic and Control Room](docs/fleet.md#read-the-control-room) | Read coverage and [process evidence](docs/egress.md#identify-programs-and-traffic-directions). Test [manual network blocks](docs/egress.md#authorize-manual-peer-blocks) separately on one probe. They can enforce even in observe mode. |
 | [Pilot results](docs/pilot-validation.md) | Development builds, lab checks, measured costs and outstanding checks |
 | [Fleet integrations](docs/fleet-integrations.md) | Coordinator-only IPinfo, ReportedIP, Graylog and optional MojaAgent controls |
 | [Fleet dashboard](docs/fleet.md) | Optional 30, 60 or 120 second refresh and [30-day remembered sign-in](docs/fleet-sso.md#fleet-guard-sign-in) |

@@ -12,7 +12,7 @@ The console is read-only by default. Manual refresh is the default. Choose a 30,
 
 On **Overview**, operators with map access can switch to **Control room**. This mode brings the map and timeline together. It refreshes every 30 seconds if no interval is selected. Exit with Escape or the room button. The browser requests the same authenticated page and updates the overview in place, keeping map zoom, filters and endpoint selection where available. A failed request leaves the previous view visible with a warning. A session that has expired may require signing in again. The chart and selected map period use browser local time. Reports marked UTC remain UTC.
 
-**Fleet** links to probe status. **Protection** counts online probes reporting Fleet enforce mode. Open it for network blocks and per-probe confirmations. A missing or stale receipt cannot confirm application. **Local blocks** counts retained events from the first displayed hour, including the current partial hour. Filters can narrow that value. **Inspector** counts high and medium open cases in the operator's Inspector scope. Its scope can cover fewer probes than Fleet. A disabled model still allows evidence checks. Without Inspector this card shows Watchdog coverage.
+**Fleet** links to probe status. **Fleet protection** counts online probes reporting Fleet enforce mode. Open it for network blocks and per-probe confirmations. A missing or stale receipt cannot confirm application. **Local blocks** counts retained events from the first displayed hour, including the current partial hour. Filters can narrow that value. **Inspector** counts high and medium open cases in the operator's Inspector scope. Its scope can cover fewer probes than Fleet. A disabled model still allows evidence checks. Without Inspector this card shows Watchdog coverage.
 
 Timed refresh and the interactive Overview use local scripts allowed by CSP hashes. A hidden tab, a selection, an open detail or a pending interaction can pause updates. On older views an edit pauses reloading until submission or navigation. Settings, confirmations and POST results stay still. Regular dashboard requests can keep a visible session active. Lock your screen when leaving it unattended.
 
@@ -35,6 +35,20 @@ With [explicit SSO operator access](fleet-sso.md#optional-console-actions), an a
 An enrolled probe can report its locally configured [temporary HTTP guards](http-guard.md), including the exact request scope, revision, and expiry.
 
 Heartbeat history keeps one sample per probe per five-minute interval, with the most recently reported mode and applied count in that interval. Blank intervals indicate that the coordinator received no heartbeat. The history includes expired quarantines, manual releases, and withdrawals after a probe is revoked. During probe sync, SQLite prunes samples and quarantines older than seven days and caps the quarantine history at 8,192 records. The dashboard displays the latest 100 ended quarantines for the selected range. On upgrade, the coordinator adds the history tables to the existing database and imports the leases still stored there. Heartbeat history starts with the first sync after upgrade.
+
+## Read the Control Room
+
+With [Egress enabled](egress.md#choose-the-dashboard-audience) and traffic access to at least one active probe, open **Overview → Control room** or **Panoramica → Sala controllo**. On the next refresh a lost session or reduced map scope clears the old view and reloads.
+
+| Question | Where to look |
+| --- | --- |
+| Is the host online and protected? | Compare heartbeat, automatic enforcement mode, Pulse and Watchdog separately. A recent heartbeat can coexist with missing data. Manual peer blocks have their own confirmation. |
+| Is the chart complete? | Open **Check coverage / Verifica copertura**. Review each probe’s last complete window and inbound report. A dash means no sample. Zero means no matching attempts in a sample. Amber marks missing contributors, reported loss or a completed hour with fewer than 55 samples per probe. |
+| How recent is the map? | The chart can show the last hour by minute. Select an hourly interval for map detail. Map times use browser local time. Evidence and expiry tables label UTC. An old or absent window after 150 seconds warrants checking the observer, queue and Fleet sync. |
+| What did the process do? | Routes count attempts by probe, direction, peer, protocol and destination port across workloads. The latest label can explain only one observation. Use **Details** and filter Outbound by process and workload to verify. Incoming country aggregates cannot identify a program or IP. |
+| Why do totals differ? | Overview follows Fleet filters. The chart follows the selected traffic probe. Search and protocol narrow the map and its ranked list. The chart also counts observations outside the displayed routes. Local ban markers depend on opt-in history. |
+
+A peer action opens [a separate review](egress.md#authorize-manual-peer-blocks). A requested block can still be pending or unconfirmed. Verify the controlled path independently before relying on it.
 
 ## Manage access from the console
 

@@ -67,6 +67,22 @@ class HistoryTests(unittest.TestCase):
         with self.store.db(write=False) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM traffic_counts").fetchone()[0], 1)
 
+    def test_hourly_silence_reported_zero_and_eviction(self):
+        from mojatinysec_egress.routes import activity, flows
+
+        hour = self.now//3600*3600
+        stamp = hour-100
+        scope = {"demo"}
+        zero = wire.split([], stamp-60, stamp, {"evicted": 1})[0]
+        zero.update(v=2, incoming={})
+        self.assertTrue(self.store.accept("demo", zero, self.now))
+        self.assertTrue(self.store.accept("demo", wire.split([], hour-60, hour, {})[0], self.now))
+        graph = activity(self.store, scope, [], {"days": 1}, self.now)
+        self.assertIn(["demo", hour-3600, 0, 0, 1, 1, 0], graph["hours"])
+        self.assertIn(["demo", hour, None, 0, 1, 0, 0], graph["hours"])
+        self.assertEqual(graph["reporting"], {"demo": stamp})
+        self.assertEqual(flows(self.store, scope, self.now, 1), ([], []))
+
     def test_study_maturity_requires_clean_days_attribution_stability_and_cycles(self):
         self.start()
         self.ingest(self.study+120)
