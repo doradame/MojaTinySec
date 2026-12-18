@@ -84,6 +84,7 @@ class EgressDeskTests(unittest.TestCase):
                       {fleet.ADMIN_PROXY_HEADER: actor, "Origin": origin or self.origin,
                        "Content-Type": "application/x-www-form-urlencoded"})
             response = c.getresponse()
+            self.response_headers = response.headers
             return response.status, response.read().decode()
         finally:
             c.close()
@@ -162,12 +163,89 @@ class EgressDeskTests(unittest.TestCase):
             self.assertIn("codex", page)
             self.assertIn("example.org", page)
             self.assertNotIn("old.example.org", page)
-            self.assertIn("Canada → Francia · 9", page)
-            self.assertIn("Francia → Italia · 2", page)
-            self.assertEqual(page.count('class="flow-route"'), 2)
+            self.assertNotIn('id="traffic-map"', page)
+            self.assertNotIn("Ingressi", page)
+            self.assertNotIn("script-src", self.response_headers["Content-Security-Policy"])
             self.assertNotIn("198.51.100.3", page)
             self.assertNotIn("example.org", self.fetch(actor="other")[1])
             self.assertEqual(self.fetch(self.url+"&process=%2Fetc")[0], 404)
+
+    def test_traffic_map_on_overview_is_scoped_and_scripts_are_hash_bound(self):
+        from mojatinysec_console import REFRESH_HASH
+        from mojatinysec_egress.routes import script_hash
+
+        # Avoid crossing the boundary of the server's UTC hour buckets.
+        stamp = self.now - 120
+        batch = self.sample(stamp)
+        batch.update(v=2, incoming={"CA": 9})
+        self.assertTrue(self.store.accept("demo", batch, self.now))
+        self.assertTrue(self.store.accept("unrelated", batch, self.now))
+        with patch.dict(os.environ, FLEET_EGRESS_COUNTRIES='{"demo":"FR","unrelated":"US"}'):
+            status, page = self.fetch("/?view=all&lang=it&refresh=30")
+            self.assertEqual(status, 200)
+            policy = self.response_headers["Content-Security-Policy"]
+            for digest in (script_hash(), REFRESH_HASH):
+                self.assertIn("'sha256-"+digest+"'", policy)
+            self.assertNotIn("script-src 'unsafe-inline'", policy)
+            self.assertIn("Mappa degli endpoint", page)
+            self.assertIn('id="flow-search"', page)
+            payload = json.loads(html.unescape(re.search('data-traffic="([^"]+)"', page)[1]))
+            self.assertEqual(payload["probes"], {"demo": "FR"})
+            self.assertIn("connect-src 'self'", policy)
+            self.assertIn('id="timeline"', page)
+            self.assertIn('id="op-top"', page)
+            self.assertIn('id="room"', page)
+            self.assertEqual(set(payload["activity"]["latest"]), {"demo"})
+            self.assertEqual({row[0] for row in payload["activity"]["hours"]}, {"demo"})
+            self.assertEqual({row[0] for row in payload["activity"]["minutes"]}, {"demo"})
+            hour = stamp//3600*3600-3600
+            status, earlier = self.fetch(f"/?view=all&span={hour}-{hour}")
+            self.assertEqual(status, 200)
+            subset = json.loads(html.unescape(re.search('data-traffic="([^"]+)"', earlier)[1]))
+            self.assertEqual(subset["span"], [hour, hour])
+            self.assertFalse(subset["legacy"])
+            self.assertEqual(subset["activity"]["minutes"], payload["activity"]["minutes"])
+            for bad in ("span=1-3", "span=3600-0", "span=0-604800", "span=0-0&view=history", "span=0-0&export=json"):
+                self.assertEqual(self.fetch("/?"+bad)[0], 404)
+            self.assertCountEqual(payload["legacy"], [["demo", "CA", 9]])
+            self.assertCountEqual([row[:6] for row in payload["rows"]],
+                                  [["demo", "out", "192.0.2.1", "tcp", 443, 2],
+                                   ["demo", "out", "198.51.100.3", "tcp", 8443, 2]])
+            self.assertFalse(payload["hubs"])
+            self.assertIn("IP Geolocation by DB-IP", page)
+            self.assertNotIn('id="traffic-map"', self.fetch("/?view=all", actor="other")[1])
+            self.assertNotIn("script-src", self.response_headers["Content-Security-Policy"])
+            self.assertNotIn('id="traffic-map"', self.fetch("/?view=events")[1])
+
+    def test_map_reserves_space_for_rare_directions(self):
+        from mojatinysec_egress.routes import limit_routes
+
+        for rare, busy in (("in", "out"), ("out", "in")):
+            quiet = ["probe", rare, "192.0.2.1", "tcp", 80, 1]
+            rows = [["probe", busy, "192.0.2.2", "tcp", n, n] for n in range(20, 1, -1)]
+            result = limit_routes(rows + [quiet], 10)
+            self.assertEqual(len(result), 10)
+            self.assertIn(quiet, result)
+            self.assertIn(rows[0], result)
+            self.assertNotIn(rows[-1], result)
+
+    def test_map_scopes_peers_by_probe_and_keeps_ports_distinct(self):
+        batch = self.sample(self.now-90, ports=(443, 8443))
+        batch["rows"][1][4] = "192.0.2.1"
+        batch.update(v=2, incoming={"FR": 4}, sources=[["8.8.8.8", "udp", 123, "FR", 3]])
+        self.assertTrue(self.store.accept("demo", batch, self.now))
+        batch["sources"][0][0] = "9.9.9.9"
+        self.assertTrue(self.store.accept("unrelated", batch, self.now))
+        page = self.fetch("/?view=all&lang=en")[1]
+        data = json.loads(html.unescape(re.search('data-traffic="([^"]+)"', page)[1]))
+        self.assertEqual(len(data["rows"]), 3)
+        self.assertEqual(data["legacy"], [["demo", "FR", 1]])
+        self.assertEqual(set(data["anchors"]), {"FR"})
+        self.assertEqual(len(data["anchors"]["FR"]), 2)
+        self.assertIn('id="flow-aggregates"', page)
+        self.assertIn(["demo", "in", "8.8.8.8", "udp", 123, 3], [r[:6] for r in data["rows"]])
+        self.assertEqual(set(data["addresses"]), {"8.8.8.8", "192.0.2.1"})
+        self.assertNotIn("9.9.9.9", page)
 
     def test_scoped_peer_blocks_sync_retry_expiry_and_release(self):
         from mojatinysec_egress import blocks
@@ -250,7 +328,8 @@ class EgressDeskTests(unittest.TestCase):
         status, page = self.fetch()
         self.assertEqual(status, 200)
         self.assertIn("Impara questo server", page)
-        self.assertIn("<svg", page)
+        self.assertNotIn("<svg", page)
+        self.assertIn("Paesi di destinazione", page)
         self.assertIn("198.51.100.3", page)
         self.assertNotIn("198.51.100.3", self.fetch(actor="other")[1])
         self.assertNotIn("/admin/egress", self.fetch(actor="reader")[1])

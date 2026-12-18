@@ -22,12 +22,19 @@ CREATE TABLE IF NOT EXISTS windows(
  PRIMARY KEY(probe,window));
 CREATE INDEX IF NOT EXISTS samples ON windows(probe,end);
 CREATE INDEX IF NOT EXISTS expired ON windows(end);
+CREATE TABLE IF NOT EXISTS traffic_counts(
+ probe TEXT,window TEXT,end INTEGER,inbound INTEGER,outbound INTEGER,PRIMARY KEY(probe,window));
+CREATE INDEX IF NOT EXISTS traffic_end ON traffic_counts(end);
 CREATE TABLE IF NOT EXISTS executables(
  probe TEXT,instance TEXT,process TEXT,seen INTEGER,PRIMARY KEY(probe,instance));
 CREATE INDEX IF NOT EXISTS exec_seen ON executables(seen);
 CREATE TABLE IF NOT EXISTS incoming(
  probe TEXT,bucket INTEGER,country TEXT,count INTEGER,PRIMARY KEY(probe,bucket,country));
 CREATE INDEX IF NOT EXISTS incoming_time ON incoming(bucket);
+CREATE TABLE IF NOT EXISTS ingress_peers(
+ probe TEXT,bucket INTEGER,ip TEXT,protocol TEXT,port INTEGER,country TEXT,count INTEGER,last INTEGER,
+ PRIMARY KEY(probe,bucket,ip,protocol,port,country));
+CREATE INDEX IF NOT EXISTS ingress_time ON ingress_peers(bucket);
 CREATE TABLE IF NOT EXISTS observations(
  probe TEXT,key TEXT,bucket INTEGER,workload TEXT,instance TEXT,method TEXT,protocol TEXT,ip TEXT,port INTEGER,
  zone TEXT,first INTEGER,last INTEGER,count INTEGER,country TEXT,asn INTEGER,risk TEXT,dataset TEXT,
@@ -108,7 +115,24 @@ class Store:
                             (now-batch["end"], *data))
             if not ok.rowcount:
                 raise ValueError("inconsistent window")
-            for code, count in batch.get("incoming", {}).items():
+            # Parts may arrive in any order. Receipts above make additions idempotent.
+            # NULL distinguishes a missing ingress monitor from an observed zero.
+            inbound = sum(batch["incoming"].values()) if "incoming" in batch else None
+            outbound = sum(row[9] for row in batch["rows"] if row[6] == "internet")
+            db.execute("""INSERT INTO traffic_counts VALUES(?,?,?,?,?)
+                          ON CONFLICT(probe,window) DO UPDATE SET
+                          inbound=coalesce(excluded.inbound,inbound),outbound=outbound+excluded.outbound""",
+                       (probe, wid, batch["end"], inbound, outbound))
+            # Keep residual country totals disjoint from opt-in endpoint counts.
+            remaining = dict(batch.get("incoming", {}))
+            for ip, proto, port, code, count in batch.get("sources", []):
+                db.execute("""INSERT INTO ingress_peers VALUES(?,?,?,?,?,?,?,?)
+                           ON CONFLICT DO UPDATE SET count=count+excluded.count,last=max(last,excluded.last)""",
+                           (probe, batch["end"]//3600*3600, ip, proto, port, code, count, batch["end"]))
+                remaining[code] -= count
+            for code, count in remaining.items():
+                if not count:
+                    continue
                 db.execute("""INSERT INTO incoming VALUES(?,?,?,?)
                               ON CONFLICT DO UPDATE SET count=count+excluded.count""",
                            (probe, batch["end"]//3600*3600, code, count))
@@ -138,8 +162,10 @@ class Store:
                 trends.record(db, item)
                 alerts.extend(self.record(db, item))
             if self.prune_at <= now:
-                for table, field, age in (("receipts", "received", wire.MAX_AGE+120), ("windows", "end", RETENTION),
+                for table, field, age in (("traffic_counts", "end", 7200),
+                                          ("receipts", "received", wire.MAX_AGE+120), ("windows", "end", RETENTION),
                                           ("executables", "seen", RETENTION+7200), ("incoming", "bucket", RETENTION+3600),
+                                          ("ingress_peers", "bucket", 7*86400+3600),
                                           ("observations", "bucket", RETENTION+3600), ("cadence", "bucket", RETENTION+3600), ("alerts", "last", RETENTION)):
                     db.execute(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {field}<? LIMIT 512)",
                                (now-age,))

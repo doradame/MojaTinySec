@@ -94,12 +94,26 @@ class Desk:
         if self.thread:
             self.thread.join(timeout=3)
 
+    def allowed(self, actor):
+        return bool(self.policy and self.policy.allowed(actor))
+
+    def can_write(self, actor, probe, *, block=False):
+        if not self.allowed(actor) or not probe:
+            return False
+        access = getattr(self.server, "access", None)
+        if access:
+            level = access.level(actor, probe)
+            return level == "block" or (level == "manage" and not block)
+        return probe in self.authorized(actor) and (not block or actor in self.block_admins)
+
     def authorized(self, actor):
+        if access := getattr(self.server, "access", None):
+            return access.scope(actor)
         user = "basic-reader" if self.server.dashboard_auth == "basic" else actor
         return set(self.readers.get(user, []))
 
     def check(self, actor, probe):
-        require(actor in self.operators and probe in self.authorized(actor))
+        require(self.can_write(actor, probe))
         with database(self.server.path) as db:
             require(db.execute("SELECT 1 FROM probes WHERE name=? AND revoked=0", (probe,)).fetchone())
 
@@ -128,7 +142,7 @@ class Desk:
             db.execute("INSERT INTO submissions VALUES(?,?,?,?)", (key, now, actor, fingerprint))
             db.execute("DELETE FROM submissions WHERE created<?", (now-3600,))
             if action in ("block", "unblock"):
-                require(actor in self.block_admins)
+                require(self.can_write(actor, probe, block=True))
                 if action == "block":
                     require(db.execute("SELECT 1 FROM peer_receipts WHERE probe=? AND seen>=?", (probe, now-150)).fetchone())
                 blocks.change(db, probe, actor, action, target, key, args, now)

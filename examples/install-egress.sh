@@ -30,7 +30,7 @@ units="$root/etc/systemd/system"
 install -d -m 0755 "$dest"
 install -m 0644 mojatinysec_egress/__init__.py mojatinysec_egress/wire.py "$dest/"
 if [ "$profile" = coordinator ] || [ "$profile" = both ]; then
-    install -m 0644 mojatinysec_egress/*.py mojatinysec_egress/world.json "$dest/"
+    install -m 0644 mojatinysec_egress/*.py mojatinysec_egress/world.json mojatinysec_egress/traffic.js mojatinysec_egress/traffic.css "$dest/"
 fi
 if [ "$profile" != coordinator ]; then
     install -m 0644 mojatinysec_egress/collector.py mojatinysec_egress/owners.py mojatinysec_egress/diagnostics.py "$dest/"

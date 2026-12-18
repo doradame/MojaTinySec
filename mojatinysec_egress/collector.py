@@ -74,15 +74,16 @@ def events(data):
 
 
 class Incoming:
-    """Only country totals leave this process. Never put source IPs in the queue."""
+    """Country totals by default. An explicit opt-in adds bounded public peers."""
 
-    def __init__(self, reader, corporate, errors=(OSError, ValueError, AttributeError)):
+    def __init__(self, reader, corporate, errors=(OSError, ValueError, AttributeError), *, endpoints=False):
         self.reader = reader
         self.errors = errors
         self.corporate = corporate
         self.counts = Counter()
+        self.peers = Counter() if endpoints else None
 
-    def observe(self, ip):
+    def observe(self, ip, proto=None, port=None):
         if zone(ip, self.corporate) != "internet":
             return
         try:
@@ -90,7 +91,12 @@ class Incoming:
             code = row.get("country_code") or row.get("country", {}).get("iso_code")
         except self.errors:
             code = None
-        self.counts[code if isinstance(code, str) and re.fullmatch("[A-Z]{2}", code) else "-"] += 1
+        code = code if isinstance(code, str) and re.fullmatch("[A-Z]{2}", code) else "-"
+        self.counts[code] += 1
+        if self.peers is not None and proto and port and not getattr(ipaddress.ip_address(ip), "is_site_local", False):
+            key = (ip, proto, port, code)
+            if key in self.peers or len(self.peers) < 256:
+                self.peers[key] += 1
 
     def attach(self, batch):
         batch["v"] = 2
@@ -102,6 +108,15 @@ class Incoming:
         while len(wire.encode(batch)) > wire.MAX_BYTES and len(totals) > 1:
             smallest = min((k for k in totals if k != "-"), key=totals.get)
             totals["-"] = totals.get("-", 0) + totals.pop(smallest)
+        if self.peers:
+            peers = [[ip, proto, port, code, count]
+                     for (ip, proto, port, code), count in self.peers.most_common(wire.MAX_ROWS)
+                     if code in totals]
+            self.peers.clear()
+            while peers and len(wire.encode({**batch, "sources": peers})) > wire.MAX_BYTES-16:
+                peers.pop()
+            if peers:
+                batch["sources"] = peers
         self.counts.clear()
 
 
@@ -169,7 +184,7 @@ def receive(sock, owners, pending, quality, now, short=False, incoming=None):
             else:
                 quality[key[0]+("6" if ":" in key[1] else "4")] += 1
             if incoming and key and key[1] not in owners.addresses and key[3] in owners.addresses:
-                incoming.observe(key[1])
+                incoming.observe(key[1], key[0], key[4])
             if key is not None and key[1] in owners.addresses:
                 if key not in pending and len(pending) >= 1024:
                     quality["excluded"] += 1
@@ -232,7 +247,8 @@ def flush(pending, owners, window, short=None, process_names=False):
         if process_names:
             candidates = {key for key, owner in resolved.items() if owner != UNKNOWN and pending[key][2] == 1}
             if candidates:
-                checked, _ = owners.proc_owners(candidates, names=names)
+                workloads = {resolved[key] for key in candidates}
+                checked, _ = owners.proc_owners(candidates, budget=0.45, names=names, workloads=workloads)
                 names = {key: name for key, name in names.items()
                          if key in checked and checked[key][0] == resolved[key][0]
                          and checked[key][2] == resolved[key][2]}
@@ -256,7 +272,7 @@ def run():
                 errors = (OSError, ValueError, AttributeError, maxminddb.InvalidDatabaseError)
                 try:
                     reader = stack.enter_context(maxminddb.open_database("/etc/mojatinysec/egress-country.mmdb"))
-                    incoming = Incoming(reader, corporate, errors)
+                    incoming = Incoming(reader, corporate, errors, endpoints=settings.get("incoming_endpoints", False))
                 except errors:
                     print(json.dumps({"event": "ingress_country_unavailable", "reason": "database"}), flush=True)
         short = ShortFlows(stack)

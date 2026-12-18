@@ -4,13 +4,12 @@
 import json
 import secrets
 import time
-from functools import lru_cache
-from pathlib import Path
 from urllib.parse import urlencode
 
 from mojatinysec_console import Actions, clock, esc, pill
 
-from . import baseline, blocks, evidence, maturity, routes, wire
+from . import baseline, blocks, evidence, maturity, wire
+from .routes import world
 
 IT = {
     "expected": "Atteso", "ask": "Chiedi conferma", "investigate": "Indaga", "alert": "Segnala",
@@ -33,27 +32,16 @@ IT = {
     "volume_change": "Volume anomalo", "cadence_change": "Frequenza anomala",
 }
 CSS = """<style>
-.out-color{color:#69e7ff}.in-color{color:#ffb36b}
-.out-map{display:grid;grid-template-columns: minmax(0,2fr) minmax(14rem,1fr);gap:18px;align-items:center}
-.out-map svg{display:block;width:100%;border-radius:14px;background:#0b1c1c}
-.out-map a:hover path,.out-map a:focus-visible path{fill:#fff1b6;stroke:white}
-.out-map .scroll{max-height:300px}
 .out-inputs{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));align-items:end;margin:14px 0}
 .out-inputs .wide{grid-column:1/-1}
 .out-panel{overflow-wrap:anywhere}.out-panel h2{margin-bottom:10px}
 .out-panel .card{padding:16px 0;border-top:1px solid var(--edge)}
 .out-panel details{margin:12px 0}.out-panel details[open]{max-width:none}
-.out-search{display:grid;grid-template-columns:repeat(5,minmax(0,1fr)) auto auto;gap:12px;align-items:end;margin:12px 0}
+.out-search{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) auto auto;gap:12px;align-items:end;margin:12px 0}
 .out-panel .out-search details{grid-column:1/-1;margin:0}.out-search a{text-align:center}
 @media(max-width:780px){.out-search{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.out-search input,.out-search select{font-size:14px}}.out-panel .quiet{color:var(--muted)}
 .out-panel summary{padding:10px 0}
-@media(max-width:780px){.out-map{grid-template-columns:1fr}.out-map .scroll{max-height:210px}}
-</style>"""
-
-
-@lru_cache(maxsize=1)
-def world():
-    return json.loads(Path(__file__).with_name("world.json").read_text(encoding="utf-8"))
+"""
 
 
 def table(head, rows, empty):
@@ -131,11 +119,10 @@ def render(desk, data, actor, options, now):
         return ('<form class=out-inputs method=post action="/admin/egress">'
                 + "".join(field(k, v) for k, v in values.items()) + inputs+f"<button>{title}</button></form>")
 
-    write = actor in desk.operators
-    manage = probe and actor in desk.block_admins
+    write = desk.can_write(actor, probe)
+    manage = desk.can_write(actor, probe, block=True)
     scope = {probe} if probe else allowed
     where, params = evidence.selection(scope, start, now, selected)
-    hubs = routes.origins(data, scope, desk.store, now)
     geo, geo_params = evidence.selection(scope, start, now, {k: v for k, v in selected.items() if k != "country"})
     with desk.store.db(write=False) as db:
         end = time.monotonic()+1.5
@@ -143,12 +130,6 @@ def render(desk, data, actor, options, now):
         db.execute("BEGIN")
         regions = {r[0]: (r[1], r[2]) for r in db.execute(
             f"SELECT country,sum(count),count(DISTINCT ip) FROM observations WHERE {geo} GROUP BY country", geo_params)}
-        outgoing = db.execute(f"""SELECT probe,country,sum(count) FROM observations WHERE {where}
-                              AND zone='internet' GROUP BY probe,country ORDER BY 3 DESC,1,2""", params).fetchall()
-        placeholders = ",".join("?" for _ in scope)
-        incoming = db.execute(f"""SELECT probe,country,sum(count) FROM incoming WHERE probe IN ({placeholders})
-                              AND bucket BETWEEN ? AND ? GROUP BY probe,country ORDER BY 3 DESC,1,2""",
-                              (*sorted(scope), start//3600*3600, now)).fetchall()
         networks = list(db.execute(f"SELECT zone,sum(count) FROM observations WHERE {where} GROUP BY zone", params))
         timeline = db.execute(f"""SELECT bucket,sum(count),count(DISTINCT ip),sum(CASE WHEN method='unknown'
                             THEN count ELSE 0 END) FROM observations WHERE {where}
@@ -188,14 +169,14 @@ def render(desk, data, actor, options, now):
                + (field("refresh", common["refresh"]) if "refresh" in common else "")
                + select("probe", t("Probe", "Sonda"), [(v, esc(v)) for v in sorted(allowed)], probe)
                + select("days", t("Period", "Periodo"), [(i, f"{i}d") for i in [1, 7, 14, 30]], days, any_value=False)
-               + select("metric", t("Map", "Mappa"), [("flows", t("Flows", "Flussi")),
-                        ("destinations", t("Unique IPs", "IP distinti"))], metric, any_value=False)
                + text("workload", "Workload") + text("process", t("Process", "Processo"), 31)
                + f'<button>{t("Apply", "Filtra")}</button><a href="/?view=egress&amp;lang={options["lang"]}">{t("Reset", "Azzera")}</a>'
                + '<details><summary>'+t("More filters", "Altri filtri")+" · "+esc(" / ".join(
                    v for k, v in sorted(selected.items()) if k != "workload"))+'</summary><div class=out-inputs>'
                + options_for("method", t("Owner", "Origine"), "unit container unknown")
                + text("instance", t("Instance", "Istanza"), 16) + text("destination", "IP") + text("country", "ISO", 2)
+               + select("metric", t("Sort countries by", "Ordina paesi per"), [("flows", t("Flows", "Flussi")),
+                        ("destinations", t("Unique IPs", "IP distinti"))], metric, any_value=False)
                + text("asn", "ASN", 10) + options_for("protocol", t("Protocol", "Protocollo"), "tcp udp")
                + text("port", t("Port", "Porta"), 5) + options_for("risk", t("Reputation", "Reputazione"), "flagged unlisted unknown")
                + options_for("zone", t("Network", "Rete"), "internet corporate internal loopback link_local special")
@@ -208,44 +189,13 @@ def render(desk, data, actor, options, now):
         + filters + '</details>' + f'<p>{t("New tracked flows", "Nuovi flussi tracciati")} · {totals[0] or 0}　IP · {totals[1]}　'
         + f'Workload · {totals[2]}　{t("Bytes unavailable", "Byte non disponibili")}</p>')
     idx = int(metric == "destinations")
-    peak = max([v[idx] for v in regions.values()] or [1])
-    countries = {}
-    paths = []
-    sources = {c for _, c, _ in incoming}
-    for code, en, italian, path in world():
-        countries[code] = italian if it else en
-        value = regions.get(code, (0, 0))[idx]
-        fill = "#24403d" if not value else "#3d846e" if value*5 < peak else "#78d8ae"
-        if code == selected.get("country"):
-            fill = "#ffcf84"
-        shape = f'<path d="{esc(path)}" fill="{fill}" fill-rule="evenodd" stroke="#0a2220" stroke-width=".65"/>'
-        if value or code in sources:
-            shape = f'<a href="{url(country=code, destination="")}"><title>{esc(countries[code])} · {value} {t("outbound", "in uscita")}</title>{shape}</a>'
-        paths.append(shape)
+    countries = {code: italian if it else en for code, en, italian, _ in world()}
     geographic = [(link(countries.get(c, t("Unknown", "Sconosciuto") if c == "-" else c), country=c, destination=""),
                    str(v[0]), str(v[1])) for c, v in sorted(regions.items(), key=lambda pair: -pair[1][idx])]
-    overlay = routes.arcs(world(), countries, hubs, outgoing, incoming, t)
-    legend = ('<p><span class=out-color>➜ '+t("Outbound", "Uscita")+'</span> · '
-              + '<span class=in-color>➜ '+t("Inbound", "Ingresso")+'</span> · '
-              + t("Up to 24 routes per direction. Country estimates, not physical paths.",
-                  "Fino a 24 rotte per direzione. Posizioni indicative per paese.")+"</p>")
-    if scope - hubs.keys():
-        legend += "<p>"+t("Missing probe country", "Paese sonda mancante")+" · "+esc(", ".join(sorted(scope-hubs.keys())))+"</p>"
-    if incoming:
-        legend += "<details><summary>"+t("Inbound by hour bucket · probe and time filters only",
-            "Ingressi aggregati per ora · solo filtri sonda e periodo")+" · "+str(sum(r[2] for r in incoming))+"</summary>"
-        legend += table([t("Probe", "Sonda"), t("Origin", "Origine"), t("Flows", "Flussi")],
-                        [(esc(n), link(countries.get(c, c), probe=n, country=c, destination=""), str(v)) for n, c, v in incoming], empty)+"</details>"
-    else:
-        legend += "<p>"+t("No inbound samples", "Nessun campione in ingresso")+"</p>"
-    content += section(t("Traffic by country", "Traffico per paese"), legend
-        + '<div class=out-map><svg role="group" aria-label="'+t("World map", "Mappa mondiale")+'" viewBox="0 0 1080 445">'
-        + "".join(paths) + overlay + "</svg>" + table([t("Country", "Paese"), t("Flows", "Flussi"), "IP"], geographic, empty)
-        + "</div><p>" + link(t("All countries", "Tutti i paesi"), country="") + " · "
-        + t("Choose a country to filter the table and your question. Geography describes networks, not people.",
-            "Scegli un paese per filtrare tabella e domanda. La geografia indica la rete di destinazione.")
-        + " · Natural Earth</p><p>" + " · ".join(link(tr(zone)+" "+str(count), zone=zone)
-                                                     for zone, count in networks) + "</p>")
+    content += ('<details><summary>'+t("Destination countries", "Paesi di destinazione")+" · "+str(len(regions))
+                + "</summary>" + table([t("Country", "Paese"), t("Flows", "Flussi"), "IP"], geographic, empty)
+                + link(t("All countries", "Tutti i paesi"), country="")+"</details>"
+                + "<p>" + " · ".join(link(tr(zone)+" "+str(count), zone=zone) for zone, count in networks)+"</p>")
     if manage:
         online = receipt and receipt["seen"] >= now-150
         revision = wire.digest(requested)
@@ -278,7 +228,7 @@ def render(desk, data, actor, options, now):
                 + '<label><input type=checkbox name=confirm value=yes required> '
                 + t("I confirm all ports and workloads on this probe", "Confermo tutte le porte e i workload di questa sonda")
                 + "</label>", revision)
-        content += section(t("Peer blocks", "Blocchi di rete"), controls)
+        content += '<div id="peer-blocks">' + section(t("Peer blocks", "Blocchi di rete"), controls) + "</div>"
     records = []
     for row in results[:50]:
         subject = link(row["workload"], probe=row["probe"], evidence=row["key"])
@@ -286,7 +236,7 @@ def render(desk, data, actor, options, now):
             subject += "<br>"+link(row["process"], process=row["process"])
         hint = desk.resolver.hint(row["ip"], now, t)
         address = esc(row["ip"])
-        if row["zone"] == "internet" and actor in desk.block_admins:
+        if row["zone"] == "internet" and desk.can_write(actor, row["probe"], block=True):
             address = link(row["ip"], destination=row["ip"], probe=row["probe"], country="")
         records.append((link(row["probe"], probe=row["probe"]), subject+f'<small>{tr(row["method"])} · {esc(row["instance"])}</small>',
                         f'<code>{address}</code><small>{row["protocol"]}/{row["port"]} · {tr(row["zone"])}</small>' + hint + network(row["ip"], row["probe"]),

@@ -37,6 +37,36 @@ class HistoryTests(unittest.TestCase):
             return baseline.learn(db, "demo", "alice", self.study, 7, "Europe/Rome", "Review database", [self.name]
                                   if private else [], [], "")
 
+    def test_activity_counts_complete_parts_once_and_distinguishes_silence(self):
+        from mojatinysec_egress.routes import activity
+
+        stamp = self.now - 100
+        rows = [self.batch(stamp, port=i+1)["rows"][0] for i in range(33)]
+        first, second = wire.split(rows, stamp-60, stamp, {})
+        first.update(v=2, incoming={"CA": 3}, sources=[["8.8.8.8", "udp", 53, "CA", 2]])
+        data = {"days": 1, "ban_totals": [("demo", stamp//3600*3600, 340), ("hidden", stamp, 9)]}
+
+        def read():
+            return activity(self.store, {"demo"}, [], data, self.now)
+
+        self.assertTrue(self.store.accept("demo", second, self.now))
+        self.assertEqual(read()["minutes"], [])
+        self.assertTrue(self.store.accept("demo", first, self.now))
+        self.assertTrue(self.store.accept("demo", first, self.now))
+        self.assertTrue(self.store.accept("hidden", first, self.now))
+        self.assertEqual(read()["minutes"], [["demo", stamp//60*60, 3, 66, 1, 0]])
+        self.assertEqual(read()["hours"], [["demo", stamp//3600*3600, 3, 66, 1, 0, 340]])
+        empty = wire.split([], stamp, stamp+60, {})[0]
+        self.assertTrue(self.store.accept("demo", empty, self.now))
+        self.assertIn(["demo", (stamp+60)//60*60, None, 0, 1, 0], read()["minutes"])
+        zero = wire.split([], stamp+60, stamp+100, {})[0]
+        zero.update(v=2, incoming={})
+        self.assertTrue(self.store.accept("demo", zero, self.now))
+        self.assertIn(["demo", self.now//60*60, 0, 0, 1, 0], read()["minutes"])
+        self.ingest(self.now+7500)
+        with self.store.db(write=False) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM traffic_counts").fetchone()[0], 1)
+
     def test_study_maturity_requires_clean_days_attribution_stability_and_cycles(self):
         self.start()
         self.ingest(self.study+120)
@@ -240,6 +270,21 @@ class HistoryTests(unittest.TestCase):
         with patch.object(fleet, "request", return_value=reply) as send, patch.object(wire, "read", return_value=(None, batch)):
             probe.exchange(base, [])
             self.assertEqual(send.call_args.args[2]["egress"], wire.legacy(batch))
+            probe.exchange(base, [])
+            self.assertEqual(send.call_args.args[2]["egress"], batch)
+
+    def test_inbound_detail_negotiated_separately(self):
+        batch = self.batch(self.now)
+        batch.update(v=2, incoming={"FR": 4}, sources=[["8.8.8.8", "tcp", 443, "FR", 3]])
+        probe = fleet.Probe("https://example.org", "key", "observe", None, None, Mock(), report_egress=True)
+        base = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        reply = {"leases": [], "coordinator": fleet.identity(egress=True, flow_context=True), "server_time": self.now}
+        probe.coordinator = fleet.identity(egress=True, flow_context=True)
+        probe.coordinator["capabilities"].remove(fleet.FLOW_ENDPOINTS)
+        with patch.object(fleet, "request", return_value=reply) as send, patch.object(wire, "read", return_value=(None, batch)):
+            probe.exchange(base, [])
+            self.assertNotIn("sources", send.call_args.args[2]["egress"])
+            self.assertEqual(send.call_args.args[2]["egress"]["incoming"], {"FR": 4})
             probe.exchange(base, [])
             self.assertEqual(send.call_args.args[2]["egress"], batch)
 

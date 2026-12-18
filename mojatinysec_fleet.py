@@ -82,6 +82,7 @@ PULSE = "pulse-v1"
 SERVICES = "services-v1"
 EGRESS = "egress-v1"
 FLOW_CONTEXT = "flow-context-v2"
+FLOW_ENDPOINTS = "flow-endpoints-v1"
 CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK,
                 QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS, PULSE, SERVICES)
 CAPABILITY_LABELS = {
@@ -110,7 +111,7 @@ def identity(*, egress=False, flow_context=False):
     # Protocol 1 peers in the field reject more than 16 advertised features.
     caps = [*CAPABILITIES, *([EGRESS] if egress else [])]
     if egress and flow_context:
-        caps.append(FLOW_CONTEXT)
+        caps.extend((FLOW_CONTEXT, FLOW_ENDPOINTS))
     return {"version": VERSION, "protocol": PROTOCOL, "capabilities": caps[:16]}
 
 
@@ -701,6 +702,8 @@ class Probe:
                 outbox, batch = wire.read(int(time.time()))
                 if batch and batch["v"] == 2 and FLOW_CONTEXT not in self.coordinator["capabilities"]:
                     batch = wire.legacy(batch)
+                elif batch and "sources" in batch and FLOW_ENDPOINTS not in self.coordinator["capabilities"]:
+                    batch = {key: value for key, value in batch.items() if key != "sources"}
                 if batch and len(wire.encode(base | extensions | {"egress": batch})) <= MAX_REQUEST:
                     extensions["egress"] = batch
             except (ImportError, OSError, ValueError, RecursionError):

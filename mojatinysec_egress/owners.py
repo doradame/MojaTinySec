@@ -22,8 +22,9 @@ def config(settings):
         raise ValueError("invalid Egress settings")
     aliases = settings.get("containers", {})
     nets = settings.get("corporate", [])
-    if (set(settings) - {"containers", "corporate", "process_names", "incoming_countries"}
-            or any(type(settings.get(k, False)) is not bool for k in ("process_names", "incoming_countries"))
+    if (set(settings) - {"containers", "corporate", "process_names", "incoming_countries", "incoming_endpoints"}
+            or any(type(settings.get(k, False)) is not bool for k in ("process_names", "incoming_countries", "incoming_endpoints"))
+            or settings.get("incoming_endpoints") and not settings.get("incoming_countries")
             or not isinstance(nets, list) or len(nets) > 64
             or not all(isinstance(n, str) for n in nets) or not isinstance(aliases, dict) or len(aliases) > 128
             or any(not re.fullmatch("[0-9a-f]{64}", k) or not isinstance(v, str) or not NAME.fullmatch(v)
@@ -191,7 +192,25 @@ class Owners:
         except (OSError, ValueError, IndexError, struct.error):
             return self.proc_owners(keys, max(0, deadline-time.monotonic()))[0], True
 
-    def proc_owners(self, keys, budget=0.075, *, names=None):
+    def workload_pids(self, labels, deadline):
+        units = {name for name, _, kind in labels if kind == "unit" and NAME.fullmatch(name)}
+        containers = {name for name, _, kind in labels if kind == "container"}
+        units.update(f"docker-{cid}.scope" for cid, alias in self.aliases.items() if alias in containers)
+        root = Path("/sys/fs/cgroup/system.slice")
+        remaining = 1024
+        for unit in sorted(units):
+            try:
+                with (root / unit / "cgroup.procs").open() as stream:
+                    for line in stream:
+                        if remaining <= 0 or time.monotonic() > deadline:
+                            raise TimeoutError
+                        remaining -= 1
+                        if line.strip().isdecimal():
+                            yield self.proc / line.strip()
+            except FileNotFoundError:
+                continue
+
+    def proc_owners(self, keys, budget=0.075, *, names=None, workloads=None):
         deadline = time.monotonic() + budget
         matches = defaultdict(set)
         socket_ids = {}
@@ -219,7 +238,8 @@ class Owners:
                 return {}, False
             labels = defaultdict(set)
             partial = False
-            for pid in self.pids(deadline):
+            candidates = self.pids(deadline) if workloads is None else self.workload_pids(workloads, deadline)
+            for pid in candidates:
                 try:
                     before = process(pid)
                     with os.scandir(pid / "fd") as files:

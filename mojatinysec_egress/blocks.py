@@ -75,6 +75,20 @@ def sync(store, probe, receipt, now):
     return {"probe": probe, "time": now, "rules": rules}
 
 
+def intervals(networks, version):
+    """Combine contiguous CIDRs into exact nftables intervals without widening them."""
+    ranges = sorted((int(net.network_address), int(net.broadcast_address))
+                    for net in networks if net.version == version)
+    address = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+    merged = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1]+1:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [str(address(a)) if a == b else f"{address(a)}-{address(b)}" for a, b in merged]
+
+
 def ruleset(config, rules, now, dbip_blocks):
     interface = config["interface"]
     if not isinstance(interface, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", interface):
@@ -114,15 +128,18 @@ def ruleset(config, rules, now, dbip_blocks):
             continue
         if len(peer) == 2:
             if peer not in countries:
-                countries[peer] = dbip_blocks(Path(config["dbip"]), {peer})
-            nets = countries[peer]
+                nets = dbip_blocks(Path(config["dbip"]), {peer})
+                countries[peer] = {family: intervals(nets, family) for family in (4, 6)}
+                del nets
+            members_by_family = countries[peer]
         else:
-            nets = [ipaddress.ip_network(peer)]
-        total += len(nets)
-        if total > 262144:
-            raise ValueError("too many network prefixes")
+            net = ipaddress.ip_network(peer)
+            members_by_family = {net.version: [str(net)]}
         for version, family in ((4, "ip"), (6, "ip6")):
-            elements = [str(n) for n in nets if n.version == version]
+            elements = members_by_family.get(version, [])
+            total += len(elements)
+            if total > 262144:
+                raise ValueError("too many network intervals")
             if not elements:
                 continue
             name = f"r{identifier}_{version}"

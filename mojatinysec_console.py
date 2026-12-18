@@ -42,6 +42,13 @@ def query(path, header):
     options = dict(fields)
     if options.get("refresh", "0") not in ("0", "30", "60", "120"):
         raise ValueError
+    if options.get("view") == "access":
+        if (len(options) != len(fields) or options.keys() - {"view", "lang", "user", "new"}
+                or options.get("lang", "en") not in ("it", "en") or options.get("new", "1") != "1"
+                or "user" in options and ("new" in options or not fleet.ADMIN_IDENTITY.fullmatch(options["user"]))):
+            raise ValueError
+        options.setdefault("lang", language(header))
+        return options
     if options.get("view") == "integrations":
         if (len(options) != len(fields) or options.keys() - {"view", "lang"}
                 or options.get("lang", "en") not in ("it", "en")):
@@ -61,12 +68,19 @@ def query(path, header):
         filters(options)
         options.setdefault("lang", language(header))
         return options
-    if (len(options) != len(fields) or options.keys() - {"refresh", "range", "lang", "probe", "ip", "rule", "view", "export", "case", "status", "before", "severity"}
+    if (len(options) != len(fields) or options.keys() - {"span", "refresh", "range", "lang", "probe", "ip", "rule", "view", "export", "case", "status", "before", "severity"}
             or options.get("lang", "en") not in ("it", "en")
             or options.get("range", "24h") not in ("24h", "7d")
             or options.get("view", "all") not in ("all", "nodes", "events", "health", "history", "services", "inspector")
             or options.get("export", "json") != "json"):
         raise ValueError
+    if "span" in options:
+        if (options.get("view", "all") != "all" or "export" in options
+                or not re.fullmatch(r"[0-9]{1,11}-[0-9]{1,11}", options["span"])):
+            raise ValueError
+        first, last = map(int, options["span"].split("-"))
+        if first % 3600 or last % 3600 or last < first or last-first >= 7*86400:
+            raise ValueError
     if options.keys() & {"case", "before", "severity", "status"} and options.get("view") != "inspector":
         raise ValueError
     if ("case" in options and (not options.get("probe") or not re.fullmatch(r"[a-f0-9]{24}", options["case"]))
@@ -160,7 +174,7 @@ def fresh(stamp, now, ttl):
     return -30 <= now - stamp <= ttl
 
 
-def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None, egress="", selection=None, info=None):
+def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None, egress="", traffic="", access="", selection=None, info=None):
     it = lang == "it"
 
     def t(en, italian):
@@ -178,12 +192,12 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
 
     def link(**change):
         pairs = {"lang": lang, "range": period, "view": view, **filters, **change}
-        if pairs["view"] == "integrations":
-            pairs = {"view": "integrations", "lang": pairs["lang"]}
+        if pairs["view"] in ("integrations", "access"):
+            pairs = {"view": pairs["view"], "lang": pairs["lang"]}
         if pairs["view"] == "egress":
             retained = selection if view == "egress" and selection else {}
             pairs = {**retained, "lang": lang, "probe": filters["probe"], "view": "egress", **change}
-        if auto and pairs["view"] != "integrations" and "export" not in pairs:
+        if auto and pairs["view"] not in ("integrations", "access") and "export" not in pairs:
             pairs["refresh"] = interval
         if case and pairs["view"] == "inspector" and "probe" not in change and "view" not in change:
             pairs["case"] = case
@@ -253,24 +267,28 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         views.append(("inspector", "Inspector"))
     if info and info.admin:
         views.append(("integrations", t("Integrations", "Integrazioni")))
+    if access:
+        views.append(("access", t("Access", "Accessi")))
     nav = "".join(button(txt, view == key, view=key) for key, txt in views)
     role = t("Operator", "Operatore") if action_form else t("Read only", "Sola lettura")
     if info and info.admin:
         role = (role+" · " if action_form else "") + t("Integration admin", "Admin integrazioni")
     refresh_field = field("refresh", interval) if auto else ""
+    filter_form = f"""<form class=filters method=get action="/">{refresh_field}{field("lang",lang)}{field("range",period)}{field("view",view)}
+    <label>{label("Probe")}<select name=probe>{choices}</select></label>
+    <label>{t("Client IP","IP client")}<input name=ip maxlength=45 value="{esc(filters["ip"])}" placeholder="IPv4 / IPv6"></label>
+    <label>{label("Rule")}<input name=rule maxlength=64 value="{esc(filters["rule"])}" placeholder="{t("Exact name","Nome esatto")}"></label>
+    <button>{t("Apply filters","Filtra")}</button>{button(t("Clear","Azzera"),probe="",ip="",rule="")}</form>"""
     header = f"""<header><div class=bar><div class=brand><i></i>MojaTinySec</div>
     <div class=seg>{button("Italiano", it, lang="it")}{button("English", not it, lang="en")}</div></div></header>
     <main><div class=bar><div><h1>Fleet Guard</h1>
     <p>{t("Coordinator","Coordinatore")} <code>{esc(fleet.VERSION)}</code> · Fleet v{fleet.PROTOCOL} · {clock(now)} UTC</p></div>
     <div class=tools>{pill(role, "ok" if action_form else "")}{button(t("Refresh","Aggiorna"))}{button(t("Export JSON","Esporta JSON"), export="json")}</div></div>
-    <nav class=bar><div class=tabs>{nav}</div><div class=seg>{button("24h", period=="24h", range="24h")}{button("7d", period=="7d", range="7d")}</div></nav>
-    <form class=filters method=get action="/">{refresh_field}{field("lang",lang)}{field("range",period)}{field("view",view)}
-    <label>{label("Probe")}<select name=probe>{choices}</select></label>
-    <label>{t("Client IP","IP client")}<input name=ip maxlength=45 value="{esc(filters["ip"])}" placeholder="IPv4 / IPv6"></label>
-    <label>{label("Rule")}<input name=rule maxlength=64 value="{esc(filters["rule"])}" placeholder="{t("Exact name","Nome esatto")}"></label>
-    <button>{t("Apply filters","Filtra")}</button>{button(t("Clear","Azzera"),probe="",ip="",rule="")}</form>"""
-    credit = info.credit() if info and view != "integrations" else ""
-    if view != "integrations":
+    <nav class=bar><div class=tabs>{nav}</div><div class=seg>{button("24h", period=="24h", range="24h")}{button("7d", period=="7d", range="7d")}</div></nav>"""
+    modern = view == "all" and '<section id="traffic-map"' in traffic
+    attribution = info.credit() if info and view != "integrations" else ""
+    credit = "" if modern else attribution
+    if view != "integrations" and not modern:
         links = []
         for seconds in ("0", "30", "60", "120"):
             params = {**(selection or {}), "lang": lang, "view": view}
@@ -286,10 +304,12 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
             credit += (f'<small id=refresh data-seconds="{interval}"></small>'
                        + '<noscript>'+t("Enable scripts to refresh.", "Abilita gli script per aggiornare.")+'</noscript>')
         credit += '</div>'
-    if view in ("egress", "inspector", "integrations"):
+    if view in ("egress", "inspector", "integrations", "access"):
         rights = pill(role) if view == "egress" else ""
         header = header.split("<div class=tools>", 1)[0] + f'<div class=tools>{rights}{button(t("Refresh","Aggiorna"))}</div></div>'
         header += f'<nav class=bar><div class=tabs>{nav}</div></nav>'
+        if view == "access":
+            return page(lang, header + access + "</main>")
         header += credit
         if view == "integrations":
             return page(lang, header + info.settings() + "</main>")
@@ -300,7 +320,35 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
                            + f'<button>{t("Apply", "Filtra")}</button></form>')
             return page(lang, header + inspector + "</main>", auto)
         return page(lang, header + egress + "</main>", auto)
-    header += credit
+    if traffic and view == "all":
+        scope = filters["probe"] or t("All probes", "Tutte le sonde")
+        summary = t("Filters", "Filtri") + " · " + esc(scope)
+        if filters["ip"] or filters["rule"]:
+            summary += " · " + esc(" / ".join(v for v in (filters["ip"], filters["rule"]) if v))
+        header = f"""<header class=fleet-head><div class=bar>
+        <div class=brand><i></i><h1>Fleet Guard</h1><span>MojaTinySec</span></div>
+        <div class=tools>{pill(role, "ok" if action_form else "")}
+        <div class=seg>{button("Italiano", it, lang="it")}{button("English", not it, lang="en")}</div></div></div></header>
+        <main class=overview><nav class=bar><div class=tabs>{nav}</div>
+        <details class=overview-menu><summary>Menu · {t("Overview","Panoramica")}</summary>
+        <div class=tabs>{nav}{pill(role)}</div></details>
+        <div class=seg>{button("24h", period=="24h", range="24h")}{button("7d", period=="7d", range="7d")}</div></nav>
+        """
+        if modern:
+            header += f"""        <div class="command"><noscript>{button(t("Refresh","Aggiorna"))}</noscript><details class=overview-filters><summary>{summary}</summary>{filter_form}</details>
+        <div id="live"><span id="live-status"></span>
+        <button id="sync-now" title="{t("Refresh","Aggiorna")}" aria-label="{t("Refresh","Aggiorna")}">↻</button>
+        <select id="interval" aria-label="{t("Auto-refresh","Aggiornamento automatico")}">""" + "".join(
+            f'<option value="{sec}"{" selected" if str(sec)==interval else ""}>'
+            + (f"Auto · {sec} s" if sec else t("Manual","Manuale")) + "</option>" for sec in (0,30,60,120)) + f"""
+        </select></div><button id="room" aria-pressed="false">{t("Control room","Sala controllo")} ↗</button>
+        <a class="export" href="{link(export="json")}">JSON ↓</a></div>"""
+        else:
+            header += f"""        <div class=overview-tools><details class=overview-filters><summary>{summary}</summary>{filter_form}</details>
+        {credit}<div class=tools><small>{clock(now)} UTC</small>
+        {button(t("Refresh","Aggiorna"))}{button(t("Export JSON","Esporta JSON"), export="json")}</div></div>"""
+    else:
+        header += filter_form + credit
     if filters["ip"] or filters["rule"]:
         header += "<p>" + t("IP and rule filters apply to event tables only.", "I filtri IP e regola valgono solo per gli eventi.") + "</p>"
 
@@ -310,6 +358,12 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     reports = dict(data["pulses"])
     watches = dict(data["watchdogs"])
     states = Counter()
+    compact, blind, enforced = [], [], 0
+
+    def check_line(name, items, dest):
+        return (f'<div class="check-row">{node(name)}<span>{esc(" · ".join(items))}</span>'
+                f'<a class="term" href="{link(view=dest,probe=name)}">{t("Check","Verifica")} →</a></div>')
+
     problems, probe_rows, exposure_rows, pulse_rows = [], [], [], []
     observed, docker_complete, alerting, sampled = 0, 0, 0, 0
     for row in data["probes"]:
@@ -352,6 +406,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
                     if not cert["verified"] or cert["expiry"] <= now + 30 * 86400:
                         issues.append(t("Review TLS", "Verifica TLS"))
                         break
+        service_issue = bool(issues)
         sample = reports.get(name)
         if sample:
             current = fresh(sample["sampled"], now, pulse.TTL)
@@ -423,10 +478,122 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
                                   coverage, fold(t("Inspect", "Dettagli"), "<br>".join(health)) if health else "—",
                                   fold(count, "<br>".join(findings)) if findings else count,
                                   f'<code>{esc(summary["desired_revision"][:12])}</code>'))
-        if issues:
+        if modern:
+            online = state == "Online"
+            enforcing = online and row["mode"] == "enforce"
+            enforced += int(enforcing)
+            gaps = []
+            if not sample:
+                gaps.append(t("No Pulse sample", "Pulse senza dati"))
+            if not summary:
+                gaps.append(t("No Watchdog sample", "Watchdog senza dati"))
+            elif fresh(summary["observed_at"], now, watchdog.SUMMARY_TTL):
+                if summary["sources"]["docker"] != "complete":
+                    gaps.append("Docker · " + tr(summary["sources"]["docker"]))
+                if not summary.get("health"):
+                    gaps.append(t("No engine health report", "Stato del motore non comunicato"))
+                else:
+                    for k, v in (("engine","Engine"), ("logs","Logs"), ("firewall","Firewall")):
+                        if summary["health"].get(k) == "unknown":
+                            gaps.append(tr(v) + " · " + t("unknown", "sconosciuto"))
+            if not service:
+                gaps.append(t("No service report", "Servizi senza dati"))
+            if online and not enforcing:
+                gaps.append(t("Fleet enforcement off", "Fleet fuori da enforce"))
+            target = "nodes" if not online else "services" if service_issue else "health"
+            if gaps:
+                blind.append(check_line(name, gaps, "health"))
+            if issues:
+                problems.append(check_line(name, issues, target))
+            state_text = t("Review", "Verifica") if issues else t("Coverage", "Copertura") if gaps else t("Regular", "Regolare")
+            status_link = "#checks" if gaps and not issues else link(view=target, probe=name)
+            elapsed = (f'<time data-stamp="{row["seen"]}">{duration(max(0, now-row["seen"]))}</time>'
+                       if row["seen"] else "—")
+            compact.append(f'<div class="probe-row">{node(name)}{pill(tr(state),color)}'
+                           f'<span>{esc(row["mode"]) if online else "—"}</span>'
+                           f'<a class="term" href="{status_link}">{state_text} →</a>'
+                           f'{version}{elapsed}</div>')
+        elif issues:
             problems.append(f'<li>{node(name)}<span>{esc(" · ".join(issues))}</span></li>')
 
     enrolled = sum(states.values()) - states["Revoked"]
+    if modern:
+        def tile(key, title, value, note, href, icon):
+            return (f'<a class="op-tile" id="tile-{key}" href="{href}"><span><svg aria-hidden="true" '
+                    f'viewBox="0 0 24 24"><path d="{icon}"/></svg>{title}</span>'
+                    f'<strong>{value}</strong><small>{note}</small></a>')
+
+        on = states["Online"]
+        start_hour = (now//3600 - 24*data["days"] + 1)*3600
+        bans = sum(n for _, stamp, n in data.get("ban_totals", ()) if stamp >= start_hour)
+        def fmt(n):
+            return f"{n:,}".replace(",", "." if it else ",")
+        issues_total = len(problems)
+        if not enrolled:
+            heading = t("No probes selected", "Nessuna sonda selezionata")
+        elif on < enrolled:
+            heading = t(f"{enrolled-on} probes without contact", f"Sonde senza contatto · {enrolled-on}")
+        elif issues_total:
+            heading = t("Checks needed", "Verifiche richieste")
+        else:
+            heading = t("All probes online", "Tutte le sonde online")
+        jump = "#checks" if problems or blind else "#fleet"
+        status = "urgent" if on < enrolled or alerting else "check" if issues_total else ""
+        summary_line = (f'<div class="state-line {status}"><a href="{jump}">{heading}</a>'
+                        f'<span>Pulse {sampled}/{enrolled} · Watchdog {observed}/{enrolled}</span>')
+        if blind:
+            summary_line += f'<a class="gap" href="#checks">{t("Partial coverage","Copertura parziale")} ↗</a>'
+        summary_line += '</div>'
+        tiles = tile("fleet", t("Fleet", "Flotta"), f"{on}<em> / {enrolled}</em>",
+                     t("Probes online", "Sonde online"), "#fleet", "M3 4H21V10H3Z M3 14H21V20H3Z M6 7H8 M6 17H8")
+        tiles += tile("defense", t("Protection","Protezione"), f"{enforced}<em> / {enrolled}</em>",
+                      t("Online in enforce", "Online in enforce"), "#policies", "M12 2L21 6V11Q21 18 12 22Q3 18 3 11V6Z M8 12L11 15L16 9")
+        tiles += tile("blocks", t("Local blocks","Blocchi locali"), fmt(bans),
+                      f'<time id="ban-start" data-start="{start_hour}">' + t("Since ", "Dal ") +
+                      datetime.fromtimestamp(start_hour, timezone.utc).strftime("%d/%m · %H UTC") + '</time>'
+                      + (" · "+t("filtered","filtrati") if filters["ip"] or filters["rule"] else ""),
+                      link(view="history"), "M4 12A8 8 0 1 1 20 12A8 8 0 1 1 4 12 M6.5 6.5L17.5 17.5")
+        if inspector:
+            tiles += tile("inspector", "Inspector", "—", t("Open cases","Consulta casi"), "#intel",
+                          "M2 12H7L10 3L14 21L17 12H22")
+        else:
+            tiles += tile("inspector", "Watchdog", f"{observed}<em> / {enrolled}</em>",
+                          t("Recent reports", "Dati recenti"), link(view="health"), "M2 12H7L10 3L14 21L17 12H22")
+        notice = ""
+        if problems:
+            notice = (f'<div class="action-strip">{problems[0]}'
+                      + (f'<a href="#checks">+{len(problems)-1}</a>' if len(problems)>1 else "") + "</div>")
+        top = f'<div id="op-top">{summary_line}<div class="op-tiles">{tiles}</div>{notice}</div>'
+        checks = ""
+        if problems or blind:
+            checks = (f'<section id="checks"><h2>{t("Checks and coverage","Verifiche e copertura")}</h2>'
+                      + "".join(problems+blind) + "</section>")
+        # Match only an exact observation, retaining the actual local block over the signal.
+        activity = {}
+        for kind, title in (("signals", t("Signal", "Segnalazione")), ("local_bans", t("Local block", "Blocco locale"))):
+            for r in data[kind]:
+                key = (r["seen"], r["probe"], r["ip"], r["rule"])
+                activity[key] = title
+        feed = [(stamp, node(name), esc(ip), esc(rule), title)
+                for (stamp, name, ip, rule), title in sorted(activity.items(), reverse=True)]
+        events = "".join(f'<div class="feed-row"><time data-stamp="{stamp}">{duration(now-stamp)}</time>'
+                         f'{name}<span>{kind} · {rule}</span><code>{address}</code></div>'
+                         for stamp, name, address, rule, kind in feed[:6])
+        bottom = f"""<div id="op-bottom">{checks}
+        <section id="fleet"><div class="bar"><h2>{t("Probe status","Stato sonde")}</h2>
+        <a class="term" href="{link(view="nodes")}">{t("Manage probes","Gestisci sonde")} →</a></div>
+        {"".join(compact)}</section>
+        <div class="op-pair"><section id="recent"><div class="bar"><h2>{t("Recent activity","Attività recente")}</h2>
+        <a class="term" href="{link(view="events")}">{t("Investigate","Indaga")} →</a></div>
+        {events or "<p>"+no_data+"</p>"}</section>
+        <section id="policies"><div class="bar"><h2>{t("Network blocks","Blocchi di rete")}</h2>
+        <a class="term" href="{link(view="events")}">{t("Quarantines","Quarantene")} · {data["total"]} →</a></div>
+        <div id="rule-list"><noscript>{button(t("Open outbound","Apri uscite"),view="egress")}</noscript></div></section></div>
+        <div id="intel">{inspector}</div>
+        <footer>{t("Coordinator","Coordinatore")} <code>{esc(fleet.VERSION)}</code> · Fleet v{fleet.PROTOCOL}
+        {attribution}</footer></div>"""
+        return page(lang, header + top + traffic + bottom + "</main>", auto)
+
     def kpi(title, value, note, tone=""):
         return f'<div class="{tone}"><dt>{title}</dt><dd>{value}</dd><small>{note}</small></div>'
 
@@ -443,6 +610,8 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         overview += f'<section class=attention><h2>{t("Needs attention","Da verificare")} · {len(problems)}</h2><ul>{"".join(problems)}</ul></section>'
     elif not enrolled:
         overview += f'<section>{t("No enrolled probes in this selection.", "Nessuna sonda registrata in questa selezione.")}</section>'
+    if view == "all" and traffic:
+        overview += traffic
     sections = [inspector] if inspector and view == "all" else []
     if view in ("all", "nodes"):
         sections.append(table(t("Probes", "Sonde"),
@@ -567,6 +736,8 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
 
     if view in ("all", "nodes", "history"):
         sections.append(heartbeat(data, now, t))
+    if traffic and view == "all":
+        sections.append(f'<p>{t("Coordinator","Coordinatore")} <code>{esc(fleet.VERSION)}</code> · Fleet v{fleet.PROTOCOL}</p>')
     return page(lang, header + overview + "".join(sections) + "</main>", auto)
 
 
@@ -599,6 +770,7 @@ def heartbeat(data, now, t):
 # Only the explicit timed GET view includes this fixed, CSP-hashed script.
 REFRESH = """(() => {
   const meter = document.getElementById("refresh");
+  if (!meter) return;
   const seconds = Number(meter.dataset.seconds);
   if (![30, 60, 120].includes(seconds)) return;
   const it = document.documentElement.lang === "it";
@@ -606,7 +778,7 @@ REFRESH = """(() => {
   document.addEventListener("input", () => { dirty = true; });
   document.addEventListener("change", () => { dirty = true; });
   setInterval(() => {
-    if (document.hidden || dirty || document.querySelector("details[open],input:focus,textarea:focus,select:focus")
+    if (document.hidden || dirty || document.querySelector("details[open],input:focus,textarea:focus,select:focus,#traffic-map [data-moving]")
         || window.getSelection()?.isCollapsed === false) {
       meter.textContent = it ? "In pausa" : "Paused";
       return;
@@ -706,6 +878,8 @@ class Actions:
     """An explicit operator allowlist. No credentials or commands cross the UI."""
 
     def __init__(self, names, url):
+        self.access = None
+        self.permission = "operator"
         self.operators = set(names.split(","))
         if any(not fleet.ADMIN_IDENTITY.fullmatch(n) for n in self.operators):
             raise ValueError("use comma-separated Authelia usernames in FLEET_DASHBOARD_OPERATORS")
@@ -717,13 +891,16 @@ class Actions:
         self.lock = Lock()
         self.key = secrets.token_bytes(32)
 
+    def allowed(self, actor):
+        return self.access.role(actor, self.permission) if self.access else actor in self.operators
+
     @staticmethod
     def signature(key, actor, fields):
         payload = json.dumps([actor, fields], sort_keys=True).encode()
         return hmac.digest(key, payload, "sha256").hex()
 
     def forms(self, actor, now, lang):
-        if actor not in self.operators:
+        if not self.allowed(actor):
             return None
         key = self.key
 
@@ -744,7 +921,7 @@ class Actions:
     def submit(self, server, actor, body, now):
         pairs = parse_qsl(body, strict_parsing=True, keep_blank_values=True, max_num_fields=8, errors="strict")
         fields = dict(pairs)
-        if (actor not in self.operators or len(fields) != 8 or set(fields) != {
+        if (not self.allowed(actor) or len(fields) != 8 or set(fields) != {
                 "stage", "action", "target", "version", "impact", "lang", "deadline", "signature"}):
             raise ValueError
         signature = fields.pop("signature")

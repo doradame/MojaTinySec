@@ -64,6 +64,7 @@ def write_config(path, config):
 class Integrations(Actions):
     def __init__(self, names, url, path, emit, runtime=None):
         super().__init__(names, url)
+        self.permission = "integration"
         self.path = path.with_name("fleet-integrations.json")
         self.mmdb = path.with_name("ipinfo_lite.mmdb")
         self.state = path
@@ -189,7 +190,7 @@ class Integrations(Actions):
     def submit(self, server, actor, body, now):
         items = parse_qsl(body, strict_parsing=True, keep_blank_values=True, max_num_fields=16, errors="strict")
         values = dict(items)
-        if len(values) != len(items) or actor not in self.operators or self.invalid:
+        if len(values) != len(items) or not self.allowed(actor) or self.invalid:
             raise ValueError
         signature = values.pop("signature")
         signed = {k: values.pop(k) for k in ("action", "revision", "lang", "target", "scope", "deadline", "nonce")}
@@ -293,7 +294,7 @@ class View:
     def __init__(self, service, actor, now, lang):
         self.service, self.actor, self.now, self.lang = service, actor, now, lang
         self.snapshot = service.current(now)
-        self.admin = actor in service.operators
+        self.admin = service.allowed(actor)
         self.live = self.admin and service.config["live"] and not service.invalid
         self.cache = {}
 

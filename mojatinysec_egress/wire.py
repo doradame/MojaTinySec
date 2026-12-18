@@ -38,7 +38,7 @@ def number(n, lo, hi):
 
 def validate(batch, now):
     fields = {"v", "window", "start", "end", "part", "parts", "quality", "rows"}
-    if (not isinstance(batch, dict) or set(batch) not in (fields, fields | {"incoming"})
+    if (not isinstance(batch, dict) or set(batch) not in (fields, fields | {"incoming"}, fields | {"incoming", "sources"})
             or not number(batch["v"], 1, 2) or not isinstance(batch["window"], str) or not ID.fullmatch(batch["window"])
             or not number(batch["end"], now - MAX_AGE, now + 30)
             or not number(batch["start"], batch["end"]-120, batch["end"])
@@ -57,6 +57,26 @@ def validate(batch, now):
                 or any(not isinstance(code, str) or not re.fullmatch("[A-Z]{2}|-", code)
                        or not number(value, 1, 2**31-1) for code, value in incoming.items())):
             raise ValueError("invalid ingress counts")
+    if "sources" in batch:
+        sources = batch["sources"]
+        if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_ROWS:
+            raise ValueError("invalid ingress endpoints")
+        remaining = dict(batch["incoming"])
+        seen = set()
+        for row in sources:
+            if not isinstance(row, list) or len(row) != 5:
+                raise ValueError("invalid ingress endpoint")
+            peer, protocol, port, country, count = row
+            if (not isinstance(peer, str) or "%" in peer or not isinstance(country, str)
+                    or protocol not in ("tcp", "udp") or not number(port, 1, 65535)
+                    or not number(count, 1, remaining.get(country, 0)) or (peer, protocol, port) in seen):
+                raise ValueError("invalid ingress peer")
+            addr = ipaddress.ip_address(peer)
+            if (str(addr) != peer or not addr.is_global or addr.is_reserved or addr.is_multicast
+                    or addr.is_link_local or addr.is_loopback or getattr(addr, "is_site_local", False)):
+                raise ValueError("invalid ingress address")
+            seen.add((peer, protocol, port))
+            remaining[country] -= count
     keys = set()
     widths = (10, 11) if batch["v"] == 2 else (10,)
     for r in batch["rows"]:
@@ -213,5 +233,5 @@ def split(rows, start, end, quality):
 
 def legacy(batch):
     # Extended instances already distinguish executables, even across a downgrade.
-    return {k: v for k, v in batch.items() if k != "incoming"} | {
+    return {k: v for k, v in batch.items() if k not in ("incoming", "sources")} | {
         "v": 1, "rows": [r[:10] for r in batch["rows"]]}

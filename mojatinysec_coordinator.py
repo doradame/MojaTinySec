@@ -632,6 +632,9 @@ def dashboard_data(path, now, days=1, *, probe="", ip="", rule=""):
         local_bans = [dict(row) for row in db.execute(
             "SELECT seen,probe,ip,source,rule FROM local_ban_history WHERE seen BETWEEN :since AND :now"
             + event_filter + " ORDER BY seen DESC,probe DESC,ip DESC,source DESC,rule DESC LIMIT 101", args)]
+        ban_totals = [tuple(row) for row in db.execute(
+            "SELECT probe,seen/3600*3600,count(*) FROM local_ban_history WHERE seen BETWEEN :since AND :now"
+            + event_filter + " GROUP BY probe,seen/3600", args)]
         receipt = db.execute("SELECT probe,expires,outcome FROM watchdog_response WHERE slot=1").fetchone()
         service_reports = [(row["probe"], json.loads(row["summary"])) for row in db.execute(
             "SELECT probe,summary FROM service_reports JOIN probes ON probe=name WHERE revoked=0 "
@@ -662,7 +665,7 @@ def dashboard_data(path, now, days=1, *, probe="", ip="", rule=""):
             "names": names, "filters": {"probe": probe, "ip": ip, "rule": rule}, "capped": capped,
             "receipt": dict(receipt) if receipt else None,
             "periods": periods, "interval": interval, "heartbeats": heartbeats, "archived": archived[:100],
-            "http_guards": guards, "local_bans": local_bans[:100], "watchdogs": watchdogs, "pulses": pulses, "services": service_reports, **meta}
+            "http_guards": guards, "local_bans": local_bans[:100], "ban_totals": ban_totals, "watchdogs": watchdogs, "pulses": pulses, "services": service_reports, **meta}
 
 
 def dashboard(data, now, **options):
@@ -715,6 +718,7 @@ class Coordinator(ThreadingHTTPServer):
         self.tls = tls
         self.dashboard_auth = dashboard_auth
         self.trusted_edge_peer = trusted_edge_peer
+        self.access = None
         self.actions = None
         self.inspector = None
         if inspector := os.environ.get("FLEET_INSPECTOR_SOCKET"):
@@ -757,6 +761,15 @@ class Coordinator(ThreadingHTTPServer):
             except (ImportError, ValueError, OSError, sqlite3.Error, TypeError, RecursionError):
                 self.egress = None
                 self.emit("fleet_egress_unavailable")
+        if managers := os.getenv("FLEET_ACCESS_ADMINS"):
+            from mojatinysec_access import Access
+
+            if not self.actions or os.getenv("FLEET_EGRESS") == "1" and not self.desk:
+                raise ValueError("Access administration requires Fleet operators and configured services")
+            self.access = Access(managers, url, self)
+            self.actions.access = self.access
+            if self.integrations:
+                self.integrations.access = self.access
         self.slots = BoundedSemaphore(MAX_CONNECTIONS)
         self.peer_lock = Lock()
         self.peers = Counter()
@@ -970,8 +983,16 @@ class Handler(BaseHTTPRequestHandler):
             if console and self.command == "GET":
                 from mojatinysec_console import REFRESH_HASH, REFRESH_TAG
 
+                hashes = []
                 if body.endswith(REFRESH_TAG + "</body></html>"):
-                    scripts = f"; script-src 'sha256-{REFRESH_HASH}'"
+                    hashes.append(REFRESH_HASH)
+                if self.server.desk and '<section id="traffic-map"' in body:
+                    from mojatinysec_egress.routes import script_hash
+
+                    hashes.append(script_hash())
+                    scripts = "; connect-src 'self'"
+                if hashes:
+                    scripts += "; script-src " + " ".join(f"'sha256-{value}'" for value in hashes)
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
                              "frame-ancestors 'none'; base-uri 'none'; form-action " + forms + scripts)
             for key, value in headers:
@@ -990,6 +1011,9 @@ class Handler(BaseHTTPRequestHandler):
                 or len(identities) != 1 or not ADMIN_IDENTITY.fullmatch(identities[0])):
             self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0], gateway=True)
             self.respond(403, {"error": "dashboard requires the authenticated gateway"})
+            return None
+        if self.server.access and self.server.access.suspended(identities[0]):
+            self.respond(403, {"error": "Fleet access suspended"})
             return None
         return identities[0]
 
@@ -1014,6 +1038,13 @@ class Handler(BaseHTTPRequestHandler):
             if options.get("view") == "integrations" and not (info and info.admin):
                 self.respond(404, {"error": "not found"})
                 return
+            manager = self.server.access
+            access = "enabled" if manager and actor in manager.operators else ""
+            if options.get("view") == "access":
+                if not access or ("user" in options and options["user"] not in manager.records):
+                    self.respond(404, {"error": "not found"})
+                    return
+                access = manager.render(actor, options, now)
             actions = self.server.actions
             form = actions.forms(actor, now, options["lang"]) if actions else None
             data = dashboard_data(self.server.path, now, days=7 if options.get("range") == "7d" else 1,
@@ -1033,6 +1064,15 @@ class Handler(BaseHTTPRequestHandler):
                 panel = self.server.inspector.panel(actor, options, now) if view in ("inspector", "all") else "enabled"
             desk = self.server.desk
             outbound = "enabled" if desk and desk.authorized(actor) else ""
+            traffic = ""
+            if view == "all" and outbound:
+                from mojatinysec_egress.routes import overview
+
+                try:
+                    traffic = overview(desk, data, actor, options, now)
+                except (sqlite3.Error, OSError):
+                    self.server.emit("fleet_map_unavailable")
+                    traffic = "<section>" + ("Mappa non disponibile" if options["lang"] == "it" else "Map unavailable") + "</section>"
             if view == "egress":
                 if not outbound:
                     self.respond(404, {"error": "not found"})
@@ -1040,7 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
                 from mojatinysec_egress.panel import render
 
                 outbound = render(desk, data, actor, options, now)
-            content = dashboard(data, now, info=info, egress=outbound, selection=options, lang=options["lang"], view=view, action_form=form,
+            content = dashboard(data, now, info=info, egress=outbound, traffic=traffic, access=access, selection=options, lang=options["lang"], view=view, action_form=form,
                                 inspector=panel, case=options.get("case"))
         except (OSError, sqlite3.Error):
             self.respond(503, {"error": "coordinator unavailable"})
@@ -1048,9 +1088,12 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, content, "text/html; charset=utf-8")
 
     def dashboard_post(self):
+        access = self.path == "/admin/access"
         inspector = self.path == "/admin/inspector"
         outbound = self.path == "/admin/egress"
         actions = self.server.inspector if inspector else self.server.desk if outbound else self.server.actions
+        if access:
+            actions = self.server.access
         if self.path == "/admin/integrations":
             actions = self.server.integrations
         if actions is None:
@@ -1060,19 +1103,19 @@ class Handler(BaseHTTPRequestHandler):
         if actor is None:
             return
         try:
-            if ((not inspector and actor not in actions.operators) or self.headers.get_all("Origin") != [actions.origin]
+            if ((not inspector and not actions.allowed(actor)) or self.headers.get_all("Origin") != [actions.origin]
                     or self.headers.get_all("Sec-Fetch-Site", ["same-origin"]) != ["same-origin"]
                     or self.headers.get_all("Content-Type") != ["application/x-www-form-urlencoded"]
                     or self.headers.get_all("Transfer-Encoding")):
                 raise ValueError
             lengths = self.headers.get_all("Content-Length", [])
-            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 1 <= int(lengths[0]) <= (8192 if inspector or outbound else 1024):
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 1 <= int(lengths[0]) <= (8192 if inspector or outbound or access else 1024):
                 raise ValueError
             raw = self.rfile.read(int(lengths[0]))
             if len(raw) != int(lengths[0]):
                 raise ValueError
             content = actions.submit(self.server, actor, raw.decode("ascii"), int(time.time()))
-            if inspector or outbound:
+            if inspector or outbound or (access and content.startswith("/?")):
                 self.respond(303, {}, headers=(("Location", content),))
                 return
         except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
@@ -1124,7 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_POST(self):
-        if self.path in ("/admin/action", "/admin/inspector", "/admin/egress", "/admin/integrations"):
+        if self.path in ("/admin/action", "/admin/inspector", "/admin/egress", "/admin/integrations", "/admin/access"):
             self.dashboard_post()
             return
         if self.path not in ("/v1/join", "/v1/sync"):

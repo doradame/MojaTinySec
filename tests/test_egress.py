@@ -233,6 +233,26 @@ class FlowContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             wire.validate(batch, 160)
 
+    def test_incoming_endpoints_require_opt_in_and_bound_public_sources(self):
+        country = Mock()
+        country.get.return_value = {"country_code": "US"}
+        sample = collector.Incoming(country, [], endpoints=True)
+        for i in range(1, 120):
+            sample.observe(f"8.8.8.{i}", "tcp", 443)
+        sample.observe("10.0.0.1", "udp", 53)
+        batch = collector.Window(100, []).batches(160)[0]
+        sample.attach(batch)
+        self.assertEqual(wire.validate(batch, 160)["incoming"], {"US": 119})
+        self.assertEqual(len(batch["sources"]), wire.MAX_ROWS)
+        self.assertNotIn("sources", wire.legacy(batch))
+        self.assertNotIn(b"10.0.0.1", wire.encode(batch))
+        for bad in [["8.8.8.8", "tcp", 443, "US", 120], ["10.0.0.1", "tcp", 443, "US", 1],
+                    ["8.8.8.8", "tcp", 0, "US", 1], ["8.8.8.8", "tcp", 443, "FI", 1]]:
+            with self.assertRaises(ValueError):
+                wire.validate({**batch, "sources": [bad]}, 160)
+        with self.assertRaises(ValueError):
+            collector.config({"incoming_endpoints": True})
+
     def test_directional_rules_and_local_exemptions(self):
         from mojatinysec_egress import blocks
 
@@ -248,3 +268,10 @@ class FlowContextTests(unittest.TestCase):
         for value in ("0.0.0.0/0", "10.0.0.1", "::1", "8.8.8.8; drop", "8.8.8.8/24"):
             with self.assertRaises(ValueError):
                 blocks.target(value)
+
+    def test_country_intervals_preserve_gaps_and_families(self):
+        from mojatinysec_egress.blocks import intervals
+
+        nets = list(map(ipaddress.ip_network, ["8.8.8.128/25", "8.8.8.0/25", "8.8.9.1/32", "2606:4700::/128"]))
+        self.assertEqual(intervals(nets, 4), ["8.8.8.0-8.8.8.255", "8.8.9.1"])
+        self.assertEqual(intervals(nets, 6), ["2606:4700::"])

@@ -135,6 +135,8 @@ class Client:
             current = sum(v["state"] == "fresh" for v in data["coverage"].values())
             note = t("Recent observations", "Osservazioni recenti")
             pending = sum(data.get("queue", {}).values())
+            heading = (f'<section data-cases="{high+medium}" data-scope="{len(data["coverage"])}" '
+                       f'data-fresh="{current}" data-model="{esc(state(data["model"]))}"><h2>Inspector</h2>')
             body = (heading + f'<p>{note} · {current}/{len(data["coverage"])} · {t("Last poll", "Ultima lettura")} '
                     f'{clock(data["last_poll"])} UTC · {t("Model", "Modello")} {esc(state(data["model"]))}</p>'
                     f'<p>{t("High", "Alta")} {high} · {t("Medium", "Media")} {medium} · '
