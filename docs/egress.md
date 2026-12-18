@@ -4,6 +4,8 @@ This is a development feature. Test on a disposable host before considering a pi
 
 [Desktop dashboard](images/egress-desktop.png) · [Mobile dashboard](images/egress-mobile.png) · [Versioned contract](egress-contract.md) · [Lab results](pilot-validation.md)
 
+Optional [IPinfo Lite](fleet-integrations.md) runs only at Fleet Guard. The current network badge can change independently of the country and ASN recorded with a flow. Opening a detail pauses [automatic refresh](fleet.md). Only an explicitly authorized **Check now** sends an individual public IP to IPinfo.
+
 ## Understand the evidence
 
 | Capability | What the observer measures | What remains unknown |

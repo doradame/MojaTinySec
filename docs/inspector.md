@@ -2,6 +2,8 @@
 
 This optional pilot adds cases and follow-up checks to the existing English and Italian dashboard. It requires a compatible MojaAgent checkout and a coordinator with `fleet.inspector.compose.yml` or the two native Inspector environment settings. Existing probes continue their negotiated sync. Only enrolled probes that actually send Watchdog observations can supply exposure evidence.
 
+Once connected, a dedicated full-scope operator can use [Integrations](fleet-integrations.md#manage-mojaagent-through-fleet) for automatic investigation and model switches. This requires a compatible agent with explicit configuration rights. Existing viewers and reviewers keep their original permissions.
+
 ## Prepare a private pilot
 
 Start with one observing probe. Verify two fresh Watchdog samples and review what its [MCP view](watchdog.md#report-a-summary-to-fleet) contains. The collector, model and case store can be disabled independently of enforcement. The dashboard contacts only a local Unix socket. No new public listener is required.

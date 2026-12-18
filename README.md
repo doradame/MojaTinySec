@@ -119,6 +119,8 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Fleet Guard](docs/fleet.md) | Private quarantines, probe enrollment, [English and Italian console](docs/fleet.md#fleet-console), and Wazuh coexistence |
 | [Outbound observation](docs/egress.md) | Optional Linux collector, [short flow attribution](docs/egress.md#attribute-short-flows), local map, learning and human-approved monitoring expectations |
 | [Pilot results](docs/pilot-validation.md) | Development builds, lab checks, measured costs and outstanding checks |
+| [Fleet integrations](docs/fleet-integrations.md) | Coordinator-only IPinfo, ReportedIP, Graylog and optional MojaAgent controls |
+| [Fleet dashboard](docs/fleet.md) | Optional 30, 60 or 120 second refresh and [30-day remembered sign-in](docs/fleet-sso.md#fleet-guard-sign-in) |
 | [MojaAgent Inspector](docs/inspector.md) | Optional private case history, questions and scheduled reviews |
 | [VPS services and TLS](docs/fleet.md#vps-services-and-tls) | Opt-in address inventory, controls per ingress port and certificate checks |
 | [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor sign-in, email verification, and [optional console actions](docs/fleet-sso.md#optional-console-actions) |

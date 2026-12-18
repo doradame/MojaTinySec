@@ -699,7 +699,7 @@ class Coordinator(ThreadingHTTPServer):
     request_queue_size = 32
 
     def __init__(self, port, path, bind="127.0.0.1", tls=None, dashboard_auth="basic", *, emit=None,
-                 trusted_edge_peer=False):
+                 trusted_edge_peer=False, runtime=None):
         interface = ipaddress.ip_address(bind)
         if not interface.is_loopback and tls is None:
             raise ValueError("native TLS is required when binding Fleet Guard outside loopback")
@@ -733,6 +733,17 @@ class Coordinator(ThreadingHTTPServer):
                 url = db.execute("SELECT url FROM metadata").fetchone()[0]
             self.actions = Actions(operators, url)
         self.emit = emit or audit
+        self.integrations = None
+        if admins := os.getenv("FLEET_INTEGRATION_ADMINS"):
+            if dashboard_auth != "authelia" or not trusted_edge_peer:
+                raise ValueError("integration administration requires the private Authelia gateway")
+            from mojatinysec_integrations import Integrations
+
+            with database(path) as db:
+                url = db.execute("SELECT url FROM metadata").fetchone()[0]
+            self.integrations = Integrations(admins, url, path, self.emit, runtime)
+            self.integrations.inspector = self.inspector
+            self.emit = self.integrations.emit
         self.egress = None
         self.desk = None
         if os.environ.get("FLEET_EGRESS") == "1":
@@ -741,6 +752,7 @@ class Coordinator(ThreadingHTTPServer):
                 from mojatinysec_egress.store import Store
 
                 self.egress = Store(Path(path).with_suffix(".egress.sqlite3"), self.emit)
+                self.egress.integrations = self.integrations
                 self.desk = Desk(self, os.getenv("FLEET_EGRESS_VIEWERS", "{}"), os.getenv("FLEET_EGRESS_DIR"))
             except (ImportError, ValueError, OSError, sqlite3.Error, TypeError, RecursionError):
                 self.egress = None
@@ -756,10 +768,14 @@ class Coordinator(ThreadingHTTPServer):
         self.proxy_auth_log_at = 0
         self.reportedip_warning_at = 0
         super().__init__((bind, port), Handler)
+        if self.integrations:
+            self.integrations.start()
         if self.desk:
             self.desk.start()
 
     def server_close(self):
+        if self.integrations:
+            self.integrations.close()
         if self.desk:
             self.desk.close()
         super().server_close()
@@ -947,11 +963,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             console = mime.startswith("text/html")
-            self.send_header("Referrer-Policy", "same-origin" if console and (self.server.actions or self.server.inspector) else "no-referrer")
+            self.send_header("Referrer-Policy", "same-origin" if console and (self.server.actions or self.server.inspector or self.server.integrations or self.server.desk) else "no-referrer")
             self.send_header("Strict-Transport-Security", "max-age=31536000")
             forms = "'self'" if console else "'none'"
+            scripts = ""
+            if console and self.command == "GET":
+                from mojatinysec_console import REFRESH_HASH, REFRESH_TAG
+
+                if body.endswith(REFRESH_TAG + "</body></html>"):
+                    scripts = f"; script-src 'sha256-{REFRESH_HASH}'"
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
-                             "frame-ancestors 'none'; base-uri 'none'; form-action " + forms)
+                             "frame-ancestors 'none'; base-uri 'none'; form-action " + forms + scripts)
             for key, value in headers:
                 self.send_header(key, value)
             self.end_headers()
@@ -984,6 +1006,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         now = int(time.time())
         try:
+            info = None
+            if self.server.integrations:
+                from mojatinysec_integrations import View
+
+                info = View(self.server.integrations, actor, now, options["lang"])
+            if options.get("view") == "integrations" and not (info and info.admin):
+                self.respond(404, {"error": "not found"})
+                return
             actions = self.server.actions
             form = actions.forms(actor, now, options["lang"]) if actions else None
             data = dashboard_data(self.server.path, now, days=7 if options.get("range") == "7d" else 1,
@@ -997,7 +1027,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(404, {"error": "not found"})
                 return
             panel = ""
-            if self.server.inspector:
+            if view == "integrations":
+                panel = "enabled" if self.server.inspector else ""
+            elif self.server.inspector:
                 panel = self.server.inspector.panel(actor, options, now) if view in ("inspector", "all") else "enabled"
             desk = self.server.desk
             outbound = "enabled" if desk and desk.authorized(actor) else ""
@@ -1008,7 +1040,7 @@ class Handler(BaseHTTPRequestHandler):
                 from mojatinysec_egress.panel import render
 
                 outbound = render(desk, data, actor, options, now)
-            content = dashboard(data, now, egress=outbound, selection=options, lang=options["lang"], view=view, action_form=form,
+            content = dashboard(data, now, info=info, egress=outbound, selection=options, lang=options["lang"], view=view, action_form=form,
                                 inspector=panel, case=options.get("case"))
         except (OSError, sqlite3.Error):
             self.respond(503, {"error": "coordinator unavailable"})
@@ -1019,6 +1051,8 @@ class Handler(BaseHTTPRequestHandler):
         inspector = self.path == "/admin/inspector"
         outbound = self.path == "/admin/egress"
         actions = self.server.inspector if inspector else self.server.desk if outbound else self.server.actions
+        if self.path == "/admin/integrations":
+            actions = self.server.integrations
         if actions is None:
             self.respond(404, {"error": "not found"})
             return
@@ -1090,7 +1124,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_POST(self):
-        if self.path in ("/admin/action", "/admin/inspector", "/admin/egress"):
+        if self.path in ("/admin/action", "/admin/inspector", "/admin/egress", "/admin/integrations"):
             self.dashboard_post()
             return
         if self.path not in ("/v1/join", "/v1/sync"):
@@ -1163,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, answer)
 
 
-def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None, trusted_edge_peer=False):
+def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None, trusted_edge_peer=False, runtime=None):
     if bool(cert) != bool(key):
         raise ValueError("provide both --tls-cert and --tls-key")
     tls = None
@@ -1175,7 +1209,7 @@ def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *,
         db.execute("BEGIN IMMEDIATE")
         url = db.execute("SELECT url FROM metadata").fetchone()[0]
         ensure_history(db)
-    with Coordinator(port, path, bind, tls, dashboard_auth, emit=emit, trusted_edge_peer=trusted_edge_peer) as server:
+    with Coordinator(port, path, bind, tls, dashboard_auth, emit=emit, trusted_edge_peer=trusted_edge_peer, runtime=runtime) as server:
         server.emit("fleet_coordinator_started", bind=bind, port=port, url=url, tls=bool(tls),
                     dashboard_auth=dashboard_auth, **identity())
         if on_ready:

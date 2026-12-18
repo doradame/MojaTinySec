@@ -20,10 +20,13 @@ RUN apt-get update \
         zlib1g=1:1.2.13.dfsg-1+deb12u1 \
     && rm -rf /var/lib/apt/lists/*
 
+# IPinfo Lite reader for the coordinator only. Linux CPython 3.12 amd64 and arm64 wheels.
+RUN case "$(dpkg --print-architecture)" in amd64|arm64) echo 'maxminddb==3.3.0 --hash=sha256:5cefe4162a1a61dc4a9e2b9dccfe24bc6e5e5f49f713f6d4fcb062bdba1bb326 --hash=sha256:467dbdc1057ef3654d67caf5786aefca06875601620d9b82b431863d95caf29b' | python -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: --require-hashes -r /dev/stdin ;; esac
+
 WORKDIR /opt/mojatinysec
 COPY mojatinysec_egress/*.py mojatinysec_egress/world.json ./mojatinysec_egress/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-COPY mojatinysec.py mojatinysec_common.py mojatinysec_coordinator.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py mojatinysec_watchdog.py mojatinysec_mcp.py mojatinysec_shadow.py mojatinysec_response.py mojatinysec_pulse.py mojatinysec_console.py mojatinysec_services.py mojatinysec_inspector.py ./
+COPY mojatinysec.py mojatinysec_common.py mojatinysec_coordinator.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py mojatinysec_watchdog.py mojatinysec_mcp.py mojatinysec_shadow.py mojatinysec_response.py mojatinysec_pulse.py mojatinysec_console.py mojatinysec_services.py mojatinysec_inspector.py mojatinysec_integrations.py mojatinysec_ipinfo.py ./
 USER 10001:10001
 
 ENTRYPOINT ["python3", "/opt/mojatinysec/mojatinysec.py", "fleet"]

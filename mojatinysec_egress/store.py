@@ -42,6 +42,7 @@ PRAGMA user_version=1;
 class Store:
     def __init__(self, path, emit, data=None):
         self.path, self.emit = path, emit
+        self.integrations = None
         self.warn_at = 0.0
         self.prune_at = 0
         try:
@@ -104,10 +105,18 @@ class Store:
             revision, rules = baseline.active(db, probe)
             plan = baseline.study(db, probe)
             private = plan["private"] if plan else []
+            networks = self.integrations.current(now) if self.integrations else None
             for row in batch["rows"]:
                 item = dict(zip(("workload", "instance", "method", "protocol", "ip", "port", "zone", "first", "last", "count"), row, strict=True))
                 item["key"] = wire.digest([row[0], row[2], *row[3:6]])[:24]
                 item["country"], item["asn"], item["risk"], item["dataset"] = self.data.lookup(item["ip"], now)
+                if networks and item["zone"] == "internet" and (item["country"] == "-" or not item["asn"]):
+                    record = networks.lookup(item["ip"])
+                    if record:
+                        if item["country"] == "-":
+                            item["country"] = record["code"]
+                        item["asn"] = item["asn"] or record["asn"]
+                        item["dataset"] = f'IPinfo-{networks.built}'+("+"+item["dataset"] if item["dataset"] != "-" else "")
                 item.update(probe=probe, revision=revision, bucket=item["first"]//3600*3600,
                             conformance=baseline.classify(item, rules, private))
                 trends.record(db, item)

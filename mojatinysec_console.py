@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Server-rendered Fleet views. Only the coordinator loads this module."""
 
+import base64
 import hashlib
 import hmac
 import html
@@ -39,10 +40,18 @@ def query(path, header):
         raise ValueError
     fields = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=23, errors="strict") if raw else []
     options = dict(fields)
+    if options.get("refresh", "0") not in ("0", "30", "60", "120"):
+        raise ValueError
+    if options.get("view") == "integrations":
+        if (len(options) != len(fields) or options.keys() - {"view", "lang"}
+                or options.get("lang", "en") not in ("it", "en")):
+            raise ValueError
+        options.setdefault("lang", language(header))
+        return options
     if options.get("view") == "egress":
         from mojatinysec_egress.evidence import FILTERS, filters
 
-        if (len(options) != len(fields) or options.keys() - FILTERS - {"view", "lang", "probe", "range", "days", "metric", "offset"}
+        if (len(options) != len(fields) or options.keys() - FILTERS - {"view", "lang", "probe", "range", "days", "metric", "offset", "refresh"}
                 or options.get("lang", "en") not in ("it", "en") or options.get("metric", "flows") not in ("flows", "destinations")
                 or options.get("days", "1") not in ("1", "7", "14", "30") or options.get("range", "24h") not in ("24h", "7d")
                 or not re.fullmatch(r"[0-9]{1,5}", options.get("offset", "0"))):
@@ -52,7 +61,7 @@ def query(path, header):
         filters(options)
         options.setdefault("lang", language(header))
         return options
-    if (len(options) != len(fields) or options.keys() - {"range", "lang", "probe", "ip", "rule", "view", "export", "case", "status", "before", "severity"}
+    if (len(options) != len(fields) or options.keys() - {"refresh", "range", "lang", "probe", "ip", "rule", "view", "export", "case", "status", "before", "severity"}
             or options.get("lang", "en") not in ("it", "en")
             or options.get("range", "24h") not in ("24h", "7d")
             or options.get("view", "all") not in ("all", "nodes", "events", "health", "history", "services", "inspector")
@@ -151,7 +160,7 @@ def fresh(stamp, now, ttl):
     return -30 <= now - stamp <= ttl
 
 
-def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None, egress="", selection=None):
+def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None, egress="", selection=None, info=None):
     it = lang == "it"
 
     def t(en, italian):
@@ -164,10 +173,18 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     def label(value):
         return esc(tr(value))
 
+    interval = (selection or {}).get("refresh", "0")
+    auto = interval in ("30", "60", "120")
+
     def link(**change):
         pairs = {"lang": lang, "range": period, "view": view, **filters, **change}
+        if pairs["view"] == "integrations":
+            pairs = {"view": "integrations", "lang": pairs["lang"]}
         if pairs["view"] == "egress":
-            pairs = {**(selection or {}), "lang": lang, "probe": filters["probe"], "view": "egress", **change}
+            retained = selection if view == "egress" and selection else {}
+            pairs = {**retained, "lang": lang, "probe": filters["probe"], "view": "egress", **change}
+        if auto and pairs["view"] != "integrations" and "export" not in pairs:
+            pairs["refresh"] = interval
         if case and pairs["view"] == "inspector" and "probe" not in change and "view" not in change:
             pairs["case"] = case
         return "/?" + esc(urlencode({k: v for k, v in pairs.items() if v}))
@@ -182,8 +199,11 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     def node(name):
         return f'<a class=term href="{link(probe=name, view="all")}">{esc(name)}</a>'
 
+    def network(ip):
+        return info.badge(ip) if info else ""
+
     def address(ip):
-        return f'<a class=term href="{link(ip=ip, view="events")}"><code>{esc(ip)}</code></a>'
+        return f'<a class=term href="{link(ip=ip, view="events")}"><code>{esc(ip)}</code></a>' + network(ip)
 
     def table(title, columns, rows, empty="", intro=""):
         titles = "".join(f"<th scope=col>{label(c)}</th>" for c in columns.split("|"))
@@ -231,30 +251,56 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         views.append(("egress", t("Outbound", "Uscite")))
     if inspector:
         views.append(("inspector", "Inspector"))
+    if info and info.admin:
+        views.append(("integrations", t("Integrations", "Integrazioni")))
     nav = "".join(button(txt, view == key, view=key) for key, txt in views)
     role = t("Operator", "Operatore") if action_form else t("Read only", "Sola lettura")
+    if info and info.admin:
+        role = (role+" · " if action_form else "") + t("Integration admin", "Admin integrazioni")
+    refresh_field = field("refresh", interval) if auto else ""
     header = f"""<header><div class=bar><div class=brand><i></i>MojaTinySec</div>
     <div class=seg>{button("Italiano", it, lang="it")}{button("English", not it, lang="en")}</div></div></header>
     <main><div class=bar><div><h1>Fleet Guard</h1>
     <p>{t("Coordinator","Coordinatore")} <code>{esc(fleet.VERSION)}</code> · Fleet v{fleet.PROTOCOL} · {clock(now)} UTC</p></div>
     <div class=tools>{pill(role, "ok" if action_form else "")}{button(t("Refresh","Aggiorna"))}{button(t("Export JSON","Esporta JSON"), export="json")}</div></div>
     <nav class=bar><div class=tabs>{nav}</div><div class=seg>{button("24h", period=="24h", range="24h")}{button("7d", period=="7d", range="7d")}</div></nav>
-    <form class=filters method=get action="/">{field("lang",lang)}{field("range",period)}{field("view",view)}
+    <form class=filters method=get action="/">{refresh_field}{field("lang",lang)}{field("range",period)}{field("view",view)}
     <label>{label("Probe")}<select name=probe>{choices}</select></label>
     <label>{t("Client IP","IP client")}<input name=ip maxlength=45 value="{esc(filters["ip"])}" placeholder="IPv4 / IPv6"></label>
     <label>{label("Rule")}<input name=rule maxlength=64 value="{esc(filters["rule"])}" placeholder="{t("Exact name","Nome esatto")}"></label>
     <button>{t("Apply filters","Filtra")}</button>{button(t("Clear","Azzera"),probe="",ip="",rule="")}</form>"""
-    if view in ("egress", "inspector"):
+    credit = info.credit() if info and view != "integrations" else ""
+    if view != "integrations":
+        links = []
+        for seconds in ("0", "30", "60", "120"):
+            params = {**(selection or {}), "lang": lang, "view": view}
+            params.pop("refresh", None)
+            if seconds != "0":
+                params["refresh"] = seconds
+            selected = ' aria-current="page"' if seconds == interval else ""
+            title = seconds + " s" if seconds != "0" else t("Off", "No")
+            links.append(f'<a href="/?{esc(urlencode(params))}"{selected}>{title}</a>')
+        credit += ('<div class="tools refresh"><small>'+t("Auto-refresh", "Aggiornamento automatico")
+                   + '</small><div class=seg>' + "".join(links) + '</div>')
+        if auto:
+            credit += (f'<small id=refresh data-seconds="{interval}"></small>'
+                       + '<noscript>'+t("Enable scripts to refresh.", "Abilita gli script per aggiornare.")+'</noscript>')
+        credit += '</div>'
+    if view in ("egress", "inspector", "integrations"):
         rights = pill(role) if view == "egress" else ""
         header = header.split("<div class=tools>", 1)[0] + f'<div class=tools>{rights}{button(t("Refresh","Aggiorna"))}</div></div>'
         header += f'<nav class=bar><div class=tabs>{nav}</div></nav>'
+        header += credit
+        if view == "integrations":
+            return page(lang, header + info.settings() + "</main>")
         if view == "inspector":
             if not case:
-                header += (f'<form class=out-select method=get action="/">{field("lang", lang)}{field("view", view)}'
+                header += (f'<form class=out-select method=get action="/">{refresh_field}{field("lang", lang)}{field("view", view)}'
                            + f'<label>{label("Probe")}<select name=probe>{choices}</select></label>'
                            + f'<button>{t("Apply", "Filtra")}</button></form>')
-            return page(lang, header + inspector + "</main>")
-        return page(lang, header + egress + "</main>")
+            return page(lang, header + inspector + "</main>", auto)
+        return page(lang, header + egress + "</main>", auto)
+    header += credit
     if filters["ip"] or filters["rule"]:
         header += "<p>" + t("IP and rule filters apply to event tables only.", "I filtri IP e regola valgono solo per gli eventi.") + "</p>"
 
@@ -272,9 +318,9 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
                  else "Online" if fresh(row["seen"], now, fleet.ONLINE_AGE) else "Offline")
         states[state] += 1
         color = {"Online": "ok", "Offline": "bad", "Pending": "warn"}.get(state, "")
-        info = row.get("info")
-        version = f'<code>{esc(info["identity"]["version"])}</code>' if info else label("Unreported")
-        inv = info["inventory"] if info else {}
+        peer_info = row.get("info")
+        version = f'<code>{esc(peer_info["identity"]["version"])}</code>' if peer_info else label("Unreported")
+        inv = peer_info["inventory"] if peer_info else {}
         trial = inv.get("trial")
         votes = label("Enabled" if row.get("can_vote", True) and not row["revoked"] else "Disabled")
         if trial:
@@ -288,7 +334,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         if inspector and not row["revoked"]:
             inspect += f'<small><a class=term href="{link(view="inspector", probe=name)}">{t("Analyze", "Analizza")} →</a></small>'
         probe_rows.append((node(name) + inspect, pill(tr(state), color), version, label(inv.get("policy_mode", "—")),
-                           label(row["mode"]), votes + actions, inventory(info),
+                           label(row["mode"]), votes + actions, inventory(peer_info),
                            clock(row["seen"]) + (f'<small>{duration(now-row["seen"])}</small>' if row["seen"] else ""),
                            row["applied"] if row["seen"] else "—"))
         if row["revoked"]:
@@ -367,7 +413,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
                 mapping = f' → {item["target_port"]}' if item["kind"] == "docker" else ""
                 suffix = "" if item["current"] else t(" (last confirmed)", " (ultima conferma)")
                 findings.append(f'{label(item["finding"])} {label(item["kind"])} {esc(item["protocol"])}/{item["port"]} '
-                                f'({esc(item["bind"])}){mapping}{suffix}')
+                                f'({esc(item["bind"])}){mapping}{suffix}' + network(item["bind"]))
             count = f'{summary["confirmed"]} {t("confirmed", "confermati")}'
             if len(findings) < summary["confirmed"]:
                 count += f' · {len(findings)} ' + t("shown", "visibili")
@@ -423,7 +469,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
             mode = report["firewall"] if current else "Stale"
             status = pill(tr(mode), "ok" if mode == "active" else "warn" if mode != "observe" else "")
             observed = "<br>".join(f"{label(k)} · {label(v)}" for k, v in report["sources"].items())
-            addresses = "<br>".join(map(esc, report["addresses"])) or "—"
+            addresses = "<br>".join(esc(ip) + network(ip) for ip in report["addresses"]) or "—"
             if report["address_state"] != "complete":
                 addresses += "<br>" + label(report["address_state"])
             limits = f'{len(report["bindings"])} / {report["total"]}'
@@ -436,16 +482,16 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
             if not filters["probe"]:
                 continue
             interfaces = ", ".join(map(esc, report["interfaces"])) or "—"
-            destinations = ", ".join(map(esc, report["destinations"])) or t("All", "Tutte")
+            destinations = ", ".join(esc(ip) + network(ip) for ip in report["destinations"]) or t("All", "Tutte")
             for kind, proto, port, bind, target, scope, selected in report["bindings"]:
                 host = f"[{bind}]" if ":" in bind else bind
                 endpoint = f"{esc(host)}:{port}/{esc(proto)}" + (f" → {target}" if target else "")
                 actual = status if selected else "—"
-                bindings.append((label(kind), f"<code>{endpoint}</code>", label(scope), interfaces, destinations,
+                bindings.append((label(kind), f"<code>{endpoint}</code>" + network(bind), label(scope), interfaces, destinations,
                                  actual, "<br>".join(controls[c] for c in selected) or "—"))
             for tls in report["tls"]:
                 host = tls["host"]
-                endpoint = esc(f'[{host}]' if ":" in host else host) + f':{tls["port"]}'
+                endpoint = esc(f'[{host}]' if ":" in host else host) + f':{tls["port"]}' + network(host)
                 if not tls["verified"]:
                     certs.append((endpoint, pill(t("Check failed", "Verifica fallita") if current else tr("Stale"), "warn"),
                                   *["—"] * 5))
@@ -521,7 +567,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
 
     if view in ("all", "nodes", "history"):
         sections.append(heartbeat(data, now, t))
-    return page(lang, header + overview + "".join(sections) + "</main>")
+    return page(lang, header + overview + "".join(sections) + "</main>", auto)
 
 
 def heartbeat(data, now, t):
@@ -550,7 +596,32 @@ def heartbeat(data, now, t):
             f'<thead><tr><th>{t("Probe", "Sonda")}</th>{headings}</tr></thead><tbody>{"".join(rows)}</tbody></table></div></section>')
 
 
-def page(lang, content):
+# Only the explicit timed GET view includes this fixed, CSP-hashed script.
+REFRESH = """(() => {
+  const meter = document.getElementById("refresh");
+  const seconds = Number(meter.dataset.seconds);
+  if (![30, 60, 120].includes(seconds)) return;
+  const it = document.documentElement.lang === "it";
+  let left = seconds, dirty = false;
+  document.addEventListener("input", () => { dirty = true; });
+  document.addEventListener("change", () => { dirty = true; });
+  setInterval(() => {
+    if (document.hidden || dirty || document.querySelector("details[open],input:focus,textarea:focus,select:focus")
+        || window.getSelection()?.isCollapsed === false) {
+      meter.textContent = it ? "In pausa" : "Paused";
+      return;
+    }
+    meter.textContent = (it ? "Tra " : "In ") + left + " s";
+    if (--left === 0) location.reload();
+  }, 1000);
+})();"""
+REFRESH_TAG = "<script>" + REFRESH + "</script>"
+REFRESH_HASH = base64.b64encode(hashlib.sha256(REFRESH.encode()).digest()).decode()
+
+
+def page(lang, content, auto=False):
+    if auto:
+        content += REFRESH_TAG
     return (f'<!doctype html><html lang="{lang}"><head><meta charset=utf-8>'
             '<meta name=viewport content="width=device-width, initial-scale=1">'
             f'<title>Fleet Guard · MojaTinySec</title><style>{STYLE}</style></head><body>{content}</body></html>')
@@ -605,6 +676,17 @@ meter::-webkit-meter-optimum-value{background:var(--mint)}meter.high::-webkit-me
 .timeline span{display:block;min-width:22px;height:20px;border-radius:4px}
 .regular{background:#5fc8a0}.partial{background:#c59f61}.missing{background:#324641}
 p i{display:inline-block;width:10px;height:10px;border-radius:2px}
+.refresh{margin-top:12px}.refresh a{padding:5px 9px;min-height:30px}
+#refresh{min-width:5rem;color:var(--mint)}
+.ipinfo{min-width:9rem;max-width:22rem;white-space:normal;overflow-wrap:anywhere;margin-top:4px}
+.ipinfo summary{font-size:12px;color:var(--mint)}.ipinfo small{margin:5px 0}
+.integrations{max-width:52rem;margin:16px 0}.integrations label{display:block;font-size:15px;margin-top:14px}
+.integrations input:not([type=checkbox]),.integrations select{display:block;width:100%;margin-top:5px}
+.integrations input[type=checkbox]{min-height:0;width:17px;height:17px;vertical-align:middle;accent-color:var(--mint)}
+.integrations button{margin-top:14px;background:var(--mint);color:var(--bg)}
+@media(min-width:900px){.integrations.providers{max-width:none;display:grid;grid-template-columns:1.2fr 1fr;gap:14px}
+.providers section{margin:0;min-width:0}.providers section:first-of-type{grid-row:span 2}
+.providers button{justify-self:start;margin:0}}
 .confirm{max-width:34rem;padding-top:10vh;overflow-wrap:anywhere}.confirm section{margin:28px 0;padding:24px}
 .confirm code,.confirm strong{display:block;color:var(--amber);font-size:16px;margin:12px 0}
 .confirm p{font-size:15px;margin-bottom:20px}.action{margin:8px 0}.action button{font-size:13px;padding:7px 10px;min-height:36px}

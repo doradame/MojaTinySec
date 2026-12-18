@@ -65,6 +65,14 @@ def table(head, rows, empty):
 
 def render(desk, data, actor, options, now):
     it = options["lang"] == "it"
+    view = None
+    if getattr(desk.server, "integrations", None):
+        from mojatinysec_integrations import View
+
+        view = View(desk.server.integrations, actor, now, options["lang"])
+
+    def network(ip, name):
+        return view.badge(ip, name) if view else ""
 
     def t(en, italian):
         return italian if it else en
@@ -83,6 +91,8 @@ def render(desk, data, actor, options, now):
     selected = evidence.filters(options)
     context = {**selected, "days": str(days), "metric": metric}
     common = {"view": "egress", "lang": options["lang"], "probe": probe}
+    if options.get("refresh"):
+        common["refresh"] = options["refresh"]
     empty = t("No observations in this selection.", "Nessuna osservazione nella selezione.")
 
     def url(**kv):
@@ -158,6 +168,7 @@ def render(desk, data, actor, options, now):
                                         AND first>=? AND last<? AND method!='unknown'""",
                                         (probe, plan["start"], plan["end"])).fetchone()[0]
     filters = ('<form class=out-search method=get action="/">' + field("view", "egress") + field("lang", options["lang"])
+               + (field("refresh", common["refresh"]) if "refresh" in common else "")
                + select("probe", t("Probe", "Sonda"), [(v, esc(v)) for v in sorted(allowed)], probe)
                + select("days", t("Period", "Periodo"), [(i, f"{i}d") for i in [1, 7, 14, 30]], days, any_value=False)
                + select("metric", t("Map", "Mappa"), [("flows", t("Flows", "Flussi")),
@@ -207,7 +218,7 @@ def render(desk, data, actor, options, now):
     for row in results[:50]:
         subject = link(row["workload"], probe=row["probe"], evidence=row["key"])
         records.append((link(row["probe"], probe=row["probe"]), subject+f'<small>{tr(row["method"])} · {esc(row["instance"])}</small>',
-                        f'<code>{esc(row["ip"])}</code><small>{row["protocol"]}/{row["port"]} · {tr(row["zone"])}</small>',
+                        f'<code>{esc(row["ip"])}</code><small>{row["protocol"]}/{row["port"]} · {tr(row["zone"])}</small>' + network(row["ip"], row["probe"]),
                         esc(row["country"])+" · "+str(row["asn"] or "—"), str(row["volume"]),
                         pill(tr(row["risk"]), "warn" if row["risk"] == "flagged" else "")+f'<small>{esc(row["dataset"])}</small>',
                         tr(row["conformance"])+f' · r{row["revision"]}', clock(row["first"])+"<small>"+clock(row["last"])+"</small>"))
@@ -227,7 +238,7 @@ def render(desk, data, actor, options, now):
     for a in alerts:
         detail = json.loads(a["context"])
         items.append((link(a["probe"], probe=a["probe"], evidence=a["key"]), tr(a["kind"]), esc(detail["workload"]),
-                      esc(detail["ip"]), str(a["count"]), "r"+str(a["revision"]), clock(a["first"]), clock(a["last"])))
+                      esc(detail["ip"]) + network(detail["ip"], a["probe"]), str(a["count"]), "r"+str(a["revision"]), clock(a["first"]), clock(a["last"])))
     content += section(t("Related alerts", "Avvisi correlati"), table(
         [t("Probe", "Sonda"), t("Change", "Variazione"), "Workload", "IP", t("Flows", "Flussi"), "Baseline",
          t("First", "Prima"), t("Last", "Ultima")], items, empty))
@@ -327,7 +338,7 @@ def render(desk, data, actor, options, now):
     if rules:
         state += "<details><summary>"+t("Approved", "Approvate")+"</summary>"+table(
             ["Workload", "IP", t("Port", "Porta"), t("Decision", "Decisione")],
-            [(esc(v["workload"]), esc(v["ip"]), f'{v["protocol"]}/{v["port"]}', tr(v["action"])) for v in rules.values()], empty)+"</details>"
+            [(esc(v["workload"]), esc(v["ip"]) + network(v["ip"], probe), f'{v["protocol"]}/{v["port"]}', tr(v["action"])) for v in rules.values()], empty)+"</details>"
     reason = text("reason", t("Reason", "Motivazione"), 500, True)
     if probe:
         with desk.store.db(write=False) as db:
@@ -381,7 +392,7 @@ def render(desk, data, actor, options, now):
                 reports += (f'<p><strong>{esc(obs["workload"])}</strong> → {esc(obs["ip"])} · {obs["protocol"]}/{obs["port"]} · '
                             + tr(obs["risk"]) + " · " + tr(obs["conformance"]) + " · "
                             + link(response["evidence"], evidence=response["evidence"], country="")+"</p><p>"
-                            + t("Model suggestion", "Suggerimento del modello")+" · "+tr(response["check"])+"</p>")
+                            + t("Model suggestion", "Suggerimento del modello")+" · "+tr(response["check"])+"</p>" + network(obs["ip"], probe))
                 continue
             for prop in response["items"]:
                 key = prop["evidence"]
@@ -393,6 +404,7 @@ def render(desk, data, actor, options, now):
                             +t("Flows", "Flussi")+f' {item["count"]} · '+tr(item["risk"])+" · "
                             +link(key, evidence=key, days=30, country="")+"</p>"
                             +f'<p>{clock(item["first"])} → {clock(item["last"])} UTC · {esc(item["bands"])}</p>')
+                reports += network(item["ip"], probe)
                 if key in decisions:
                     reports += pill(tr(decisions[key]))
                 if write and decisions.get(key) in (None, "defer"):

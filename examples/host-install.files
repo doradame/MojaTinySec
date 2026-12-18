@@ -37,3 +37,5 @@ standalone 0644 examples/systemd/mojatinysec-watchdog.service /etc/systemd/syste
 standalone 0644 examples/systemd/mojatinysec-watchdog.timer /etc/systemd/system/mojatinysec-watchdog.timer
 probe 0644 examples/systemd/mojatinysec-services.service /etc/systemd/system/mojatinysec-services.service
 probe 0644 examples/systemd/mojatinysec-services.timer /etc/systemd/system/mojatinysec-services.timer
+coordinator 0644 mojatinysec_ipinfo.py /usr/local/sbin/mojatinysec_ipinfo.py
+coordinator 0644 mojatinysec_integrations.py /usr/local/sbin/mojatinysec_integrations.py

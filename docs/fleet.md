@@ -8,7 +8,11 @@ For optional evidence review and follow-up checks, see [Inspector](inspector.md)
 
 Open the coordinator URL after signing in. The console starts in the browser's preferred supported language and falls back to English. Choose **Italiano** or **English** in the header. Bookmark `/?lang=it` or `/?lang=en` to keep that preference. Links carry the language, filters and time range. Authelia stores its own language preference on the login hostname.
 
-The console is read-only by default. **Refresh** requests a new snapshot. Times are UTC. The coordinator renders the page without browser scripts or extra requests to probes.
+The console is read-only by default. **Refresh** requests a new snapshot. Times are UTC. Manual refresh is the default and works without JavaScript. Select **Auto-refresh** at 30, 60 or 120 seconds to reload this view with its filters. Bookmark the resulting URL to keep the interval. Choose **Off** to return to manual mode. Each refresh reads the coordinator snapshot without polling probes or making an online IP lookup. The next sync still determines data freshness.
+
+Timed views use a single fixed script authorized by a CSP hash. The countdown pauses in hidden tabs, during text selection, while a field has focus and while a detail is open. Editing a field pauses updates until you submit or reload. Settings, confirmations and POST results stay still. Regular dashboard requests can keep a visible session active. Lock your screen when leaving it unattended.
+
+See [Fleet integrations](fleet-integrations.md) for network labels, manual IP checks, ReportedIP, Graylog and private MojaAgent settings. The [SSO guide](fleet-sso.md#fleet-guard-sign-in) covers the optional remembered session.
 
 | View | What to check |
 | --- | --- |

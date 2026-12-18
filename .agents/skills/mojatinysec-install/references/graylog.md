@@ -8,3 +8,5 @@
 UDP is appropriate where the operator accepts the transport risk. For durable remote delivery, use the existing journal or container log collector with local buffering and validate that pipeline. Coordinate stream access and retention with the operator because security events can include IP addresses and rule names.
 
 On older builds, check `audit-test` and GELF/TLS support before editing the active config. Keep a working UDP configuration on a UDP-only sender until it can be upgraded. For a build without direct forwarding, use the existing log collector or report that forwarding is pending an upgrade. If the build lacks `audit-test`, use a normal event from that service for verification and match its source and timestamp in Graylog.
+
+For a coordinator with [web administration](fleet-coordinator.md#console-preferences-and-integrations), check the active override before diagnosing the deployment file. Select an approved TLS receiver, save and send the web marker. Confirm its verification ID at the receiver. Use deployment default for custom trust or mutual TLS. Verify CLI commands, exporters and each probe separately.

@@ -30,3 +30,6 @@ authelia-state/
 /dbip-country-lite*.csv
 /dbip-country-lite*.csv.gz
 *.bpf.o
+fleet-integrations.json
+.integrations-*
+.ipinfo-*

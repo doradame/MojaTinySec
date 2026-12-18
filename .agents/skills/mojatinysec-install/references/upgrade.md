@@ -90,3 +90,5 @@ Use the update diff and actual deployment to pick demonstrations. Start with rea
 | Audit, Graylog, and Wazuh | Review the journal and any configured GELF or Wazuh collection path. Existing UDP settings carry forward. When the operator provides their Graylog spec, configure and verify the upgraded instances and Fleet coordinator. Review how existing responses are scoped before changing them. [Graylog workflow](graylog.md) · [Wazuh coexistence](../../../../docs/fleet.md#coexist-with-wazuh) |
 
 Report the previous and current build, components restarted, checks performed, and any pending verification. Explain which new features are already active and which have an optional workflow on that VPS.
+
+For [dashboard and service settings](fleet-coordinator.md#console-preferences-and-integrations) preserve the private integration file, optional database, all Compose overrides and agent state. Verify settings permissions and model state after upgrading. Rebuild the Authelia frontend for the bilingual duration label. Do not enable IP disclosure, model access or new roles as part of a routine update.

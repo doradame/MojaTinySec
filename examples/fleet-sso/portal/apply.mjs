@@ -49,3 +49,10 @@ edit("index.html", '<link rel="icon" href="/favicon.ico" />', `<link rel="icon" 
 copyFileSync(asset("shield.svg"), "src/assets/images/fleet-shield.svg");
 copyFileSync(asset("contours.svg"), "src/contours.svg");
 appendFileSync("src/index.css", "\n" + readFileSync(asset("fleet.css"), "utf8"));
+
+// Both languages describe the same opt-in lifetime set in authelia.yml.
+const firstFactor = "src/views/LoginPortal/FirstFactor/FirstFactorForm.tsx";
+edit(firstFactor, "const { t: translate } = useTranslation();",
+    "// Fleet Guard session duration.\n    const { t: translate, i18n } = useTranslation();");
+edit(firstFactor, '{translate("Remember me")}',
+    '{i18n.language.startsWith("it") ? "Ricordami per 30 giorni" : "Remember me for 30 days"}');

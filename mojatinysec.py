@@ -5274,7 +5274,7 @@ def fleet_command(args, audit):
         export_stop = ThreadEvent()
 
         def ready():
-            if reportedip:
+            if reportedip and not os.getenv("FLEET_INTEGRATION_ADMINS"):
                 Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
             if args.watchdog_view:
                 Thread(target=coordinator_module().exposure_view_worker, args=(state, args.watchdog_view, audit, export_stop),
@@ -5290,7 +5290,8 @@ def fleet_command(args, audit):
         previous_handler = signal.signal(signal.SIGTERM, terminate)
         try:
             coordinator_module().serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
-                        dashboard_auth=args.dashboard_auth, emit=audit.emit, trusted_edge_peer=args.trusted_edge_peer)
+                        dashboard_auth=args.dashboard_auth, emit=audit.emit, trusted_edge_peer=args.trusted_edge_peer,
+                        runtime={"audit": Audit, "reportedip": reportedip, "refresh": refresh_fleet_feed})
         finally:
             export_stop.set()
             signal.signal(signal.SIGTERM, previous_handler)

@@ -103,6 +103,24 @@ class ConsoleTests(unittest.TestCase):
                 return result
         raise AssertionError("action not offered")
 
+    def test_refresh_is_opt_in_hash_scoped_and_preserves_filters(self):
+        self.serve()
+        code, normal = self.request("/")
+        self.assertEqual(code, 200)
+        self.assertNotIn("<script", normal)
+        self.assertNotIn("script-src", self.headers["Content-Security-Policy"])
+        for interval in ("30", "60", "120"):
+            code, timed = self.request("/?lang=it&view=events&probe=alpha&refresh="+interval)
+            self.assertEqual(code, 200)
+            self.assertIn("Aggiornamento automatico", timed)
+            self.assertIn(console.REFRESH_TAG, timed)
+            self.assertIn('data-seconds="'+interval+'"', timed)
+            self.assertIn('name="refresh" value="'+interval+'"', timed)
+            self.assertIn("script-src 'sha256-"+console.REFRESH_HASH+"'", self.headers["Content-Security-Policy"])
+            self.assertIn("probe=alpha", timed)
+        for query in ("refresh=1", "refresh=60&refresh=120", "view=integrations&refresh=30", "refresh=30%22"):
+            self.assertEqual(self.request("/?"+query)[0], 404)
+
     def test_languages_auth_navigation_and_export(self):
         self.serve()
         self.assertEqual(self.request("/?export=json", actor=None)[0], 403)

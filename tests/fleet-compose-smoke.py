@@ -106,6 +106,7 @@ def smoke(images, work):
         "FLEET_HTTPS_PORT": str(port), "FLEET_CERT_DIR": str(tls), "FLEET_STATE_DIR": str(state),
         "FLEET_AUTH_STATE_DIR": str(auth_state), "FLEET_AUTH_SECRET_DIR": str(auth_private),
         "FLEET_REPORTEDIP": "0", "FLEET_DASHBOARD_OPERATORS": "fixture",
+        "FLEET_INTEGRATION_ADMINS": "fixture", "FLEET_REMEMBER_30D": "1", "FLEET_GRAYLOG_TARGETS": "",
     }
 
     def compose(*args, capture=False, check=True):
@@ -143,12 +144,12 @@ def smoke(images, work):
         return (status == expected and (expected != 302 or f"location: {portal_url}/" in headers.lower())
                 and (expected != 200 or "Fleet Guard" in content))
 
-    def password_sign_in():
+    def password_sign_in(remember=False):
         cookies.unlink(missing_ok=True)
         cookies.touch(mode=0o600)
         status, _, content = request(portal, "/api/firstfactor", body={
             "username": "fixture", "password": fixture_credentials["Random Password"],
-            "targetURL": fleet_url + "/", "keepMeLoggedIn": False,
+            "targetURL": fleet_url + "/", "keepMeLoggedIn": remember,
         }, session=True, save_session=True)
         if status != 200 or json.loads(content).get("status") != "OK" or not dashboard_status(302, session=True):
             raise RuntimeError("The password did not establish a session requiring a second factor")
@@ -165,14 +166,19 @@ def smoke(images, work):
         otp = (int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff) % 1000000
         return f"{otp:06d}", counter
 
-    def sign_in(key, previous_counter):
-        password_sign_in()
+    def sign_in(key, previous_counter, remember=False):
+        password_sign_in(remember)
         otp, counter = totp(key, previous_counter)
         status, _, content = request(portal, "/api/secondfactor/totp", body={
             "token": otp, "targetURL": fleet_url + "/",
         }, session=True, save_session=True)
         if status != 200 or json.loads(content).get("status") != "OK":
             raise RuntimeError("The dashboard fixture could not complete its second factor")
+        if remember:
+            expiry = next(int(fields[4]) for line in cookies.read_text().splitlines()
+                          if len(fields := line.split("\t")) == 7 and fields[5] == "fleet_admin_session")
+            if abs(expiry - time.time() - 30 * 86400) > 120:
+                raise RuntimeError("The remembered session did not receive a 30-day cookie")
         return counter
 
     def register_totp():
@@ -305,9 +311,15 @@ def smoke(images, work):
         compose("stop", "authelia")
         sync_round("Authelia stopped", 502)
         compose("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "90", "authelia")
-        sign_in(key, previous_counter)
+        sign_in(key, previous_counter, remember=True)
         recovered_at = int(time.time())
         sync_round("Authelia recovered", 200)
+        status, headers, page = request(fleet, "/?lang=it&refresh=30", session=True)
+        if status != 200 or 'data-seconds="30"' not in page or "script-src 'sha256-" not in headers:
+            raise RuntimeError("The timed dashboard did not load with its script policy")
+        status, _, page = request(fleet, "/?view=integrations&lang=en", session=True)
+        if status != 200 or "<script>" in page or "Save integrations" not in page:
+            raise RuntimeError("The authenticated integration settings did not load")
         # Exercise the actual gateway identity and CSRF checks with a disposable operator.
         for language, action, heading in (("it", "pause", "Sonde online"), ("en", "resume", "Online probes")):
             status, _, page = request(fleet, f"/?lang={language}&probe=legacy-1", session=True)

@@ -28,3 +28,5 @@
 !examples/fleet-sso/portal/fleet.css
 !examples/fleet-sso/portal/FleetLanguages.tsx
 !mojatinysec_egress/world.json
+!mojatinysec_integrations.py
+!mojatinysec_ipinfo.py

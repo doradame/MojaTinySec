@@ -7,6 +7,7 @@ The MojaTinySec source and documentation are distributed under the [MIT License]
 | Component | How MojaTinySec uses it | License information |
 | --- | --- | --- |
 | Python and its standard library | Runs the service, installer checks, and tests. | The [Python license stack](https://docs.python.org/3/license.html) includes the Python Software Foundation license and notices for earlier and incorporated components. |
+| maxminddb | Optional Python MMDB reader included in the amd64 and arm64 Fleet images. | [Apache License 2.0](https://pypi.org/project/maxminddb/3.3.0/). Keep the upstream license and bundled library notices with the image. |
 | SQLite | Stores unexpired bans through Python's `sqlite3` module. | [SQLite is dedicated to the public domain](https://www.sqlite.org/copyright.html). |
 | PyCA cryptography | Supplies Ed25519 for signed Fleet votes, quorum verification, and optional Watchdog approvals. Install the system package on the signer and the verifying probes. | [PyCA cryptography license](https://github.com/pyca/cryptography/blob/main/LICENSE) offers Apache-2.0 or BSD-3-Clause. See the system package's notices for bundled components. |
 | nftables | Calls `nft` to inspect and update the host firewall. | GNU GPL version 2 is the main license for the [nftables tools](https://netfilter.org/projects/nftables/). Debian records individual exceptions in `/usr/share/doc/nftables/copyright`. |
@@ -24,6 +25,7 @@ The Authelia image uses Ubuntu packages with their own terms and notices under `
 
 ## IP geolocation and reputation data
 
+- **IPinfo Lite.** Network and country data by [IPinfo](https://ipinfo.io/), licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The optional coordinator downloads the [database](https://ipinfo.io/developers/ipinfo-lite-database) separately or queries the [Lite API](https://ipinfo.io/developers/lite-api) on request. Fleet selects fields, normalizes AS numbers and can combine them with recorded observations. Credit IPinfo, indicate changes and apply the share-alike terms when distributing adapted data. [Provider FAQ](https://community.ipinfo.io/t/ipinfo-lite-faq/6768)
 - **MaxMind GeoLite2 Country.** IP geolocation data created by [MaxMind](https://www.maxmind.com/). Your use of the data is subject to the [GeoLite End User License Agreement](https://www.maxmind.com/en/geolite/eula), which incorporates CC BY-SA 4.0 and includes additional terms.
 - **DB-IP Country Lite.** IP geolocation data by [DB-IP](https://db-ip.com/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See the provider's [Country Lite download and attribution terms](https://db-ip.com/db/download/ip-to-country-lite).
 - **Reputation feeds.** Bring your own feed. The source provider's license and attribution requirements apply to its data.

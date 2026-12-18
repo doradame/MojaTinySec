@@ -32,6 +32,11 @@ def panel(desk, actor, probe, stamp, now, it):
             active = allowed & {r[0] for r in fleet.execute("SELECT name FROM probes WHERE revoked=0")}
         if probe not in active:
             return ""
+        view = None
+        if getattr(desk.server, "integrations", None):
+            from mojatinysec_integrations import View
+
+            view = View(desk.server.integrations, actor, now, "it" if it else "en")
         start, end = stamp-900, min(now, stamp+900)
         with desk.store.db(write=False) as db:
             limit = time.monotonic()+.1
@@ -61,6 +66,8 @@ def panel(desk, actor, probe, stamp, now, it):
                 text = f'{data["workload"]} → {data["ip"]} · {data["protocol"]}/{data["port"]}'
                 body += (f'<p>#{int(row["id"])} · '+clock(row["first"])+" UTC · "
                          + t(*LABELS[row["kind"]])+" · "+esc(text)+"</p>")
+                if view:
+                    body += view.badge(data["ip"], probe)
                 if len(active) > 1 and data["method"] != "unknown":
                     # Positive sightings only. Absence of rows says nothing about reachability or versions.
                     slots = ",".join("?" for _ in active)

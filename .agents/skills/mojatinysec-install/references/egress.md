@@ -27,7 +27,7 @@ Use an operator-approved, controlled local test service. Observe a known outgoin
 | Windows but no rows | Confirm a controlled connection occurred during a covered period. Check namespace discovery and whether the connection predates observation |
 | Unknown workload | Short-lived or unconnected socket, shared owner, cgroup version, stale container ID or restricted proc access. Preserve the uncertainty |
 | Increasing lag | Sync request budget, queue age, coordinator disk space and database errors. Protect heartbeat and ingress signals first |
-| No country or ASN | Local dataset availability, validity, version and prefix match. No external fallback |
+| No country or ASN | Local dataset validity, version and prefix match, then [Fleet IPinfo](fleet-coordinator.md#console-preferences-and-integrations) status and observation time. No automatic external fallback |
 | Inspector unavailable | Check authorized probe scope, MCP view freshness, private socket, credentials and model health in that order. Keep analysis pending |
 
 ## Assess one study

@@ -29,7 +29,7 @@ session:
   name: "fleet_admin_session"
   inactivity: "15 minutes"
   expiration: "1 hour"
-  remember_me: -1
+  remember_me: {{ if eq (env "FLEET_REMEMBER_30D") "1" }}"30d"{{ else }}-1{{ end }}
   cookies:
     - domain: {{ env "FLEET_COOKIE_DOMAIN" | quote }}
       authelia_url: {{ env "FLEET_LOGIN_URL" | quote }}

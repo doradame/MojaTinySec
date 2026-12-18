@@ -77,6 +77,12 @@ Store these files outside the checkout. Preserve the session secret and storage 
 
 ## Fleet Guard sign-in
 
+The bundled portal offers **Remember me for 30 days** or **Ricordami per 30 giorni**. The box starts unchecked. Use it only on a trusted personal device. Complete both factors. With the box unchecked, the session uses 15 minutes of inactivity and a one-hour lifetime. A remembered session uses the longer lifetime and can survive closing the browser. Sign out explicitly. Clearing cookies, losing server-side session state or restarting the bundled in-memory session provider can require an earlier sign-in. [Authelia session settings](https://www.authelia.com/configuration/session/introduction/#remember_me)
+
+Set `FLEET_REMEMBER_30D=0` in the deployment environment and recreate Authelia to remove this option. The default is `1`. Rebuild the branded image when upgrading to get the bilingual duration. Verify with a private browser, check the cookie expiry without copying the value and confirm the gateway still requires a second factor. Keep the cookie domain restricted to trusted hosts.
+
+The [optional integrations page](fleet-integrations.md) has a separate admin list. Changing the authentication backend or its Resend key remains a deployment operation.
+
 The bundled Authelia image includes a dark Fleet Guard sign-in page. The logo, background and styles ship with the frontend. The browser does not need a third-party font or image service. Choose **Italiano** or **English** at the top of the portal. The buttons use Authelia’s own translations and saved browser preference. Authelia still renders the password fields, verification prompts and account settings. The [Fleet console](fleet.md#fleet-console) has a separate selector on the dashboard hostname. The existing cookie scope, access policy and two-factor requirement are unchanged.
 
 For an existing SSO stack, use the same Compose project, environment and mounts. To update only the portal, rebuild and recreate Authelia. To update the dashboard as well, use the full upgrade below. Restarting the old image keeps its old frontend.

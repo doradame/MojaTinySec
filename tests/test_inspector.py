@@ -126,7 +126,7 @@ class InspectorTests(unittest.TestCase):
         cfg = self.root / "agent.json"
         cfg.write_text(json.dumps({"socket": str(self.sock), "credential": str(self.key), "scope": "demo",
                                   "state": str(self.root / "cases"), "probes": ["demo"], "investigations": True,
-                                  "actors": {"alice": {"probes": ["demo"], "write": True},
+                                  "actors": {"alice": {"probes": ["demo"], "write": True, "configure": True},
                                              "reader": {"probes": ["demo"]},
                                              "basic-reader": {"probes": ["demo"], "write": True}},
                                   "mcp": [sys.executable, "-B", sec.__file__, "watchdog-mcp", "--view", str(view)]}))
@@ -134,7 +134,8 @@ class InspectorTests(unittest.TestCase):
                                 cwd=os.environ["MOJAAGENT_DIR"])
         self.addCleanup(proc.wait, 6)
         self.addCleanup(proc.terminate)
-        with patch.dict(os.environ, FLEET_INSPECTOR_SOCKET=str(self.sock), FLEET_INSPECTOR_CREDENTIAL=str(self.key)):
+        with patch.dict(os.environ, FLEET_INSPECTOR_SOCKET=str(self.sock), FLEET_INSPECTOR_CREDENTIAL=str(self.key),
+                        FLEET_INTEGRATION_ADMINS="alice,reader"):
             server = hub.Coordinator(0, state, dashboard_auth="authelia", trusted_edge_peer=True)
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .025})
         thread.start()
@@ -213,6 +214,17 @@ class InspectorTests(unittest.TestCase):
         self.addCleanup(basic.server_close)
         self.addCleanup(basic_thread.join, 3)
         self.addCleanup(basic.shutdown)
+        settings = "/?view=integrations&lang=en"
+        self.assertIn("Check agent version", fetch(settings, "reader")[1])
+        ui = fetch(settings)[1]
+        self.assertIn("Save MojaAgent settings", ui)
+        self.assertIn('name="investigations" value="1" checked', ui)
+        agent_form = next(form for form in re.findall(r'<form [^>]+>.*?</form>', ui, re.S)
+                          if 'name="action" value="agent"' in form)
+        fields = dict(re.findall('type=hidden name="([^"]*)" value="([^"]*)"', agent_form))
+        self.assertIn("settings saved", fetch("/admin/integrations", form=fields)[1])
+        self.assertNotIn('name="investigations" value="1" checked', fetch(settings)[1])
+        self.assertEqual(fetch("/admin/integrations", form=fields)[0], 403)
         auth = "Basic "+base64.b64encode(f"admin:{password}".encode()).decode()
         c = HTTPConnection("127.0.0.1", basic.server_port, timeout=4)
         try:

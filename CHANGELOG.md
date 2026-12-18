@@ -14,6 +14,8 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
+- Optional timed dashboard refresh with pauses during interaction and a bilingual 30-day remember-me option for the bundled Authelia portal.
+- Separate SSO administration of [Fleet integrations](docs/fleet-integrations.md), including offline IPinfo Lite, deliberate online checks, ReportedIP refresh, approved Graylog receivers and optional MojaAgent settings.
 - Split native installations into standalone, Fleet probe and coordinator profiles. Preserve existing installs, verify each signed profile and support recovery after a failed promotion. Use `mojatinysec --profile` to inspect the installed components.
 - Show optional Inspector investigations, personal feedback and authorized outbound context in both dashboard languages.
 - Add bounded Linux rotation and load tests, a two-guest Docker NAT exercise and visible host package headroom.
