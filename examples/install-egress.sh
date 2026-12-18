@@ -62,6 +62,7 @@ if [ "$profile" != coordinator ]; then
             drop="$units/mojatinysec-$service.service.d/egress-reporting.conf"
             if [ ! -f "$drop" ]; then continue; fi
             if cmp -s "$drop" "examples/systemd/isolated-$service.conf" ||
+                { [ "$service" = engine ] && sed '/^RuntimeDirectoryPreserve=restart$/d' examples/systemd/isolated-engine.conf | cmp -s "$drop" -; } ||
                 { [ "$service" = engine ] && cmp -s "$drop" examples/systemd/mojatinysec-egress-queue.conf; } ||
                 { [ "$service" = egress ] && [ "$(cat "$drop")" = "$(printf '[Service]\nGroup=mojatinysec-engine\nStateDirectoryMode=0770')" ]; }; then
                 rm "$drop"

@@ -157,6 +157,9 @@ class ShortFlows:
                 from . import short
                 self.read = short.attach(self.handles)
                 self.reconcile = short.reconcile
+            except ValueError:
+                # Reject the optional object while keeping conntrack observation available.
+                self.disable("object")
             except (OSError, AttributeError, ImportError):
                 self.disable("attach")
 

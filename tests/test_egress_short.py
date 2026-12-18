@@ -1,9 +1,12 @@
+import json
 import os
 import socket
 import struct
+import tempfile
 import unittest
 from collections import Counter
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -87,6 +90,31 @@ class ShortAttribution(unittest.TestCase):
                         self.assertIn("egress_short_unavailable", log.call_args.args[0])
                         close.assert_called_once()
             close.assert_called_once()
+
+    def test_rejected_object_never_loads_and_preserves_standard_observation(self):
+        self.inventory.resolve = Mock(return_value=({self.key: self.label}, False))
+        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+            obj = Path(work) / "short.bpf.o"
+            obj.touch(mode=0o600)
+            stack.enter_context(patch.dict(os.environ, MTS_EGRESS_SHORT="1"))
+            stack.enter_context(patch.object(short, "OBJECT", obj))
+            load = stack.enter_context(patch.object(short.c, "CDLL"))
+            log = stack.enter_context(patch("builtins.print"))
+            for uid, mode, size in ((1, 0o600, 32), (0, 0o660, 32), (0, 0o600, 1024**2+1)):
+                with self.subTest(uid=uid, mode=mode, size=size):
+                    info = SimpleNamespace(st_uid=uid, st_mode=0o100000 | mode, st_size=size)
+                    with patch.object(os, "fstat", return_value=info):
+                        watcher = collector.ShortFlows(stack)
+                    load.assert_not_called()
+                    self.assertIsNone(watcher.read)
+                    window = collector.Window(100, [])
+                    collector.flush(dict(self.pending), self.inventory, window, watcher)
+                    watcher.report(window)
+                    batch = wire.validate(window.batches(160)[0], 160)
+                    self.assertEqual(batch["rows"][0][:3], list(self.label))
+                    self.assertEqual(batch["quality"]["partial"], 1)
+                    self.assertEqual(json.loads(log.call_args.args[0]),
+                                     {"event": "egress_short_unavailable", "stage": "object"})
 
     def test_v1_window_contains_no_local_key_or_cookie(self):
         with patch.dict(os.environ, {"MTS_EGRESS_SHORT": "1"}), ExitStack() as stack:

@@ -5,6 +5,7 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## Unreleased
 
 ### Fixed
+- Retain isolated Egress receipts across worker restarts. Reject unsafe optional BPF objects while continuing standard observation with partial coverage.
 - Separate isolated Egress receipts from the producer queue. Bound reads of local inputs and reject unsafe file types, permissions and ownership.
 - Validate Inspector submissions and suppress form replay. Respect the remaining approval time for Watchdog holds and clear cached Fleet leases on ingress cleanup.
 - Report optional components outside core release verification and make the sample Fleet TLS settings explicit.

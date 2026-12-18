@@ -34,6 +34,8 @@ class OptionalInstallation(unittest.TestCase):
             folder = root / "etc/systemd/system"
             drops = list(folder.glob("*.service.d/egress-reporting.conf"))
             self.assertEqual(len(drops), 3)
+            worker = folder / "mojatinysec-engine.service.d/egress-reporting.conf"
+            self.assertIn("RuntimeDirectoryPreserve=restart", worker.read_text().splitlines())
             for path in drops:
                 self.assertNotIn("CAP_", path.read_text())
                 self.assertNotIn("User=", path.read_text())
@@ -59,6 +61,20 @@ class OptionalInstallation(unittest.TestCase):
             self.assertEqual(queue.stat().st_mode & 0o777, 0o700)
             self.assertEqual(custom.read_text(), "# local override")
             self.assertTrue(main.exists())
+
+    def test_profile_switch_recognizes_previous_receipt_override_only_when_stock(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            worker = root / "etc/systemd/system/mojatinysec-engine.service.d/egress-reporting.conf"
+            self.assertEqual(self.stage(root, "probe-isolated").returncode, 0)
+            previous = worker.read_text().replace("RuntimeDirectoryPreserve=restart\n", "")
+            self.assertIn("MTS_EGRESS_ACK=1", previous)
+            worker.write_text(previous)
+            self.assertEqual(self.stage(root, "probe").returncode, 0)
+            self.assertFalse(worker.exists())
+            worker.write_text(previous + "# custom\n")
+            self.assertIn(b"Review custom override", self.stage(root, "probe").stderr)
+            self.assertEqual(worker.read_text(), previous + "# custom\n")
 
     def test_coordinator_needs_no_privileged_unit_and_unknown_profiles_fail(self):
         with tempfile.TemporaryDirectory() as work:

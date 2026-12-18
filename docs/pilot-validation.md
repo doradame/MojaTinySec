@@ -150,7 +150,8 @@ The soak starts a single observe-mode process with Pulse and a synthetic Caddy l
 | --- | --- |
 | Six-minute soak after queue hardening | 360,000 benign requests generated, 14 rotations, all 37 distinct rule markers detected, 300 ms p95 and maximum detection delay |
 | Probe alone in that soak | 2.247% of one core, 51,128 KiB peak RSS, zero storage write bytes charged to the probe by Linux |
-| Core manifest at `9dd7ed4` | 609,424 bytes, 4,976 bytes left below the existing 614,400-byte ceiling |
+| Core manifest at `9dd7ed4` and `6beef25` | 609,424 bytes, 4,976 bytes left below the existing 614,400-byte ceiling |
+| Core manifest at `046b124` | 613,246 bytes, 1,154 bytes left. The Inspector client added 3,822 bytes. |
 | Short smoke at `9dd7ed4` | Peak RSS 51,164 KiB with Pulse, loaded CPU 2.285% of one core. All budget checks passed |
 | Loopback HTTPS at `9dd7ed4` | 13 syncs, 35,224 unique bytes and 3,468 retried bytes, p95 138.31 ms. The repeated receipt had no duplicate effect |
 
@@ -163,3 +164,9 @@ Fleet tests seed 10,080 synthetic minute intervals for a seven-day study and exe
 MojaAgent `5012153` exercised a real LiteLLM 1.114.0 Proxy, its Together adapter, verified TLS and a Unix stream relay. A loopback fixture accepted one exposure and one outbound request with synthetic records. Neither fixture credential appeared in the captured gateway log. Reproduce from the separate MojaAgent checkout using `tests/litellm_lab.py`. No provider account, GPU, paid inference, real evidence or provider-side spending policy was exercised.
 
 At `9dd7ed4` the MojaTinySec suite discovered 312 tests per Python version. Python 3.10 and 3.11 skipped the two optional agent integrations. Python 3.12 and 3.13 ran the entire suite. Coverage on 3.13 was 80%. MojaAgent passed 26 tests on Python 3.12. Ruff and mypy passed on the MojaTinySec tree.
+
+## Receipt restart and rejected object checks
+
+A disposable Debian 13.8 guest with systemd 257 exercised the isolated engine drop-in using a test process under the engine account. A synthetic receipt survived both a manual restart and an automatic restart after termination. A deliberate stop removed the runtime directory. This checks unit lifecycle independently of Fleet delivery.
+
+The real observer in the same guest refused a 1,048,577-byte test object before loading it. It reported `egress_short_unavailable` at stage `object`, kept running with zero restarts and had empty permitted and effective capability sets. The first local UDP datagram produced no record with no active connection tracking. A temporary counting rule in the test guest established tracking for a second controlled datagram. The observer recorded that flow with unknown ownership and partial coverage. The fixture removed the rule before shutdown. Confirm actual kernel events during deployment. A running observer cannot establish coverage by itself.
