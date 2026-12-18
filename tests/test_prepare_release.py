@@ -193,6 +193,56 @@ class PrepareReleaseTests(unittest.TestCase):
             self.assertEqual(record.read_bytes(), first)
             self.assertEqual(list(record.parent.glob(".install-backup-*")), [])
 
+    def test_signed_profile_promotion_checks_exclusions_and_rolls_back_a_failed_upgrade(self):
+        executable = self.root / "installed"
+        transport = self.root / "transport.py"
+        record = self.root / "share" / "last-verified-release.json"
+        examples = self.repo / "examples"
+        examples.mkdir()
+        (examples / "host-install.files").write_text(
+            f"standalone 0755 mojatinysec.py {executable}\nprobe 0644 transport.py {transport}\n")
+        (self.repo / "mojatinysec.py").write_text("#!/usr/bin/python3\nprint('MojaTinySec fixture')\n")
+        (self.repo / "transport.py").write_text("# trusted transport\n")
+        installer = self.repo / "install.sh"
+        installer.write_text(f"""set -eu
+test "$1" = --profile
+install -m 0755 mojatinysec.py {shlex.quote(str(executable))}
+if [ "$2" = probe ]; then install -m 0644 transport.py {shlex.quote(str(transport))}; fi
+""")
+        self.git("add", "examples/host-install.files", "install.sh", "mojatinysec.py", "transport.py")
+        self.git("commit", "-m", "signed profiles")
+        signing = ("-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key}", "tag", "-s")
+        self.git(*signing, "v1.2.4", "-m", "host profiles")
+        with installer.open("a") as script:
+            script.write("exit 1\n")
+        self.git("commit", "-am", "interrupted promotion")
+        self.git(*signing, "v1.2.5", "-m", "installer error")
+        install = runpy.run_path(PREPARE)["install_release"]
+        verify = install.__globals__["verify_installed"]
+        settings = {"INSTALLED_COMMAND": executable, "RELEASE_RECORD": record,
+                    "INSTALL_DIRS": {self.root}, "SYSTEMD_RUNTIME": self.root / "no-systemd",
+                    "require_root": lambda _: None}
+        args = argparse.Namespace(tag="v1.2.4", signers=self.signers, source=str(self.repo), commit=None,
+                                  directory=None, profile=None)
+        with patch.dict(install.__globals__, settings):
+            install(args)
+            previous = record.read_bytes()
+            self.assertEqual(verify()["release"]["profile"], "standalone")
+            self.assertFalse(transport.exists())
+            transport.symlink_to(self.root / "missing")
+            self.assertIn(str(transport), verify()["issues"])
+            transport.unlink()
+            args.profile, args.tag = "probe", "v1.2.5"
+            with self.assertRaises(subprocess.CalledProcessError):
+                install(args)
+            self.assertEqual(record.read_bytes(), previous)
+            self.assertFalse(transport.exists())
+            self.assertEqual(verify()["state"], "verified")
+            args.tag = "v1.2.4"
+            install(args)
+            self.assertEqual(verify()["release"]["profile"], "probe")
+            self.assertEqual(verify()["files_checked"], 2)
+
     def test_incomplete_stock_file_restore_keeps_the_private_backup(self):
         executable = self.root / "installed"
         executable.write_text("before installation\n")

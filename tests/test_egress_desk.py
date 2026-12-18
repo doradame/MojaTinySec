@@ -16,6 +16,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 import mojatinysec as sec
+import mojatinysec_coordinator as hub
 import mojatinysec_fleet as fleet
 from mojatinysec_egress import baseline, evidence, wire
 
@@ -44,15 +45,15 @@ class EgressDeskTests(unittest.TestCase):
         self.now = int(time.time())
         self.state = self.root / "fleet.sqlite"
         self.origin = "https://test.example.org:8443"
-        fleet.initialize(self.state, self.origin, 2, 600, 900)
-        _, invite = fleet.decode_invite(fleet.create_invite(self.state, "demo", self.now))
+        hub.initialize(self.state, self.origin, 2, 600, 900)
+        _, invite = fleet.decode_invite(hub.create_invite(self.state, "demo", self.now))
         self.credential = secrets.token_urlsafe(32)
-        fleet.redeem(self.state, invite, self.credential, self.now)
+        hub.redeem(self.state, invite, self.credential, self.now)
         self.key = self.root / "credential"
         self.key.write_text(secrets.token_urlsafe(32))
         self.key.chmod(0o600)
         self.view = self.root / "view"
-        fleet.export_exposure_view(self.state, self.view)
+        hub.export_exposure_view(self.state, self.view)
         self.sock = self.root / "agent.sock"
         prefix = self.root / "prefix"
         prefix.write_text(json.dumps({"source": "fixture", "version": "1", "expires": self.now+86400,
@@ -62,7 +63,7 @@ class EgressDeskTests(unittest.TestCase):
                         FLEET_EGRESS="1", FLEET_EGRESS_DIR=str(self.root), FLEET_EGRESS_DATA=str(prefix),
                         FLEET_DASHBOARD_OPERATORS="alice,bob", FLEET_EGRESS_VIEWERS=json.dumps(
                             {"alice": ["demo"], "bob": ["demo"], "reader": ["demo"], "other": ["unrelated"]})):
-            self.server = fleet.Coordinator(0, self.state, dashboard_auth="authelia", trusted_edge_peer=True)
+            self.server = hub.Coordinator(0, self.state, dashboard_auth="authelia", trusted_edge_peer=True)
         self.serve(self.server)
         self.desk = self.server.desk
         self.store = self.server.egress
@@ -114,7 +115,7 @@ class EgressDeskTests(unittest.TestCase):
         self.assertIn("Flagged network", panel("alice", "demo", stamp, self.now, False))
         with patch.object(self.store, "db", side_effect=OSError):
             self.assertIn("unavailable", panel("alice", "demo", stamp, self.now, False))
-        with fleet.database(self.state) as db:
+        with hub.database(self.state) as db:
             db.execute("UPDATE probes SET revoked=1 WHERE name='demo'")
         self.assertEqual(panel("alice", "demo", stamp, self.now, False), "")
 
@@ -172,7 +173,7 @@ class EgressDeskTests(unittest.TestCase):
         self.assertNotIn("egress_ack", result)
         with self.store.db(write=False) as db:
             self.assertEqual(db.execute("SELECT SUM(count) FROM observations").fetchone()[0], 4)
-        self.assertEqual(fleet.dashboard_data(self.state, self.now)["signals"], [])
+        self.assertEqual(hub.dashboard_data(self.state, self.now)["signals"], [])
 
     def test_maintenance_and_safe_view_cleanup(self):
         from mojatinysec_egress.review import windows

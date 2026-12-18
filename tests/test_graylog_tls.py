@@ -16,6 +16,7 @@ from queue import Queue
 from threading import Event, Thread
 from unittest.mock import Mock, patch
 
+import mojatinysec_coordinator as hub
 import mojatinysec_fleet as fleet
 from mojatinysec import Audit
 
@@ -192,8 +193,8 @@ class GraylogTLSTest(unittest.TestCase):
 
     def test_coordinator_sigterm_reports_events_left_during_a_stalled_tls_connection(self):
         state = self.directory / "fleet.sqlite3"
-        fleet.initialize(state, "https://fleet.example.test:8443", 2, 600, 120)
-        _, invite = fleet.decode_invite(fleet.create_invite(state, "fixture"))
+        hub.initialize(state, "https://fleet.example.test:8443", 2, 600, 120)
+        _, invite = fleet.decode_invite(hub.create_invite(state, "fixture"))
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]

@@ -7,7 +7,7 @@ import time
 from urllib.parse import urlencode
 
 from mojatinysec_console import clock, esc
-from mojatinysec_fleet import database
+from mojatinysec_coordinator import database
 
 LABELS = {
     "reputation": ("Flagged network", "Rete segnalata"),

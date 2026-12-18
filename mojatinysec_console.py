@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from threading import Lock
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+import mojatinysec_coordinator as hub
 import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
 import mojatinysec_pulse as pulse
@@ -684,8 +685,8 @@ class Actions:
                 }[action][it]
                 impact = ""
                 if action == "pause":
-                    with fleet.database(server.path) as db:
-                        affected = fleet.vote_impact(db, target, now)
+                    with hub.database(server.path) as db:
+                        affected = hub.vote_impact(db, target, now)
                     impact = fleet.signal_receipt(affected)
                     label = "Quarantene interessate" if it else "Affected quarantines"
                     warning += f'<strong>{label} · {len(affected)}</strong>'
@@ -696,13 +697,13 @@ class Actions:
             if fields["stage"] != "apply":
                 raise ValueError
             if action == "release":
-                fleet.release(server.path, target, now, expected_created=version)
+                hub.release(server.path, target, now, expected_created=version)
                 self.key = secrets.token_bytes(32)
                 server.emit("fleet_quarantine_released", actor=actor, ip=target, removed=True)
                 result = "Quarantena Fleet revocata" if it else "Fleet quarantine released"
             elif action in ("pause", "resume"):
                 allowed = action == "resume"
-                count = fleet.set_vote_permission(server.path, target, allowed, now, expected_joined=version,
+                count = hub.set_vote_permission(server.path, target, allowed, now, expected_joined=version,
                                                   expected_impact=fields["impact"] if not allowed else None)
                 self.key = secrets.token_bytes(32)
                 server.emit("fleet_vote_permission_changed", actor=actor, probe=target,

@@ -6,7 +6,7 @@ Work in the operator's language. Establish the target host, current role, decisi
 
 | Request | Proposed path | Evidence before expansion |
 | --- | --- | --- |
-| Protect a single site, API or mail port | Core host service, local observation, policy preview and guarded trial if approved | Correct client identity, original published port, test requests and new management login |
+| Protect a single site, API or mail port | Default `standalone` host profile, local observation, policy preview and guarded trial if approved | Correct client identity, original published port, test requests and new management login |
 | See every VPS, service and TLS result | Existing Fleet plus [coverage](coverage.md) on selected probes | Fresh observed addresses, local bindings, effective controls and separately tested certificate names |
 | Detect unexpected listeners or stressed systems | Watchdog and optionally Pulse | Two consecutive observer samples, explicit Docker coverage and known backup activity |
 | Explain an exposure or schedule a recheck | [Inspector](inspector.md) with an exposure view and separate private store | Open a scoped case, check evidence, refresh the page, verify deadline, deny a second unauthorized actor |

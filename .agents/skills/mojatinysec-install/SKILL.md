@@ -39,6 +39,12 @@ For a request that spans several roles, prepare a short plan using [the deployme
 
 For a handover, summarize the running roles, enabled options, verified outcomes, missing evidence and how to undo each change. Keep host-specific facts in the operator's private records. Do not copy deployment data back to the skill.
 
+## Choose the native package
+
+For one independent VPS use the default `standalone` installation. Keep local Watchdog, Pulse, service and TLS checks available. Skip enrollment, Fleet publishing, the coordinator and private agent setup. For an enrolled VPS install `--profile probe` before issuing the invitation. Use `--profile coordinator` for a native coordinator or a native MCP or Shadow reader. Compose includes its own coordinator. Egress and MojaAgent remain separate opt-ins.
+
+Check `mojatinysec --profile` on the installed host when supported. This describes available files. Verify enabled roles from the running services and policy. Follow [native host profiles](../../../docs/releases.md#native-host-profiles) for a signed install or promotion. Keep the current profile on routine upgrades, including legacy full packages. Never delete modules to force a downgrade.
+
 ## Inspect the target
 
 - Establish which machine will run the service. Inspect the target host through the available shell or an already authorized SSH session. Findings from a local laptop, build container, or another host cannot establish the production ingress scope. When the target is unavailable, prepare the config or commands and identify which facts still need checking there.

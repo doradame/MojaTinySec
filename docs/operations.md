@@ -181,7 +181,7 @@ Local events `graylog_queue_full` and `graylog_delivery_dropped` count events ex
 
 ## Upgrade or disable enforcement
 
-Rerun `sudo ./install.sh` from the updated checkout, then use `sudo systemctl restart mojatinysec`. The installer preserves the existing config and reloads the unit definitions. MojaTinySec normally retains the nftables table across a stop or restart, including existing bans that have yet to expire.
+Record `mojatinysec --profile` when supported. A routine upgrade preserves the installed components. Check [native host profiles](releases.md#native-host-profiles) before adding Fleet functionality. Rerun `sudo ./install.sh` from the updated checkout, then use `sudo systemctl restart mojatinysec`. The installer preserves the existing config and reloads the unit definitions. MojaTinySec normally retains the nftables table across a stop or restart, including existing bans that have yet to expire.
 
 To remove enforcement and return to observation, stop the service, clear its table, set the config to `observe`, then start the service again.
 

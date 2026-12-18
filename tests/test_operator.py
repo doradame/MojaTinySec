@@ -51,7 +51,7 @@ class OperatorTests(unittest.TestCase):
         self.assertFalse(saved.exists())
 
     def test_fleet_capabilities_allow_future_peers_but_stay_within_old_limit(self):
-        fleet = mojatinysec.fleet
+        import mojatinysec_fleet as fleet
         identity = fleet.identity(egress=True)
         self.assertLessEqual(len(fleet.CAPABILITIES)+1, 16)
         self.assertIn(fleet.EGRESS, identity["capabilities"])

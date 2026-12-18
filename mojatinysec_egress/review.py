@@ -14,7 +14,8 @@ from threading import Event, Thread
 from urllib.parse import parse_qsl, urlencode
 
 from mojatinysec_console import Actions
-from mojatinysec_fleet import ADMIN_IDENTITY, NAME, database
+from mojatinysec_coordinator import database
+from mojatinysec_fleet import ADMIN_IDENTITY, NAME
 
 from . import baseline, evidence, maturity, trends, wire
 from . import context as correlation

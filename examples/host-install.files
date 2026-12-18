@@ -1,37 +1,39 @@
-0644 mojatinysec_fleet.py /usr/local/sbin/mojatinysec_fleet.py
-0644 mojatinysec_http.py /usr/local/sbin/mojatinysec_http.py
-0644 mojatinysec_engine.py /usr/local/sbin/mojatinysec_engine.py
-0644 mojatinysec_files.py /usr/local/sbin/mojatinysec_files.py
-0644 mojatinysec_watchdog.py /usr/local/sbin/mojatinysec_watchdog.py
-0644 mojatinysec_mcp.py /usr/local/sbin/mojatinysec_mcp.py
-0644 mojatinysec_shadow.py /usr/local/sbin/mojatinysec_shadow.py
-0644 mojatinysec_response.py /usr/local/sbin/mojatinysec_response.py
-0644 mojatinysec_pulse.py /usr/local/sbin/mojatinysec_pulse.py
-0644 mojatinysec_console.py /usr/local/sbin/mojatinysec_console.py
-0644 mojatinysec_services.py /usr/local/sbin/mojatinysec_services.py
-0644 mojatinysec_inspector.py /usr/local/sbin/mojatinysec_inspector.py
-0755 mojatinysec.py /usr/local/sbin/mojatinysec
-0755 examples/update-abuseipdb /usr/local/sbin/mojatinysec-update-abuseipdb
-0755 examples/prepare-release /usr/local/sbin/mojatinysec-prepare-release
-0644 examples/mojatinysec.service /etc/systemd/system/mojatinysec.service
-0644 examples/systemd/mojatinysec-abuseipdb-update.service /etc/systemd/system/mojatinysec-abuseipdb-update.service
-0644 examples/systemd/mojatinysec-engine.service /etc/systemd/system/mojatinysec-engine.service
-0644 examples/systemd/mojatinysec-publish-lock.service /etc/systemd/system/mojatinysec-publish-lock.service
-0644 examples/systemd/mojatinysec-abuseipdb-update.timer /etc/systemd/system/mojatinysec-abuseipdb-update.timer
-0644 examples/systemd/mojatinysec-crowdsec-update.service /etc/systemd/system/mojatinysec-crowdsec-update.service
-0644 examples/systemd/mojatinysec-crowdsec-update.timer /etc/systemd/system/mojatinysec-crowdsec-update.timer
-0644 examples/systemd/mojatinysec-reputation-update@.service /etc/systemd/system/mojatinysec-reputation-update@.service
-0644 examples/systemd/mojatinysec-reputation-update@.timer /etc/systemd/system/mojatinysec-reputation-update@.timer
-0644 examples/systemd/mojatinysec-fleet.service /etc/systemd/system/mojatinysec-fleet.service
-0644 examples/Caddyfile /usr/local/share/mojatinysec/Caddyfile
-0644 examples/nginx.conf /usr/local/share/mojatinysec/nginx.conf
-0644 examples/apache2.conf /usr/local/share/mojatinysec/apache2.conf
-0644 examples/systemd/mojatinysec-isolation.conf /usr/local/share/mojatinysec/mojatinysec-isolation.conf
-0644 examples/systemd/mojatinysec-feed-sandbox.conf /usr/local/share/mojatinysec/mojatinysec-feed-sandbox.conf
-0644 examples/systemd/mojatinysec-engine.sysusers /usr/local/share/mojatinysec/mojatinysec-engine.sysusers
-0644 LICENSE /usr/local/share/mojatinysec/LICENSE
-0644 THIRD_PARTY.md /usr/local/share/mojatinysec/THIRD_PARTY.md
-0644 examples/systemd/mojatinysec-watchdog.service /etc/systemd/system/mojatinysec-watchdog.service
-0644 examples/systemd/mojatinysec-watchdog.timer /etc/systemd/system/mojatinysec-watchdog.timer
-0644 examples/systemd/mojatinysec-services.service /etc/systemd/system/mojatinysec-services.service
-0644 examples/systemd/mojatinysec-services.timer /etc/systemd/system/mojatinysec-services.timer
+standalone 0644 mojatinysec_common.py /usr/local/sbin/mojatinysec_common.py
+coordinator 0644 mojatinysec_coordinator.py /usr/local/sbin/mojatinysec_coordinator.py
+probe 0644 mojatinysec_fleet.py /usr/local/sbin/mojatinysec_fleet.py
+standalone 0644 mojatinysec_http.py /usr/local/sbin/mojatinysec_http.py
+standalone 0644 mojatinysec_engine.py /usr/local/sbin/mojatinysec_engine.py
+standalone 0644 mojatinysec_files.py /usr/local/sbin/mojatinysec_files.py
+standalone 0644 mojatinysec_watchdog.py /usr/local/sbin/mojatinysec_watchdog.py
+coordinator 0644 mojatinysec_mcp.py /usr/local/sbin/mojatinysec_mcp.py
+coordinator 0644 mojatinysec_shadow.py /usr/local/sbin/mojatinysec_shadow.py
+standalone 0644 mojatinysec_response.py /usr/local/sbin/mojatinysec_response.py
+standalone 0644 mojatinysec_pulse.py /usr/local/sbin/mojatinysec_pulse.py
+coordinator 0644 mojatinysec_console.py /usr/local/sbin/mojatinysec_console.py
+standalone 0644 mojatinysec_services.py /usr/local/sbin/mojatinysec_services.py
+coordinator 0644 mojatinysec_inspector.py /usr/local/sbin/mojatinysec_inspector.py
+standalone 0755 mojatinysec.py /usr/local/sbin/mojatinysec
+standalone 0755 examples/update-abuseipdb /usr/local/sbin/mojatinysec-update-abuseipdb
+standalone 0755 examples/prepare-release /usr/local/sbin/mojatinysec-prepare-release
+standalone 0644 examples/mojatinysec.service /etc/systemd/system/mojatinysec.service
+standalone 0644 examples/systemd/mojatinysec-abuseipdb-update.service /etc/systemd/system/mojatinysec-abuseipdb-update.service
+standalone 0644 examples/systemd/mojatinysec-engine.service /etc/systemd/system/mojatinysec-engine.service
+standalone 0644 examples/systemd/mojatinysec-publish-lock.service /etc/systemd/system/mojatinysec-publish-lock.service
+standalone 0644 examples/systemd/mojatinysec-abuseipdb-update.timer /etc/systemd/system/mojatinysec-abuseipdb-update.timer
+standalone 0644 examples/systemd/mojatinysec-crowdsec-update.service /etc/systemd/system/mojatinysec-crowdsec-update.service
+standalone 0644 examples/systemd/mojatinysec-crowdsec-update.timer /etc/systemd/system/mojatinysec-crowdsec-update.timer
+standalone 0644 examples/systemd/mojatinysec-reputation-update@.service /etc/systemd/system/mojatinysec-reputation-update@.service
+standalone 0644 examples/systemd/mojatinysec-reputation-update@.timer /etc/systemd/system/mojatinysec-reputation-update@.timer
+coordinator 0644 examples/systemd/mojatinysec-fleet.service /etc/systemd/system/mojatinysec-fleet.service
+standalone 0644 examples/Caddyfile /usr/local/share/mojatinysec/Caddyfile
+standalone 0644 examples/nginx.conf /usr/local/share/mojatinysec/nginx.conf
+standalone 0644 examples/apache2.conf /usr/local/share/mojatinysec/apache2.conf
+standalone 0644 examples/systemd/mojatinysec-isolation.conf /usr/local/share/mojatinysec/mojatinysec-isolation.conf
+standalone 0644 examples/systemd/mojatinysec-feed-sandbox.conf /usr/local/share/mojatinysec/mojatinysec-feed-sandbox.conf
+standalone 0644 examples/systemd/mojatinysec-engine.sysusers /usr/local/share/mojatinysec/mojatinysec-engine.sysusers
+standalone 0644 LICENSE /usr/local/share/mojatinysec/LICENSE
+standalone 0644 THIRD_PARTY.md /usr/local/share/mojatinysec/THIRD_PARTY.md
+standalone 0644 examples/systemd/mojatinysec-watchdog.service /etc/systemd/system/mojatinysec-watchdog.service
+standalone 0644 examples/systemd/mojatinysec-watchdog.timer /etc/systemd/system/mojatinysec-watchdog.timer
+probe 0644 examples/systemd/mojatinysec-services.service /etc/systemd/system/mojatinysec-services.service
+probe 0644 examples/systemd/mojatinysec-services.timer /etc/systemd/system/mojatinysec-services.timer

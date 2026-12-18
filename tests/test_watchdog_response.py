@@ -183,7 +183,7 @@ class ResponsePolicyTests(unittest.TestCase):
             self.evidence(directory)
             snapshot = directory / "snapshot.json"
             signing_key = directory / "key"
-            public = sec.fleet.generate_vote_key(signing_key)
+            public = sec.common.generate_vote_key(signing_key)
             raw = dict(self.config["watchdog_response"], snapshot=str(snapshot),
                        remote={"probe": "lab", "key": public, "targets": ["dev-app"]})
             policy = sec.Config(raw=dict(self.config, watchdog_response=raw)).watchdog_response
@@ -193,7 +193,7 @@ class ResponsePolicyTests(unittest.TestCase):
             now = int(time.time())
             request = {"action": "hold_port", "id": "1" * 32, "probe": "lab", "target": "dev-app",
                        "revision": policy.revision, "evidence": evidence, "issued_at": now - 30, "expires_at": now + 30}
-            sign = sec.fleet.ed25519()[0].from_private_bytes(signing_key.read_bytes()).sign
+            sign = sec.common.ed25519()[0].from_private_bytes(signing_key.read_bytes()).sign
             request["signature"] = sign(response.action_message(request)).hex()
             nft = Mock()
             gate = response.LocalGate(directory / "receipt.json", nft, lambda _: {sec.address("192.0.2.10")})

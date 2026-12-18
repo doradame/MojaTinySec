@@ -3,12 +3,10 @@
 """Prepare, install or check a release from a trusted SSH-signed Git tag."""
 
 import argparse
-from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -16,7 +14,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
 ORIGIN = "https://github.com/doradame/MojaTinySec.git"
 OBJECT_ID = re.compile(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})")
@@ -69,28 +68,96 @@ def install_path(value):
     return path
 
 
-def expected_host_files(source):
+PROFILES = ("standalone", "probe", "coordinator")
+
+
+def host_plan(source, requested=None, *, inspect_host=True):
+    """Select a complete signed inventory before writing any file."""
+    if requested is not None and requested not in PROFILES:
+        raise ValueError("unknown host profile")
     manifest = source / "examples/host-install.files"
     try:
         manifest.lstat()
     except FileNotFoundError:
-        return None  # Releases predating the host file list still use the build check.
+        if requested:
+            raise ValueError("this release predates host profiles") from None
+        return None, None, []  # Releases predating the host file list still use the build check.
     if not manifest.resolve(strict=True).is_relative_to(source):
         raise ValueError("the host file list must be inside the verified source")
     with regular_file(manifest) as (file, _):
         lines = file.read().decode("ascii").splitlines()
-    expected = {}
+    rows = {}
+    profiled = bool(lines and len(lines[0].split()) == 4)
+    if requested and not profiled:
+        raise ValueError("this release predates host profiles")
     for line in lines:
-        mode, relative, destination = line.split()
+        role, mode, relative, destination = line.split() if profiled else ["standalone", *line.split()]
         path = source / relative
-        if (mode not in INSTALL_MODES or destination in expected or Path(relative).is_absolute()
-                or not path.resolve(strict=True).is_relative_to(source)):
+        if (role not in PROFILES or mode not in INSTALL_MODES or destination in rows
+                or Path(relative).is_absolute() or not path.resolve(strict=True).is_relative_to(source)):
             raise ValueError("invalid row in the signed host file list")
         install_path(destination)
-        expected[destination] = {**file_metadata(path), "mode": mode}
-    if str(INSTALLED_COMMAND) not in expected:
+        rows[destination] = (role, mode, relative)
+    profile = None
+    if profiled and not inspect_host:
+        profile = requested or PROFILES[0]
+    elif profiled:
+        # Legacy native installs included coordinator files even on single hosts.
+        # Never silently retire them, including on hosts with a custom config.
+        installed = max((PROFILES.index(role) for dest, (role, _, _) in rows.items()
+                         if os.path.lexists(dest)), default=0)
+        if (os.path.lexists(INSTALLED_COMMAND.parent / "mojatinysec_fleet.py")
+                and not os.path.lexists(INSTALLED_COMMAND.parent / "mojatinysec_common.py")):
+            installed = PROFILES.index("coordinator")
+        profile = requested or PROFILES[installed]
+        if PROFILES.index(profile) < installed:
+            raise ValueError(f"existing files require profile {PROFILES[installed]}. No files were removed")
+    selected = {}
+    excluded = []
+    for dest, (role, mode, relative) in rows.items():
+        if profile and PROFILES.index(role) > PROFILES.index(profile):
+            excluded.append(dest)
+        else:
+            selected[dest] = (mode, relative)
+    if str(INSTALLED_COMMAND) not in selected:
         raise ValueError("the installed executable is missing from the signed host file list")
-    return expected
+    return profile, selected, excluded
+
+
+def release_plan(source, requested, receipt, env):
+    profile, selected, excluded = host_plan(source, requested)
+    files = None
+    if selected:
+        files = {dest: {**file_metadata(source / relative), "mode": mode}
+                 for dest, (mode, relative) in selected.items()}
+    if profile:
+        receipt.update(profile=profile, excluded=excluded)
+        # Compare with the exact installed module set, independent of the full checkout.
+        staged = source.parent / "build-check"
+        staged.mkdir(mode=0o700)
+        for dest, (_, relative) in selected.items():
+            path = Path(dest)
+            if path == INSTALLED_COMMAND or (path.parent == INSTALLED_COMMAND.parent and path.suffix == ".py"):
+                shutil.copyfile(source / relative, staged / path.name)
+        cwd, entry = staged, INSTALLED_COMMAND.name
+    else:
+        cwd, entry = source, "mojatinysec.py"
+    expected = subprocess.check_output(["/usr/bin/python3", "-E", "-s", entry, "--version"],
+                                       cwd=cwd, env=env, text=True).strip()
+    if not expected:
+        raise ValueError("the verified release did not report a build version")
+    return files, expected
+
+
+def excluded_issues(receipt):
+    if "profile" not in receipt and "excluded" not in receipt:
+        return {}
+    excluded = receipt.get("excluded")
+    if (receipt.get("profile") not in PROFILES or not isinstance(excluded, list)
+            or not all(isinstance(dest, str) for dest in excluded)):
+        raise ValueError("invalid installed profile record")
+    return {dest: ["unexpected file outside installed profile"] for dest in excluded
+            if os.path.lexists(install_path(dest))}
 
 
 def host_file_issues(files):
@@ -136,7 +203,9 @@ def verify_installed():
             return {"release": identity, "optional_unverified": optional_components(), "state": "unverified", "files_checked": 0,
                     "issues": {"installation": ["the release record predates host file verification"]}}
         files = receipt["files"]
-        issues = host_file_issues(files)
+        issues = host_file_issues(files) | excluded_issues(receipt)
+        if "profile" in receipt:
+            identity["profile"] = receipt["profile"]
         return {"release": identity, "optional_unverified": optional_components(), "state": "changed" if issues else "verified",
                 "files_checked": len(files), "issues": issues}
 
@@ -209,8 +278,10 @@ def restore_failed_install(files):
             shutil.rmtree(backup, ignore_errors=True)
 
 
-def launch_installer(source, env):
+def launch_installer(source, env, profile):
     command = ["/bin/sh", "install.sh"]
+    if profile:
+        command.extend(["--profile", profile])
     with subprocess.Popen(command, cwd=source, env=env, start_new_session=True) as installer:
         try:
             result = installer.wait()
@@ -244,7 +315,7 @@ def prepare(args):
         repo.mkdir()
 
         def git(operation, *command):
-            result = subprocess.run(["git", "-C", str(repo), *command], env=env, capture_output=True)
+            result = subprocess.run(["git", "-C", str(repo), *command], env=env, capture_output=True, check=False)
             if result.returncode:
                 raise ValueError(operation)
             return result.stdout
@@ -301,22 +372,19 @@ def install_release(args):
             if path.is_symlink() or not path.is_file():
                 raise ValueError(f"the verified release has no regular {path.name}")
         receipt = json.loads((deployment / "release.json").read_text(encoding="utf-8"))
-        files = expected_host_files(source)
         env = {"PATH": "/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONNOUSERSITE": "1"}
-        expected = subprocess.check_output(["/usr/bin/python3", "mojatinysec.py", "--version"],
-                                           cwd=source, env=env, text=True).strip()
-        if not expected:
-            raise ValueError("the verified release did not report a build version")
         RELEASE_RECORD.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
         def terminate(_signal, _frame):
             raise KeyboardInterrupt
 
         previous = signal.signal(signal.SIGTERM, terminate)
         try:
-            with install_lock(exclusive=True), restore_failed_install(files):
-                launch_installer(source, env)
+            with install_lock(exclusive=True), ExitStack() as stack:
+                files, expected = release_plan(source, getattr(args, "profile", None), receipt, env)
+                stack.enter_context(restore_failed_install(files))
+                launch_installer(source, env, receipt.get("profile"))
                 if files is not None:
-                    if issues := host_file_issues(files):
+                    if issues := host_file_issues(files) | excluded_issues(receipt):
                         raise ValueError(f"installed files do not match the verified source: {json.dumps(issues)}")
                     receipt["files"] = files
                 installed = subprocess.check_output([str(INSTALLED_COMMAND), "--version"], env=env, text=True).strip()
@@ -348,7 +416,22 @@ def main():
     mode.add_argument("--directory", type=Path, help="parent directory for the private installation tree")
     mode.add_argument("--install", action="store_true", help="install the verified release on this host as root")
     mode.add_argument("--verify-installed", action="store_true", help="check the files in the local installed release record")
+    mode.add_argument("--print-install-plan", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--profile", choices=PROFILES, help="host role for --install. Defaults to existing or standalone")
     args = parser.parse_args()
+    if args.print_install_plan:
+        try:
+            profile, selected, _ = host_plan(Path.cwd(), args.profile)
+            if not profile:
+                raise ValueError("expected a profiled file list")
+            print(f"Host profile {profile}", file=sys.stderr)
+            for dest, (mode, relative) in selected.items():
+                print(mode, relative, dest)
+            return 0
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Invalid installation plan. {error}\n")
+    if args.profile and not args.install:
+        parser.error("--profile requires --install")
     if args.verify_installed and (args.tag is not None or args.signers is not None or args.commit is not None
                                   or args.source != ORIGIN):
         parser.error("--verify-installed uses the local record without release arguments")

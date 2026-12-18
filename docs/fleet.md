@@ -36,7 +36,7 @@ The coordinator stores up to 8,192 events for seven days and displays the newest
 
 ## Versions and monitoring inventory
 
-The dashboard identifies the running coordinator and each reporting probe by MojaTinySec version and build fingerprint. Use `mojatinysec --version` on a host to identify the installed executable. The build suffix comes from the packaged Python files and changes when their contents change. Fleet protocol versions identify the wire format independently of the software build.
+The build suffix reflects the modules installed for that role. A probe and a coordinator from the same commit can have different suffixes. Compare negotiated capabilities before enabling a feature. The dashboard identifies the running coordinator and each reporting probe by MojaTinySec version and build fingerprint. Use `mojatinysec --version` on a host to identify the installed executable. The build suffix comes from the packaged Python files and changes when their contents change. Fleet protocol versions identify the wire format independently of the software build.
 
 Open **Monitoring** on a probe to see the capabilities shared with the coordinator, the active log policy mode, log source names and ingress types, configured local rules, eligible fleet vote rules, and the settings for ReportedIP and HTTP guard reporting. The inventory reflects the probe's configuration. File access and live firewall state can be checked locally with `doctor` and `status`. Each displayed inventory list contains up to 24 entries, with the full totals shown. Absolute log paths and credentials stay on the probe.
 
@@ -106,7 +106,7 @@ Open `https://fleet.example.com:8443` and sign in as `admin` using the generated
 
 ## Coordinator behind an existing HTTPS reverse proxy
 
-The installed CLI can run the same coordinator as an unprivileged local user. Store the database in a directory owned by that user, and initialize it with the reverse proxy's public HTTPS URL and port.
+Install the [native coordinator profile](releases.md#native-host-profiles) with `--profile coordinator`. Compose already packages the server. The installed CLI can run the same coordinator as an unprivileged local user. Store the database in a directory owned by that user, and initialize it with the reverse proxy's public HTTPS URL and port.
 
 ```sh
 private_dir=$(mktemp -d)
@@ -190,7 +190,7 @@ Restart the coordinator and confirm a fresh `fleet_coordinator_started` event fr
 
 ## Enroll one probe
 
-1. Install MojaTinySec and prepare its local ingress rules and log sources first. Choose existing rule names suitable for correlation, such as a repeated authentication attack or a path that your application never serves.
+1. Check `mojatinysec --profile`. On a new or standalone host install the [probe profile](releases.md#native-host-profiles) with `--profile probe` before requesting an invitation. The coordinator profile can also enroll. Prepare its local ingress rules and log sources first. Choose existing rule names suitable for correlation, such as a repeated authentication attack or a path that your application never serves.
 2. On the coordinator, issue a named invitation in a private file. It is valid for ten minutes and can enroll one node. For Compose, the file below appears under the host's `FLEET_STATE_DIR`. A native coordinator can use another private directory writable by its service account.
 
    ```sh

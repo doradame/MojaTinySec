@@ -15,6 +15,7 @@ import os
 import posixpath
 import pwd
 import re
+import secrets
 import select
 import shlex
 import signal
@@ -45,13 +46,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import mojatinysec_common as common
 import mojatinysec_engine as engine
-import mojatinysec_fleet as fleet
 import mojatinysec_http as http_guard
-import mojatinysec_mcp as mcp
 import mojatinysec_pulse as pulse
 import mojatinysec_response as watchdog_response
-import mojatinysec_shadow as shadow
 import mojatinysec_watchdog as watchdog
 from mojatinysec_files import feed_file, feed_permission_findings, inherit_feed_access, set_owner
 
@@ -111,6 +110,25 @@ INTERFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")
 BRIDGE_SELECTOR = re.compile(r"[A-Za-z0-9_.:-]{1,15}\*?")
 DEFAULT_BRIDGES = ("docker0", "br-*")
 MAX_PORT_POLICIES = 8
+
+
+def require_profile(role):
+    if common.PROFILE == "standalone" or role == "coordinator" and common.PROFILE != "coordinator":
+        raise ValueError(f"installed profile is {common.PROFILE}. Reinstall with --profile {role} to use this feature")
+
+
+def probe_module():
+    require_profile("probe")
+    import mojatinysec_fleet
+
+    return mojatinysec_fleet
+
+
+def coordinator_module():
+    require_profile("coordinator")
+    import mojatinysec_coordinator
+
+    return mojatinysec_coordinator
 
 
 def settings(obj, keys):
@@ -422,6 +440,8 @@ class Config:
         self.graylog = graylog_settings(config.get("graylog", {}))
         options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof "
                            "report_local_bans watchdog_snapshot report_services report_egress")
+        if options:
+            require_profile("probe")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
         self.fleet_mode = choice(options.get("mode", "observe"), "observe", "enforce")
         self.fleet_rules = frozenset(strings(options.get("rules", []), IDENTIFIER))
@@ -436,8 +456,8 @@ class Config:
         if type(self.fleet_report_services) is not bool:
             raise ValueError("fleet.report_services must be boolean")
         self.fleet_watchdog_snapshot = absolute(options["watchdog_snapshot"]) if "watchdog_snapshot" in options else None
-        limits = settings(options.get("limits", {}), " ".join(fleet.LIMITS))
-        self.fleet_limits = {name: integer(value, *fleet.LIMITS[name][1:]) for name, value in limits.items()}
+        limits = settings(options.get("limits", {}), " ".join(common.LIMITS))
+        self.fleet_limits = {name: integer(value, *common.LIMITS[name][1:]) for name, value in limits.items()}
         self.fleet_quorum = (settings(options["quorum_proof"], "realm signer trusted_keys minimum_votes max_vote_age")
                              if "quorum_proof" in options else None)
         self.fleet_http_guards = tuple(map(absolute, strings(options.get("http_guards", []))))
@@ -591,7 +611,7 @@ def parse_reputation(file, min_score, origin, *, now=None):
 def fleet_reportedip(content):
     now = time.time()
     feed = parse_reputation(io.StringIO(content), REPORTEDIP_MIN_SCORE, "Fleet Guard ReportedIP")
-    return {fleet.public_ip(str(ip)): expiry for ip, expiry in feed.items() if expiry <= now + 3 * 86400}
+    return {common.public_ip(str(ip)): expiry for ip, expiry in feed.items() if expiry <= now + 3 * 86400}
 
 
 def drop_networks(records, family, now):
@@ -2165,7 +2185,7 @@ def atomic_json(path, value, mode=0o600):
 
 
 def fleet_snapshot_budget(limits, scope):
-    budget = fleet.SnapshotBudget(limits)
+    budget = probe_module().SnapshotBudget(limits)
     if scope and (directory := os.environ.get("STATE_DIRECTORY")):
         identifier = hashlib.sha256(scope.encode()).hexdigest()
         state = absolute(directory) / f"fleet-budget-{identifier}.json"
@@ -2574,8 +2594,8 @@ def saved_fleet_leases(scope, audit):
             return None
         quarantines, reportedip = state["snapshot"]
         now = time.time()
-        return ({fleet.public_ip(ip): expiry for ip, expiry in quarantines.items() if expiry > now},
-                {fleet.public_ip(ip): expiry for ip, expiry in reportedip.items() if expiry > now})
+        return ({common.public_ip(ip): expiry for ip, expiry in quarantines.items() if expiry > now},
+                {common.public_ip(ip): expiry for ip, expiry in reportedip.items() if expiry > now})
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
@@ -2761,7 +2781,7 @@ def fleet_inventory(config, trial=False):
     local_rules = sorted(rule.name for rule in config.rules)
     rules = sorted(rule.name for rule in config.rules if rule.name in config.fleet_rules and direct
                    and (not rule.sources or direct.intersection(rule.sources)))
-    limit = fleet.MAX_INVENTORY
+    limit = common.MAX_INVENTORY
     return {"policy_mode": config.mode, "trial": bool(trial), "source_count": len(sources), "sources": sources[:limit],
             "local_rule_count": len(local_rules), "local_rules": local_rules[:limit],
             "vote_rule_count": len(rules), "vote_rules": rules[:limit], "reportedip": config.fleet_reportedip,
@@ -2868,7 +2888,7 @@ class Runtime:
     def write_active_state(self):
         # A failed publication must leave the previous on-disk revision unconfirmed.
         self.verification_revision = None
-        revision = fleet.secrets.token_hex(16)
+        revision = secrets.token_hex(16)
         atomic_json(RUN_DIR / "active.json", {**self.active_state(), "verification_revision": revision})
         self.verification_revision = revision
 
@@ -2982,7 +3002,7 @@ class Runtime:
         if not self.config.fleet_credentials:
             return
         try:
-            url, secret = fleet.credentials(self.config.fleet_credentials)
+            url, secret = probe_module().credentials(self.config.fleet_credentials)
         except (OSError, ValueError) as error:
             self.audit.emit("fleet_credentials_unavailable", 3, detail=error_text(error))
             return
@@ -2992,9 +3012,9 @@ class Runtime:
             self.audit.emit("fleet_budget_state_unavailable", 3, detail=error_text(error))
             return
         try:
-            proof = fleet.QuorumProof(self.config.fleet_quorum) if self.config.fleet_quorum is not None else None
+            proof = probe_module().QuorumProof(self.config.fleet_quorum) if self.config.fleet_quorum is not None else None
             if proof and proof.keys and (directory := os.environ.get("STATE_DIRECTORY")):
-                scope = fleet.hash_token(f"{url}/{proof.realm}")
+                scope = probe_module().hash_token(f"{url}/{proof.realm}")
                 state = absolute(directory) / f"quorum-{scope}.json"
                 proof.restore_state(state, lambda content: atomic_json(state, content))
         except (OSError, ValueError, RecursionError) as error:
@@ -3003,7 +3023,7 @@ class Runtime:
         if proof:
             self.audit.emit("fleet_quorum_configured", signing=bool(proof.signer), verifying=bool(proof.keys),
                             trusted_keys=len(proof.keys), minimum_votes=proof.minimum_votes)
-        self.fleet_probe = fleet.Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
+        self.fleet_probe = probe_module().Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
                                        fleet_reportedip, self.audit, http_guards=self.config.fleet_http_guards,
                                        inventory=fleet_inventory(self.config, self.trial), quorum_proof=proof,
                                        budget=budget, vote_guard=self.fleet_vote_guard,
@@ -3041,7 +3061,7 @@ class Runtime:
         probe = self.fleet_probe
         if not probe.watchdog_actions or monotonic < self.watchdog_action_after:
             return
-        self.watchdog_action_after = monotonic + fleet.SYNC_INTERVAL
+        self.watchdog_action_after = monotonic + common.SYNC_INTERVAL
         if not self.watchdog_grant_enabled():
             return
         try:
@@ -3103,7 +3123,7 @@ class Runtime:
         try:
             self.install_fleet(snapshot, now)
         except (OSError, subprocess.SubprocessError) as error:
-            self.fleet_retry_at = monotonic + fleet.SYNC_INTERVAL
+            self.fleet_retry_at = monotonic + common.SYNC_INTERVAL
             self.audit.emit("fleet_apply_failed", 3, detail=error_text(error))
             if self.control:
                 self.publish_active_state()
@@ -3266,7 +3286,7 @@ class Runtime:
     def report_watchdog_expiry(self, monotonic):
         if self.config.watchdog_response is None or monotonic < self.watchdog_expiry_after:
             return
-        self.watchdog_expiry_after = monotonic + fleet.SYNC_INTERVAL
+        self.watchdog_expiry_after = monotonic + common.SYNC_INTERVAL
         try:
             status = local_watchdog_gate().status(verify_kernel=False)
         except (OSError, ValueError):
@@ -3306,7 +3326,7 @@ class Runtime:
                  "feed_elements": {name: list(entries) for family in (4, 6)
                                    for name, entries in self.data.feed_entries(baseline, family)}}
         atomic_json(marker, state)
-        confirmation_id = fleet.secrets.token_hex(16) if guarded else None
+        confirmation_id = secrets.token_hex(16) if guarded else None
         trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds,
                       confirmation_id, fleet_scope)
         self.trial = trial
@@ -3707,7 +3727,7 @@ class FirewallRuntime(Runtime):
         self.engine_seen_at = None
         self.engine_report_at = 0
         self.engine_log_sources = None
-        self.engine_generation = fleet.secrets.token_hex(16)
+        self.engine_generation = secrets.token_hex(16)
         self.last_engine_unban = None
         self.engine_fleet_budget = self.load_engine_fleet_budget(config)
         self.engine_fleet_after = 0
@@ -3724,8 +3744,10 @@ class FirewallRuntime(Runtime):
         return
 
     def load_engine_fleet_budget(self, config):
+        if not config.fleet_credentials:
+            return None
         try:
-            scope = f"firewall:{config.fleet_credentials}" if config.fleet_credentials else None
+            scope = f"firewall:{config.fleet_credentials}"
             return fleet_snapshot_budget(config.fleet_limits, scope)
         except (OSError, ValueError, RecursionError) as error:
             self.audit.emit("fleet_budget_state_unavailable", 3, detail=error_text(error))
@@ -3738,13 +3760,13 @@ class FirewallRuntime(Runtime):
         if config.fleet_snapshot_settings != self.config.fleet_snapshot_settings:
             self.engine_fleet_budget = self.load_engine_fleet_budget(config)
         super().switch(config, data, versions)
-        self.engine_generation = fleet.secrets.token_hex(16)
+        self.engine_generation = secrets.token_hex(16)
         self.last_engine_unban = None
         self.engine_fleet_after = 0
 
     def finish_trial(self, confirm, reason):
         result = super().finish_trial(confirm, reason)
-        self.engine_generation = fleet.secrets.token_hex(16)
+        self.engine_generation = secrets.token_hex(16)
         self.last_engine_unban = None
         return result
 
@@ -3752,7 +3774,7 @@ class FirewallRuntime(Runtime):
         result = super().command(request)
         if request["action"] == "unban":
             self.last_engine_unban = (self.engine_generation, str(ban_target(address(request["ip"]))), request["trial"])
-            self.engine_generation = fleet.secrets.token_hex(16)
+            self.engine_generation = secrets.token_hex(16)
         return result
 
     def process(self):
@@ -3886,7 +3908,7 @@ class FirewallRuntime(Runtime):
         for ip, expiry in raw.items():
             if len(ip) > 45:
                 raise ValueError(f"invalid {label} address")
-            address = fleet.public_ip(ip)
+            address = common.public_ip(ip)
             if type(expiry) is not int or not 0 < expiry <= now + lifetime:
                 raise ValueError(f"invalid {label} expiry")
             if expiry > now:
@@ -3935,7 +3957,7 @@ class RemoteRuntime(Runtime):
         self.report_sources_at = 0
 
     def report_vote(self, source, event, rule):
-        if len(self.votes) == fleet.MAX_SIGNALS:
+        if len(self.votes) == common.MAX_SIGNALS:
             return False
         self.votes.append((source, event, rule))
         return True
@@ -4375,9 +4397,9 @@ def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
             audit.emit("feed_permissions_unverified", 4, path=str(path), detail=error_text(error))
     if inspect_sources and config.fleet_credentials:
         try:
-            fleet.credentials(config.fleet_credentials)
+            probe_module().credentials(config.fleet_credentials)
             if config.fleet_quorum is not None:
-                fleet.QuorumProof(config.fleet_quorum)
+                probe_module().QuorumProof(config.fleet_quorum)
         except (OSError, ValueError) as error:
             audit.emit("fleet_config_invalid", 3, detail=error_text(error))
             errors += 1
@@ -4701,12 +4723,14 @@ def watchdog_auto_sign(args):
         parent = path.parent.stat()
         if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
             raise ValueError("autonomous approvals need operator-owned directories without shared write access")
-    grants = shadow.standing_grants(json.loads(fleet.read_secret(args.grants)))
-    key = fleet.ed25519()[0].from_private_bytes(fleet.read_secret(args.key, limit=32))
+    import mojatinysec_shadow as shadow
+
+    grants = shadow.standing_grants(json.loads(common.read_secret(args.grants)))
+    key = common.ed25519()[0].from_private_bytes(common.read_secret(args.key, limit=32))
     result = shadow.assess(args.view, args.state, args.model_socket, int(time.time()), grants=grants)
     if evidence := result.pop("approval", None):
         grant = grants[evidence]
-        action = watchdog_response.sign_hold(key, fleet.secrets.token_hex(16), grant["probe"], grant["target"],
+        action = watchdog_response.sign_hold(key, secrets.token_hex(16), grant["probe"], grant["target"],
                                              grant["revision"], evidence, int(time.time()), grant["seconds"])
         watchdog.write_document(args.output, action, mode=0o640)
         result["approval_id"] = action["id"]
@@ -5086,26 +5110,26 @@ def fleet_join(config_path, args):
     Config(raw=proposed)
     if not args.invite_file and not sys.stdin.isatty():
         raise ValueError("run fleet join in a terminal or use --invite-file with a mode 0600 file")
-    code = (fleet.read_secret(args.invite_file).decode("ascii") if args.invite_file else getpass("Fleet invitation: ")).strip()
-    url, invitation = fleet.decode_invite(code)
-    if args.coordinator and url != fleet.hub_url(args.coordinator):
+    code = (common.read_secret(args.invite_file).decode("ascii") if args.invite_file else getpass("Fleet invitation: ")).strip()
+    url, invitation = probe_module().decode_invite(code)
+    if args.coordinator and url != probe_module().hub_url(args.coordinator):
         raise ValueError("the invitation does not match the expected Fleet Guard coordinator")
-    bind = fleet.hash_token(invitation)
+    bind = probe_module().hash_token(invitation)
     lock_path = node_path.with_name(".fleet-join.lock")
     with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if Config(config_path).raw != config.raw:
             raise ValueError("the policy changed during Fleet Guard enrollment")
         try:
-            node = json.loads(fleet.read_secret(node_path))
+            node = json.loads(common.read_secret(node_path))
         except FileNotFoundError:
-            node = {"url": url, "token": fleet.secrets.token_urlsafe(32), "pending": bind}
+            node = {"url": url, "token": secrets.token_urlsafe(32), "pending": bind}
             atomic_json(node_path, node)
         if not isinstance(node, dict) or node.get("pending") != bind or node.get("url") != url:
             raise ValueError("existing Fleet Guard credentials belong to a different enrollment")
-        secret = fleet.token(node["token"])
-        joined = fleet.request(url, "/v1/join", {"invite": invitation, "token": secret})
-        label = fleet.name(joined["probe"])
+        secret = probe_module().token(node["token"])
+        joined = probe_module().request(url, "/v1/join", {"invite": invitation, "token": secret})
+        label = probe_module().name(joined["probe"])
         if Config(config_path).raw != config.raw:
             raise ValueError("the policy changed during enrollment; use the same invitation to retry")
         atomic_json(config_path, proposed, mode=0o640)
@@ -5115,7 +5139,7 @@ def fleet_join(config_path, args):
 
 
 def refresh_fleet_feed(path, audit):
-    config = Config(raw={"reputation": {"reportedip_file": str(path.with_name(fleet.REPORTEDIP_NAME))}})
+    config = Config(raw={"reputation": {"reportedip_file": str(path.with_name(probe_module().REPORTEDIP_NAME))}})
     if os.geteuid() == 0:
         state = path.parent.stat()
         owner = (state.st_uid, state.st_gid)
@@ -5125,7 +5149,7 @@ def refresh_fleet_feed(path, audit):
 
 
 def fleet_feed_worker(path, audit):
-    snapshot = path.with_name(fleet.REPORTEDIP_NAME)
+    snapshot = path.with_name(probe_module().REPORTEDIP_NAME)
     while True:
         try:
             now = int(time.time()) // 86400
@@ -5142,7 +5166,7 @@ def fleet_audit_settings(state, path=None):
     directory = os.environ.get("CREDENTIALS_DIRECTORY")
     systemd_credential = bool(directory and path is not None and path.parent == Path(directory))
     try:
-        raw = json.loads(fleet.read_secret(path or state.with_name("audit.json"), systemd_credential=systemd_credential))
+        raw = json.loads(common.read_secret(path or state.with_name("audit.json"), systemd_credential=systemd_credential))
     except FileNotFoundError:
         if path is not None:
             raise
@@ -5195,7 +5219,7 @@ def watchdog_approval_worker(state, path, audit, stopped):
             action = watchdog_response.read_approval(path)
             now = int(time.time())
             if action["id"] != queued and action["issued_at"] <= now < action["expires_at"]:
-                outcome = fleet.schedule_watchdog_action(state, action, now)
+                outcome = coordinator_module().schedule_watchdog_action(state, action, now)
                 queued = action["id"]
                 audit.emit("fleet_watchdog_scheduled", state=outcome, **{key: action[key] for key in
                            ("id", "probe", "target", "revision", "evidence", "expires_at")})
@@ -5205,23 +5229,23 @@ def watchdog_approval_worker(state, path, audit, stopped):
             if time.monotonic() >= warning_at:
                 warning_at = time.monotonic() + 60
                 audit.emit("fleet_watchdog_approval_unavailable", 4, detail=error_text(error))
-        stopped.wait(fleet.SYNC_INTERVAL)
+        stopped.wait(common.SYNC_INTERVAL)
 
 
 def fleet_command(args, audit):
     state = args.state
     if args.fleet_action == "watchdog-export":
-        fleet.export_exposure_view(state, args.output)
+        coordinator_module().export_exposure_view(state, args.output)
         return 0
     if args.fleet_action == "watchdog-schedule":
         action = watchdog_response.read_approval(args.file)
-        outcome = fleet.schedule_watchdog_action(state, action, int(time.time()))
+        outcome = coordinator_module().schedule_watchdog_action(state, action, int(time.time()))
         audit.emit("fleet_watchdog_scheduled", state=outcome, **{key: action[key] for key in
                    ("id", "probe", "target", "revision", "evidence", "expires_at")})
         return 0
     if args.fleet_action in ("watchdog-action-status", "watchdog-withdraw"):
         withdraw = args.id if args.fleet_action == "watchdog-withdraw" else None
-        outcome = fleet.watchdog_action_status(state, int(time.time()), withdraw=withdraw)
+        outcome = coordinator_module().watchdog_action_status(state, int(time.time()), withdraw=withdraw)
         if withdraw is not None:
             audit.emit("fleet_watchdog_withdrawn", **outcome)
         else:
@@ -5230,14 +5254,14 @@ def fleet_command(args, audit):
     if args.fleet_action == "join":
         return fleet_join(Path(args.config).absolute(), args)
     if args.fleet_action == "vote-keygen":
-        print(fleet.generate_vote_key(args.key_file))
+        print(common.generate_vote_key(args.key_file))
         return 0
     if args.fleet_action == "init":
         if args.dashboard_auth == "authelia" and args.output_file is not None:
             raise ValueError("--output-file for fleet init requires basic dashboard authentication")
         state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with fleet.new_secret_output(args.output_file) as save:
-            password = fleet.initialize(state, args.url, args.quorum, args.window, args.duration, save_credential=save)
+        with common.new_secret_output(args.output_file) as save:
+            password = coordinator_module().initialize(state, args.url, args.quorum, args.window, args.duration, save_credential=save)
         if args.dashboard_auth == "authelia":
             print("Fleet Guard initialized. Sign in to the dashboard through Authelia.")
         elif args.output_file is not None:
@@ -5253,7 +5277,7 @@ def fleet_command(args, audit):
             if reportedip:
                 Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
             if args.watchdog_view:
-                Thread(target=fleet.exposure_view_worker, args=(state, args.watchdog_view, audit, export_stop),
+                Thread(target=coordinator_module().exposure_view_worker, args=(state, args.watchdog_view, audit, export_stop),
                        name="fleet-watchdog-view", daemon=True).start()
             if args.watchdog_approval:
                 Thread(target=watchdog_approval_worker, args=(state, args.watchdog_approval, audit, export_stop),
@@ -5265,7 +5289,7 @@ def fleet_command(args, audit):
         on_ready = ready if reportedip or args.watchdog_view or args.watchdog_approval else None
         previous_handler = signal.signal(signal.SIGTERM, terminate)
         try:
-            fleet.serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
+            coordinator_module().serve(state, args.bind, args.port, args.tls_cert, args.tls_key, on_ready,
                         dashboard_auth=args.dashboard_auth, emit=audit.emit, trusted_edge_peer=args.trusted_edge_peer)
         finally:
             export_stop.set()
@@ -5273,36 +5297,48 @@ def fleet_command(args, audit):
     elif args.fleet_action == "audit-test":
         return audit_test(audit, args.verification_id)
     elif args.fleet_action == "invite":
-        with fleet.new_secret_output(args.output_file) as save:
-            invite = fleet.create_invite(state, args.name, observer=args.observer, save_credential=save)
-        audit.emit("fleet_invite_created", probe=args.name, lifetime=fleet.INVITE_LIFETIME)
+        with common.new_secret_output(args.output_file) as save:
+            invite = coordinator_module().create_invite(state, args.name, observer=args.observer, save_credential=save)
+        audit.emit("fleet_invite_created", probe=args.name, lifetime=probe_module().INVITE_LIFETIME)
         if args.output_file is not None:
             print(f"Fleet invitation saved to {args.output_file}")
         else:
             print(invite)
     elif args.fleet_action == "vote-permission":
         allowed = args.permission == "allow"
-        withdrawn = fleet.set_vote_permission(state, args.name, allowed)
+        withdrawn = coordinator_module().set_vote_permission(state, args.name, allowed)
         audit.emit("fleet_vote_permission_changed", probe=args.name, allowed=allowed, quarantines_removed=withdrawn)
     elif args.fleet_action == "revoke":
-        withdrawn = fleet.revoke(state, args.name)
+        withdrawn = coordinator_module().revoke(state, args.name)
         audit.emit("fleet_probe_revoked", probe=args.name, quarantines_removed=withdrawn)
     elif args.fleet_action == "release":
-        removed = fleet.release(state, args.ip)
+        removed = coordinator_module().release(state, args.ip)
         audit.emit("fleet_quarantine_released", ip=args.ip, removed=removed)
     elif args.fleet_action == "refresh-reportedip":
-        with fleet.database(state) as db:
+        with coordinator_module().database(state) as db:
             db.execute("SELECT url FROM metadata").fetchone()
         refresh_fleet_feed(state, audit)
     return 0
 
 
 def fleet_arguments(commands):
-    command = commands.add_parser("fleet", help="coordinate private security probes")
-    command.add_argument("--version", action="version", version=f"MojaTinySec {fleet.VERSION}")
-    command.add_argument("--state", type=absolute, default=fleet.STATE, help="coordinator database")
+    summary = {"standalone": "requires --profile probe or coordinator", "probe": "enroll this probe",
+               "coordinator": "coordinate private security probes"}[common.PROFILE]
+    command = commands.add_parser("fleet", help=summary, description=summary)
+    command.add_argument("--version", action="version", version=f"MojaTinySec {common.VERSION}")
+    command.add_argument("--state", type=absolute, default=common.STATE, help="coordinator database")
     command.add_argument("--audit-config", type=absolute, help="private audit JSON (default: audit.json beside the database)")
     actions = command.add_subparsers(dest="fleet_action", required=True)
+    actions.add_parser("vote-keygen", help="create a private vote key and print its public key").add_argument(
+        "key_file", type=absolute)
+    join = actions.add_parser("join", help="enroll this probe in observation mode")
+    join.add_argument("--rule", action="append", default=[], help="name an existing rule allowed to produce fleet signals")
+    join.add_argument("--reportedip", action="store_true", help="consume the coordinator's public ReportedIP snapshot")
+    join.add_argument("--invite-file", type=absolute, help="read the invitation from a private file")
+    join.add_argument("--coordinator", help="check the invitation against this HTTPS origin before joining")
+    if common.PROFILE != "coordinator":
+        actions.add_parser("serve", help="requires --profile coordinator")
+        return
     audit_test_argument(actions)
     exporter = actions.add_parser("watchdog-export", help="export a redacted read-only Fleet view")
     exporter.add_argument("--output", type=absolute, required=True, help="output path in a private operator directory")
@@ -5310,8 +5346,6 @@ def fleet_arguments(commands):
     schedule.add_argument("--file", type=absolute, required=True, help="private file from watchdog-sign")
     actions.add_parser("watchdog-action-status", help="show the latest watchdog request and the probe's receipt")
     actions.add_parser("watchdog-withdraw", help="stop delivery of one queued watchdog request").add_argument("id")
-    actions.add_parser("vote-keygen", help="create a private vote key and print its public key").add_argument(
-        "key_file", type=absolute)
     initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
     initialize.add_argument("--url", default=os.environ.get("FLEET_PUBLIC_URL"),
                             help="public HTTPS URL using the certificate FQDN")
@@ -5343,11 +5377,6 @@ def fleet_arguments(commands):
     actions.add_parser("revoke", help="revoke a probe").add_argument("name")
     actions.add_parser("release", help="release a quarantined IP across the fleet").add_argument("ip")
     actions.add_parser("refresh-reportedip", help="download the public ReportedIP snapshot for fleet probes")
-    join = actions.add_parser("join", help="enroll this probe in observation mode")
-    join.add_argument("--rule", action="append", default=[], help="name an existing rule allowed to produce fleet signals")
-    join.add_argument("--reportedip", action="store_true", help="consume the coordinator's public ReportedIP snapshot")
-    join.add_argument("--invite-file", type=absolute, help="read the invitation from a private file")
-    join.add_argument("--coordinator", help="check the invitation against this HTTPS origin before joining")
 
 
 def http_guard_arguments(commands):
@@ -5663,7 +5692,8 @@ def tls_check_command(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", action="version", version=f"MojaTinySec {fleet.VERSION}")
+    parser.add_argument("--version", action="version", version=f"MojaTinySec {common.VERSION}")
+    parser.add_argument("--profile", action="version", version=common.PROFILE, help="show installed host profile")
     parser.add_argument("-c", "--config", default=str(CONFIG_PATH))
     commands = parser.add_subparsers(dest="command", required=True)
     fleet_arguments(commands)
@@ -5739,13 +5769,14 @@ def main():
     publications_cmd = commands.add_parser("publications", help="compare Docker mappings with the configured allowlist")
     publications_cmd.add_argument("--docker-socket", type=absolute, default=Path("/var/run/docker.sock"),
                                   help="local Docker Unix socket")
-    mcp_cmd = commands.add_parser("watchdog-mcp", help="serve a read-only Fleet exposure view over MCP stdio")
-    mcp_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by fleet watchdog-export")
-    mcp_cmd.add_argument("--egress-dir", type=absolute, help="optional read-only Inspector snapshots")
-    shadow_cmd = commands.add_parser("watchdog-shadow", help="review changed Fleet exposure evidence in Shadow")
-    shadow_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by Fleet")
-    shadow_cmd.add_argument("--state", type=absolute, required=True, help="private state file for review receipts")
-    shadow_cmd.add_argument("--model-socket", type=absolute, help="optional local model backend socket")
+    if common.PROFILE == "coordinator":
+        mcp_cmd = commands.add_parser("watchdog-mcp", help="serve a read-only Fleet exposure view over MCP stdio")
+        mcp_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by fleet watchdog-export")
+        mcp_cmd.add_argument("--egress-dir", type=absolute, help="optional read-only Inspector snapshots")
+        shadow_cmd = commands.add_parser("watchdog-shadow", help="review changed Fleet exposure evidence in Shadow")
+        shadow_cmd.add_argument("--view", type=absolute, required=True, help="redacted view produced by Fleet")
+        shadow_cmd.add_argument("--state", type=absolute, required=True, help="private state file for review receipts")
+        shadow_cmd.add_argument("--model-socket", type=absolute, help="optional local model backend socket")
     response_cmd = commands.add_parser("watchdog-preview", help="preview a named temporary response against local policy")
     response_cmd.add_argument("target", help="one target approved in watchdog_response")
     response_cmd.add_argument("--seconds", type=int, default=60, help="preview duration in seconds")
@@ -5771,13 +5802,14 @@ def main():
     sign_action.add_argument("--evidence", required=True, help="confirmed exposure reference from Shadow")
     sign_action.add_argument("--seconds", type=int, default=60, help="absolute lifetime from the time of signing")
     sign_action.add_argument("--output", type=absolute, required=True, help="new private file for the signed action")
-    auto_sign = commands.add_parser("watchdog-auto-sign", help="sign one hold within an explicit local standing grant")
-    auto_sign.add_argument("--view", type=absolute, required=True, help="redacted view produced by Fleet")
-    auto_sign.add_argument("--state", type=absolute, required=True, help="dedicated private autonomous signer state")
-    auto_sign.add_argument("--grants", type=absolute, required=True, help="operator-owned private grants JSON")
-    auto_sign.add_argument("--key", type=absolute, required=True, help="dedicated private action signer key")
-    auto_sign.add_argument("--output", type=absolute, required=True, help="local file for signed approvals only")
-    auto_sign.add_argument("--model-socket", type=absolute, help="optionally require a typed model recommendation")
+    if common.PROFILE == "coordinator":
+        auto_sign = commands.add_parser("watchdog-auto-sign", help="sign one hold within an explicit local standing grant")
+        auto_sign.add_argument("--view", type=absolute, required=True, help="redacted view produced by Fleet")
+        auto_sign.add_argument("--state", type=absolute, required=True, help="dedicated private autonomous signer state")
+        auto_sign.add_argument("--grants", type=absolute, required=True, help="operator-owned private grants JSON")
+        auto_sign.add_argument("--key", type=absolute, required=True, help="dedicated private action signer key")
+        auto_sign.add_argument("--output", type=absolute, required=True, help="local file for signed approvals only")
+        auto_sign.add_argument("--model-socket", type=absolute, help="optionally require a typed model recommendation")
     watchdog_cmd = commands.add_parser("watchdog", help="compare local exposure with an operator-approved baseline")
     watchdog_cmd.add_argument("--desired", type=absolute, default=CONFIG_PATH.with_name("watchdog.json"),
                              help="operator-approved desired exposure JSON")
@@ -5799,7 +5831,10 @@ def main():
             return mojatinysec_services.collect(sys.modules[__name__], args)
         if args.command == "tls-check":
             return tls_check_command(args)
+        if args.command in ("watchdog-mcp", "watchdog-shadow", "watchdog-auto-sign"):
+            require_profile("coordinator")
         if args.command == "fleet":
+            require_profile("probe" if args.fleet_action in ("join", "vote-keygen") else "coordinator")
             if args.fleet_action not in ("join", "vote-keygen", "watchdog-export", "watchdog-action-status"):
                 audit = fleet_audit(args)
             return fleet_command(args, audit)
@@ -5811,20 +5846,24 @@ def main():
         if args.command == "watchdog":
             return watchdog_report(args)
         if args.command == "watchdog-mcp":
-            return mcp.serve(args.view, sys.stdin.buffer, sys.stdout, fleet.VERSION, args.egress_dir)
+            import mojatinysec_mcp as mcp
+
+            return mcp.serve(args.view, sys.stdin.buffer, sys.stdout, common.VERSION, args.egress_dir)
         if args.command == "watchdog-shadow":
+            import mojatinysec_shadow as shadow
+
             print(json.dumps(shadow.assess(args.view, args.state, args.model_socket, int(time.time()))))
             return 0
         if args.command == "watchdog-keygen":
-            print(fleet.generate_vote_key(args.key_file))
+            print(common.generate_vote_key(args.key_file))
             return 0
         if args.command == "watchdog-auto-sign":
             return watchdog_auto_sign(args)
         if args.command == "watchdog-sign":
-            key = fleet.ed25519()[0].from_private_bytes(fleet.read_secret(args.key, limit=32))
-            request = watchdog_response.sign_hold(key, fleet.secrets.token_hex(16), args.probe, args.target,
+            key = common.ed25519()[0].from_private_bytes(common.read_secret(args.key, limit=32))
+            request = watchdog_response.sign_hold(key, secrets.token_hex(16), args.probe, args.target,
                                                  args.revision, args.evidence, int(time.time()), args.seconds)
-            with fleet.new_secret_output(args.output) as save:
+            with common.new_secret_output(args.output) as save:
                 save(json.dumps(request, separators=(",", ":")))
             print(request["id"])
             return 0
@@ -5833,7 +5872,7 @@ def main():
                 raise ValueError("watchdog response commands use the installed MojaTinySec service")
             request = {"action": args.command}
             if args.command in ("watchdog-hold", "watchdog-ban-ip"):
-                request.update(id=args.id or fleet.secrets.token_hex(16), target=args.target,
+                request.update(id=args.id or secrets.token_hex(16), target=args.target,
                                revision=args.revision, seconds=args.seconds)
                 if args.command == "watchdog-ban-ip":
                     request["source_ip"] = args.source_ip
@@ -5990,9 +6029,9 @@ def main():
         else:
             data = Data(config)
             if config.fleet_credentials and args.command == "check":
-                fleet.credentials(config.fleet_credentials)
+                probe_module().credentials(config.fleet_credentials)
                 if config.fleet_quorum is not None:
-                    fleet.QuorumProof(config.fleet_quorum)
+                    probe_module().QuorumProof(config.fleet_quorum)
             if args.command == "ruleset":
                 print(data.ruleset(config), end="")
             else:

@@ -317,7 +317,7 @@ class FeedStatusTests(unittest.TestCase):
             self.assertEqual(report["state"], "degraded")
             for name in ("fleet4", "fleet6", "fleetrep4", "fleetrep6"):
                 self.assertEqual(report["set_checks"][name], {"state": "unverified", "checked_at": None})
-            runtime.update_fleet(snapshot, sec.fleet.SYNC_INTERVAL)
+            runtime.update_fleet(snapshot, sec.common.SYNC_INTERVAL)
             self.assertEqual(sec.firewall_status()["state"], "active")
 
     def test_timed_prefix_set_verifies_coverage_and_expiry(self):

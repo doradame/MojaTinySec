@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 
 import mojatinysec as sec
 import mojatinysec_console as console
+import mojatinysec_coordinator as hub
 import mojatinysec_fleet as fleet
 import mojatinysec_inspector as client
 
@@ -109,19 +110,19 @@ class InspectorTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv("MOJAAGENT_DIR"), "set MOJAAGENT_DIR to the local MojaAgent checkout")
     def test_real_private_agent_with_mcp_and_dashboard(self):
         state = self.root / "fleet.sqlite"
-        password = fleet.initialize(state, self.origin, 2, 600, 900)
-        _, invite = fleet.decode_invite(fleet.create_invite(state, "demo", self.now))
+        password = hub.initialize(state, self.origin, 2, 600, 900)
+        _, invite = fleet.decode_invite(hub.create_invite(state, "demo", self.now))
         token = secrets.token_urlsafe(32)
-        fleet.redeem(state, invite, token, self.now)
+        hub.redeem(state, invite, token, self.now)
         summary = {"observed_at": self.now, "desired_revision": "a"*64, "state": "drift", "confirmed": 1,
                    "tracking_partial": False, "sources": {"host_ipv4": "complete", "host_ipv6": "complete",
                                                          "docker": "disabled"},
                    "findings": [{"finding": "unexpected", "current": True, "kind": "host", "protocol": "tcp",
                                  "port": 5173, "bind": "0.0.0.0"}]}
-        fleet.sync(state, token, {"mode": "observe", "signals": [], "applied": 0, "feed_version": None,
+        hub.sync(state, token, {"mode": "observe", "signals": [], "applied": 0, "feed_version": None,
                                   "watchdog": summary}, self.now)
         view = self.root / "view"
-        fleet.export_exposure_view(state, view)
+        hub.export_exposure_view(state, view)
         cfg = self.root / "agent.json"
         cfg.write_text(json.dumps({"socket": str(self.sock), "credential": str(self.key), "scope": "demo",
                                   "state": str(self.root / "cases"), "probes": ["demo"], "investigations": True,
@@ -134,7 +135,7 @@ class InspectorTests(unittest.TestCase):
         self.addCleanup(proc.wait, 6)
         self.addCleanup(proc.terminate)
         with patch.dict(os.environ, FLEET_INSPECTOR_SOCKET=str(self.sock), FLEET_INSPECTOR_CREDENTIAL=str(self.key)):
-            server = fleet.Coordinator(0, state, dashboard_auth="authelia", trusted_edge_peer=True)
+            server = hub.Coordinator(0, state, dashboard_auth="authelia", trusted_edge_peer=True)
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .025})
         thread.start()
         self.addCleanup(server.server_close)
@@ -206,7 +207,7 @@ class InspectorTests(unittest.TestCase):
                 time.sleep(.1)
             Path(os.environ["MTS_INSPECTOR_SCREEN"]).write_text(html)
         with patch.dict(os.environ, FLEET_INSPECTOR_SOCKET=str(self.sock), FLEET_INSPECTOR_CREDENTIAL=str(self.key)):
-            basic = fleet.Coordinator(0, state, dashboard_auth="basic")
+            basic = hub.Coordinator(0, state, dashboard_auth="basic")
         basic_thread = Thread(target=basic.serve_forever, kwargs={"poll_interval": .025})
         basic_thread.start()
         self.addCleanup(basic.server_close)

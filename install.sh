@@ -21,11 +21,18 @@ if ! command -v ip >/dev/null || ! command -v ss >/dev/null; then
     exit 1
 fi
 
+if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ "$1" != "--profile" ]; }; then
+    printf '%s\n' 'Usage: ./install.sh [--profile standalone|probe|coordinator]' >&2
+    exit 1
+fi
+plan=$(python3 -I examples/prepare-release --print-install-plan "$@")
 install -d -m 0755 /usr/local/sbin /etc/systemd/system
 install -d -m 0750 /etc/mojatinysec /usr/local/share/mojatinysec
 while IFS=' ' read -r mode source target || [ -n "$mode" ]; do
     install -T -m "$mode" -- "$source" "$target"
-done < examples/host-install.files
+done <<EOF
+$plan
+EOF
 if [ ! -e /etc/mojatinysec/config.json ]; then
     install -m 0640 examples/config.json /etc/mojatinysec/config.json
 fi

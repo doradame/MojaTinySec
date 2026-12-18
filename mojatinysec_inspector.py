@@ -13,8 +13,9 @@ from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qsl, urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from mojatinysec_common import read_secret
 from mojatinysec_console import Actions, clock, esc, pill
-from mojatinysec_fleet import NAME, read_secret
+from mojatinysec_fleet import NAME
 
 ID = re.compile(r"[0-9a-f]{24}")
 

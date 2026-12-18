@@ -1,5 +1,7 @@
 **
 !mojatinysec.py
+!mojatinysec_common.py
+!mojatinysec_coordinator.py
 !mojatinysec_fleet.py
 !mojatinysec_http.py
 !mojatinysec_engine.py

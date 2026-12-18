@@ -16,13 +16,32 @@ If the release channel publishes a full commit ID, pass it with `--commit` to re
 
 Validate the candidate using the existing deployment configuration. For Compose, use the bundle files in `$deployment/source` and the original project name, environment file, overrides and persistent mounts. Resolve deployment-specific relative paths to their original locations before starting Compose. Keep `release.json` with the deployment record and record the running coordinator build and image IDs after the upgrade. Retain the previous verified source or images with their matching configuration for rollback. [Upgrade an existing deployment](../.agents/skills/mojatinysec-install/references/upgrade.md)
 
+## Native host profiles
+
+Choose the smallest role that covers the requested work. Use `mojatinysec --profile` on the installed host. A source checkout and the Compose coordinator both contain the full module set.
+
+| Profile | Native files and behavior |
+| --- | --- |
+| `standalone` | Default on a new host. Local protections and diagnostics, including local service and TLS inventory. No Fleet transport, publication timer, HTTP server, console or Inspector client. An enabled Fleet configuration fails validation with an upgrade hint. |
+| `probe` | Adds Fleet enrollment, sync and the optional service report units. Joining still requires an invitation. |
+| `coordinator` | Includes both smaller profiles and adds the coordinator, native service unit, dashboard, Inspector client, MCP and Shadow tools. Private MojaAgent and the Egress extension are separate installations. |
+
+For a signed installation add `--profile probe` or `--profile coordinator` to **the install step only**. Omit the option for a new standalone host or a routine upgrade. In a development checkout the same options apply to `sudo ./install.sh`. Profiles select files. They never enroll a node, start a service or enable a timer. After a promotion, validate the actual policy and restart the affected service before using the added features.
+
+Automatic selection preserves existing stock components, including legacy full installations. A host that still has the old coordinator files reports `coordinator` even if it runs only the local service. Check the running units and configuration independently. The installer refuses a smaller profile when higher-role files exist. To reduce a legacy package, stage a clean installation with the intended profile and the backed-up local policy, feeds and overrides. Confirm local decisions and management access before retiring the old deployment. Do not remove individual modules on a live installation.
+
+Build fingerprints cover the runtime modules present in that profile. Compare builds within the same profile. For different roles compare the signed tag and commit, then check negotiated capabilities. The verifier checks the installed subset against a private copy of that subset, records required and excluded paths, and flags unexpected higher-role files. Failed promotions restore the previous stock files and receipt.
+
 ## Install a signed host release
+
+For the first upgrade to a profiled release, check the installed verifier's `--help` for `--profile`. If it is missing, follow [Upgrade from an older verifier](#upgrade-from-an-older-verifier) before installing.
 
 After validating the candidate, use `--install` on a host with a trusted verifier that supports this option. Pass the same expected tag and signers file used in preparation. Include `--commit "$commit"` when you have the full expected commit ID. The verifier fetches the tag again, checks the signature and prepares the source in a private directory owned by root before running the installer.
 
 ```sh
 sudo /usr/local/sbin/mojatinysec-prepare-release --install --tag "$release" --signers "$signers"
 sudo /usr/local/sbin/mojatinysec-prepare-release --verify-installed
+mojatinysec --profile  # on profiled releases
 mojatinysec --version
 ```
 
@@ -36,7 +55,7 @@ For an explicit rollback, select the previous trusted tag and commit and use the
 
 ### Upgrade from an older verifier
 
-If the trusted verifier can prepare a release but predates `--verify-installed`, prepare the candidate in a private directory from a root login shell. Use the verifier inside the verified source to install the candidate and create the file inventory record. Pass the same expected tag, signers file and full commit ID, when available, to both steps.
+If the trusted verifier can prepare a release but lacks the candidate's file inventory or profile support, prepare the candidate in a private directory from a root login shell. Use the verifier inside the verified source to install the candidate and create the file inventory record. Pass the same expected tag, signers file and full commit ID, when available, to both steps.
 
 ```sh
 (

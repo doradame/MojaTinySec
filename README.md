@@ -17,7 +17,18 @@ You need Python 3.10 or newer, nftables, systemd, and administrative access to t
 ```sh
 sudo apt install python3 nftables iproute2
 sudo ./install.sh
+mojatinysec --profile
 ```
+
+On a fresh VPS this installs **standalone**. Log monitoring, port policies, country filtering, local reputation feeds, Graylog, Watchdog, Pulse and local service checks work without Fleet. The installer leaves services and timers stopped on a new host.
+
+| What you need | Development checkout |
+| --- | --- |
+| Protect one VPS independently | `sudo ./install.sh` |
+| Connect that VPS to Fleet Guard | `sudo ./install.sh --profile probe`, then [enroll](docs/fleet.md#enroll-one-probe) |
+| Run a native Fleet Guard server | `sudo ./install.sh --profile coordinator`, then [configure Fleet](docs/fleet.md) |
+
+Use the [signed installation procedure](docs/releases.md#native-host-profiles) for a release. Upgrades keep existing components. Older all-in-one installations retain the full package. The Compose coordinator already includes its server modules.
 
 1. Set up a dedicated access log using the [proxy integration guide](docs/logging.md).
 2. Run `mojatinysec setup` to see local listeners and Docker port mappings, select ports and interfaces, and add access logs. You can also edit `/etc/mojatinysec/config.json` directly. For a Docker mapping such as `8443:443`, configure `8443`.

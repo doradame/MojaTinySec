@@ -2,6 +2,8 @@
 
 import json
 import os
+import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,7 +59,7 @@ def probe(work, enabled):
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     env.pop("NOTIFY_SOCKET", None)
     with events.open("wb") as stream:
-        task = subprocess.Popen([sys.executable, "mojatinysec.py", "-c", str(work / "config"), "run"],
+        task = subprocess.Popen([sys.executable, "-E", "-s", "-B", str(work / "mojatinysec"), "-c", str(work / "config"), "run"],
                                 env=env, stdout=stream)
 
     def wait_for(event):
@@ -100,18 +102,26 @@ def probe(work, enabled):
 
 
 def main():
-    files = Path("examples/host-install.files").read_text().splitlines()
-    results = {"package": {"installed_bytes": sum(Path(row.split()[1]).stat().st_size for row in files)}}
+    helper = runpy.run_path("examples/prepare-release")
+    packages = {}
+    for profile in helper["PROFILES"]:
+        _, selected, _ = helper["host_plan"](Path.cwd(), profile, inspect_host=False)
+        packages[profile] = {Path(dest).name: Path(src) for dest, (_, src) in selected.items()}
+    sizes = {name: sum(p.stat().st_size for p in files.values()) for name, files in packages.items()}
+    results = {"package": {"installed_bytes": sizes["standalone"]},
+               "fleet_probe": {"installed_bytes": sizes["probe"]}}
     for workloads in (False, True):
         results["collector_workloads" if workloads else "collector"] = collector(["lo"], workloads)
     with tempfile.TemporaryDirectory() as folder:
+        for dest, path in packages["standalone"].items():
+            shutil.copyfile(path, Path(folder) / dest)
         for enabled in (False, True):
             results["probe_on" if enabled else "probe_off"] = probe(Path(folder), enabled)
     failed = [f"{name}.{key}" for name, result in results.items() for key, value in result.items()
               if value >= CEILINGS[key]]
     headroom = CEILINGS["installed_bytes"] - results["package"]["installed_bytes"]
     print(json.dumps({"results": results, "ceilings": CEILINGS,
-                      "package_headroom_bytes": headroom, "failed": failed}, indent=2))
+                      "profile_bytes": sizes, "package_headroom_bytes": headroom, "failed": failed}, indent=2))
     if failed:
         raise SystemExit(1)
 

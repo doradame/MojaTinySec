@@ -76,12 +76,12 @@ The [CI workflow](../.github/workflows/footprint.yml) checks pull requests, main
 | Scope | Ceiling |
 | --- | --- |
 | Pulse collector with and without workload attribution | 0.1% of one core, 2 MiB peak traced Python allocations, 100 KiB of process storage writes during the benchmark |
-| Installed file inventory | 600 KiB of source and shipped files |
+| Standalone and Fleet probe file inventories | 600 KiB each, including source, units, examples and licenses. The benchmark reports the separate coordinator size. |
 | Single observe process, with and without Pulse | 64 MiB peak RSS, 1% of one core idle, 20% at 1,000 Caddy lines/s |
 
 The collector test accelerates 32 samples for allocation tracing and 64 for CPU time projected onto a 30-second interval. The storage counter comes from Linux process I/O accounting. Pulse keeps no local history file. Audit storage, Fleet SQLite writes, Python caches, dependencies and kernel memory are separate costs.
 
-The service test runs two short observe sessions with a temporary access log, two rules and a final matching request to verify consumption. Five-second CPU windows have limited resolution. The result excludes feeds, Fleet TLS, enforcement, isolation and the exposure timer. Use a longer representative pilot to size a production deployment.
+The service test stages only the standalone files from the install manifest and runs two short observe sessions with a temporary access log, two rules and a final matching request to verify consumption. Five-second CPU windows have limited resolution. The result excludes feeds, Fleet TLS, enforcement, isolation and the exposure timer. Use a longer representative pilot to size a production deployment.
 
 ### Example development run
 

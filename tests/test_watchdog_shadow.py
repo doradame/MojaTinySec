@@ -119,7 +119,7 @@ class ShadowTests(unittest.TestCase):
     def test_autonomous_signer_only_emits_a_signed_bounded_standing_grant_once(self):
         grants_path = self.directory / "grants.json"
         key_path = self.directory / "signer"
-        public = sec.fleet.generate_vote_key(key_path)
+        public = sec.common.generate_vote_key(key_path)
         approval_path = self.directory / "approval.json"
         grants = [{"probe": "pilot", "target": "development", "revision": "b" * 64,
                    "desired_revision": "a" * 64, "seconds": 60,

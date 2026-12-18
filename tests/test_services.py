@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import mojatinysec as sec
 import mojatinysec_console as console
+import mojatinysec_coordinator as hub
 import mojatinysec_fleet as fleet
 import mojatinysec_services as services
 import mojatinysec_watchdog as watch
@@ -37,10 +38,10 @@ class ServiceReports(unittest.TestCase):
         self.status = {"state": "active", "counters": [], "table_present": True}
         self.sync = {"mode": "enforce", "signals": [], "applied": 0, "feed_version": None}
         self.db = self.root / "fleet"
-        fleet.initialize(self.db, "https://fleet.example.org", 2, 600, 900)
-        _, invite = fleet.decode_invite(fleet.create_invite(self.db, "demo", self.now))
+        hub.initialize(self.db, "https://fleet.example.org", 2, 600, 900)
+        _, invite = fleet.decode_invite(hub.create_invite(self.db, "demo", self.now))
         self.token = secrets.token_urlsafe(32)
-        fleet.redeem(self.db, invite, self.token, self.now)
+        hub.redeem(self.db, invite, self.token, self.now)
 
     def report(self):
         (self.root / "active.json").write_text(json.dumps(self.active))
@@ -68,22 +69,22 @@ class ServiceReports(unittest.TestCase):
         self.assertEqual(rows[443][-1], ["reportedip", "fleet", "local_bans"])
         self.assertEqual(rows[22][-2:], ["outside", []])
         reply = {}
-        fleet.sync(self.db, self.token, {**self.sync, "services": report}, self.now, optional_reply=reply)
+        hub.sync(self.db, self.token, {**self.sync, "services": report}, self.now, optional_reply=reply)
         self.assertEqual(reply["services_ack"], fleet.signal_receipt(report))
-        data = fleet.dashboard_data(self.db, self.now, probe="demo")
+        data = hub.dashboard_data(self.db, self.now, probe="demo")
         self.assertEqual(data["leases"], [])
         self.assertEqual(data["signals"], [])
         self.assertNotIn("services", console.export(data, self.now))
-        self.assertNotIn("services", fleet.exposure_view(self.db, self.now)["probes"][0])
+        self.assertNotIn("services", hub.exposure_view(self.db, self.now)["probes"][0])
         html = console.render(data, self.now, lang="it", view="services")
         for value in ("192.0.2.1", "2001:db8::1", "[::]:993/tcp", "443/tcp → 8443", "Fuori ambito",
                       "P-256", "X25519MLKEM768", "TLS_AES_256_GCM_SHA384", "Classico", "Ibrido",
                       "Verifica fallita", "Paesi ammessi"):
             self.assertIn(value, html)
         self.assertIn("Stale", console.render(data, self.now + 901, view="services"))
-        self.assertEqual(fleet.dashboard_data(self.db, self.now, probe="other")["services"], [])
-        fleet.revoke(self.db, "demo", self.now)
-        with fleet.database(self.db) as db:
+        self.assertEqual(hub.dashboard_data(self.db, self.now, probe="other")["services"], [])
+        hub.revoke(self.db, "demo", self.now)
+        with hub.database(self.db) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM service_reports").fetchone()[0], 0)
 
     def test_policy_drift_and_destination_limits(self):
@@ -128,10 +129,10 @@ class ServiceReports(unittest.TestCase):
                     {"tls": [dict(report["tls"][0], host="<script>")]}, {"tls": [None]},
                     {"bindings": [[]]}, {"addresses": ["private/path"]}, {"secret": "unsafe"}):
             with self.assertRaises(ValueError):
-                fleet.sync(self.db, self.token, {**self.sync, "services": report | bad}, self.now)
-        fleet.sync(self.db, self.token, {**self.sync, "services": report}, self.now)
-        fleet.sync(self.db, self.token, self.sync, self.now + 90000)
-        self.assertEqual(fleet.dashboard_data(self.db, self.now + 90000)["services"], [])
+                hub.sync(self.db, self.token, {**self.sync, "services": report | bad}, self.now)
+        hub.sync(self.db, self.token, {**self.sync, "services": report}, self.now)
+        hub.sync(self.db, self.token, self.sync, self.now + 90000)
+        self.assertEqual(hub.dashboard_data(self.db, self.now + 90000)["services"], [])
 
     def test_local_limits(self):
         self.listeners = {watch.endpoint("host", "tcp", i, "::") for i in range(1, 150)}

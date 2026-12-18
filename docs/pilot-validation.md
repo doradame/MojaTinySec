@@ -152,10 +152,12 @@ The soak starts a single observe-mode process with Pulse and a synthetic Caddy l
 | Probe alone in that soak | 2.247% of one core, 51,128 KiB peak RSS, zero storage write bytes charged to the probe by Linux |
 | Core manifest at `9dd7ed4` and `6beef25` | 609,424 bytes, 4,976 bytes left below the existing 614,400-byte ceiling |
 | Core manifest at `046b124` | 613,246 bytes, 1,154 bytes left. The Inspector client added 3,822 bytes. |
+| Native profiles after the split | 429,281 bytes standalone, 472,927 bytes probe, 621,082 bytes coordinator. Both probe profiles remain below 614,400 bytes. |
+| Standalone smoke on Python 3.13 | 45,460 KiB peak RSS with Pulse, 1.98% of one core at 1,000 synthetic lines/s |
 | Short smoke at `9dd7ed4` | Peak RSS 51,164 KiB with Pulse, loaded CPU 2.285% of one core. All budget checks passed |
 | Loopback HTTPS at `9dd7ed4` | 13 syncs, 35,224 unique bytes and 3,468 retried bytes, p95 138.31 ms. The repeated receipt had no duplicate effect |
 
-The marker verifies progress. It cannot establish that every benign line was processed. Process accounting excludes the generator, journald, external log storage, the optional observer, Fleet and kernel packet costs. The host manifest includes shared native coordinator components used in release verification and build identification. Keep the existing size check until a separately verifiable profile has an upgrade path. The six-minute sample cannot establish long-term memory stability. On a pilot record per-service CPU, peak RSS, free disk, write rate, sync lag, queue depth, missed attributions and coverage during normal and exceptional workflows.
+The marker verifies progress. It cannot establish that every benign line was processed. Process accounting excludes the generator, journald, external log storage, the optional observer, Fleet and kernel packet costs. The smoke benchmark stages the standalone inventory and measures the file budget separately for each probe profile. The native coordinator has a separate reported size. The six-minute sample cannot establish long-term memory stability. On a pilot record per-service CPU, peak RSS, free disk, write rate, sync lag, queue depth, missed attributions and coverage during normal and exceptional workflows.
 
 ## Study and gateway checks
 

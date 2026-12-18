@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 import mojatinysec_console as console
+import mojatinysec_coordinator as hub
 import mojatinysec_fleet as fleet
 
 
@@ -28,7 +29,7 @@ class ConsoleTests(unittest.TestCase):
             with patch.object(watch.time, "monotonic_ns", return_value=elapsed*watch.SECOND_NS):
                 watch.record(self.path.parent / "state", desired, seen, report, snapshot=snapshot)
         summary = watch.read_summary(snapshot)
-        fleet.sync(self.path, self.nodes["alpha"], {"mode": "observe", "signals": [], "applied": 0,
+        hub.sync(self.path, self.nodes["alpha"], {"mode": "observe", "signals": [], "applied": 0,
                                                    "feed_version": None, "watchdog": summary}, self.now)
         self.serve()
         for lang, count in (("en", "25 confirmed · 24 shown"), ("it", "25 confermati · 24 visibili")):
@@ -36,7 +37,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn(count, html)
             self.assertIn("tcp/5173", html)
-        view = fleet.exposure_view(self.path, self.now)
+        view = hub.exposure_view(self.path, self.now)
         alpha = next(p for p in view["probes"] if p["probe"] == "alpha")
         self.assertEqual(alpha["summary"]["findings"][0]["port"], 5173)
 
@@ -51,23 +52,23 @@ class ConsoleTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "db"
         self.origin = "https://fleet.example.org:8443"
-        self.password = fleet.initialize(self.path, self.origin, 2, 600, 900)
+        self.password = hub.initialize(self.path, self.origin, 2, 600, 900)
         self.now = int(time.time())
         self.ip = "8.8.8.8"
         self.audit = Mock()
         self.nodes = {}
         for name in ("alpha", "beta"):
-            _, invite = fleet.decode_invite(fleet.create_invite(self.path, name, self.now))
+            _, invite = fleet.decode_invite(hub.create_invite(self.path, name, self.now))
             token = secrets.token_urlsafe(32)
             self.nodes[name] = token
-            fleet.redeem(self.path, invite, token, self.now)
+            hub.redeem(self.path, invite, token, self.now)
             event = {"ip": self.ip, "rule": "scanner", "stamp": self.now}
-            fleet.sync(self.path, token, {"mode": "observe", "signals": [event], "feed_version": None,
+            hub.sync(self.path, token, {"mode": "observe", "signals": [event], "feed_version": None,
                                           "applied": 0}, self.now)
 
     def serve(self, operators="alice,bob"):
         with patch.dict(os.environ, FLEET_DASHBOARD_OPERATORS=operators):
-            self.server = fleet.Coordinator(0, self.path, dashboard_auth="authelia", trusted_edge_peer=True, emit=self.audit)
+            self.server = hub.Coordinator(0, self.path, dashboard_auth="authelia", trusted_edge_peer=True, emit=self.audit)
         thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": .025})
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -133,28 +134,28 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(self.request("/?" + key)[0], 404)
 
     def test_filters_before_cap_and_exact_witness_pairs(self):
-        with fleet.database(self.path) as db:
+        with hub.database(self.path) as db:
             db.executemany("INSERT INTO local_ban_history (seen,probe,ip,source,rule) VALUES (?,?,?,?,?)",
                            [(self.now - i, "alpha", "1.1.1.1", "edge", "other") for i in range(120)])
             db.execute("INSERT INTO local_ban_history (seen,probe,ip,source,rule) VALUES (?,?,?,?,?)",
                        (self.now - 200, "beta", self.ip, "nginx", "scanner"))
             db.execute("UPDATE leases SET evidence=?", (json.dumps([{"probe": "alpha", "rule": "one"},
                                                                     {"probe": "beta", "rule": "two"}]),))
-        all_data = fleet.dashboard_data(self.path, self.now)
+        all_data = hub.dashboard_data(self.path, self.now)
         self.assertIn("local_bans", all_data["capped"])
         self.assertEqual(len(all_data["local_bans"]), 100)
-        one = fleet.dashboard_data(self.path, self.now, probe="beta", ip=self.ip, rule="scanner")
+        one = hub.dashboard_data(self.path, self.now, probe="beta", ip=self.ip, rule="scanner")
         self.assertEqual(len(one["local_bans"]), 1)
         self.assertEqual(one["total"], 0)
-        self.assertEqual(fleet.dashboard_data(self.path, self.now, probe="alpha", rule="two")["total"], 0)
-        self.assertEqual(fleet.dashboard_data(self.path, self.now, probe="beta", rule="two")["total"], 1)
+        self.assertEqual(hub.dashboard_data(self.path, self.now, probe="alpha", rule="two")["total"], 0)
+        self.assertEqual(hub.dashboard_data(self.path, self.now, probe="beta", rule="two")["total"], 1)
 
     def test_writes_disabled_by_default_and_for_basic(self):
         with patch.dict(os.environ, FLEET_DASHBOARD_OPERATORS="alice"):
             with self.assertRaises(ValueError):
-                fleet.Coordinator(0, self.path)
+                hub.Coordinator(0, self.path)
             with self.assertRaises(ValueError):
-                fleet.Coordinator(0, self.path, dashboard_auth="authelia")
+                hub.Coordinator(0, self.path, dashboard_auth="authelia")
         self.serve("")
         self.assertNotIn("/admin/action", self.request()[1])
         self.assertEqual(self.post({})[0], 404)
@@ -175,11 +176,11 @@ class ConsoleTests(unittest.TestCase):
         status, page = self.post(form)
         self.assertEqual(status, 200)
         self.assertIn("blocchi locali", page)
-        self.assertEqual(fleet.dashboard_data(self.path, self.now)["total"], 1)
+        self.assertEqual(hub.dashboard_data(self.path, self.now)["total"], 1)
         confirm = self.extract(page, "release")
         self.assertEqual(self.post(confirm)[0], 200)
         self.assertEqual(self.post(confirm)[0], 403)
-        self.assertEqual(fleet.dashboard_data(self.path, self.now)["total"], 0)
+        self.assertEqual(hub.dashboard_data(self.path, self.now)["total"], 0)
         self.audit.assert_any_call("fleet_quarantine_released", actor="alice", ip=self.ip, removed=True)
 
     def test_changed_lease_and_reenrollment_reject_old_confirmations(self):
@@ -187,12 +188,12 @@ class ConsoleTests(unittest.TestCase):
         page = self.request()[1]
         release = self.extract(self.post(self.extract(page, "release"))[1], "release")
         pause = self.extract(self.post(self.extract(page, "pause"))[1], "pause")
-        with fleet.database(self.path) as db:
+        with hub.database(self.path) as db:
             db.execute("UPDATE leases SET created=created+1")
             db.execute("UPDATE probes SET joined=joined+1")
         self.assertEqual(self.post(release)[0], 403)
         self.assertEqual(self.post(pause)[0], 403)
-        self.assertEqual(fleet.dashboard_data(self.path, self.now)["total"], 1)
+        self.assertEqual(hub.dashboard_data(self.path, self.now)["total"], 1)
 
     def test_pause_must_match_reviewed_quarantines_even_if_count_is_unchanged(self):
         self.serve()
@@ -200,16 +201,16 @@ class ConsoleTests(unittest.TestCase):
         status, page = self.post(form)
         self.assertEqual(status, 200)
         self.assertIn("Quarantene interessate · 1", page)
-        with fleet.database(self.path) as db:
+        with hub.database(self.path) as db:
             db.execute("UPDATE leases SET ip='1.1.1.1'")
         self.assertEqual(self.post(self.extract(page, "pause"))[0], 403)
-        data = fleet.dashboard_data(self.path, self.now)
+        data = hub.dashboard_data(self.path, self.now)
         self.assertTrue(data["probes"][0]["can_vote"])
         self.assertEqual(data["total"], 1)
         self.assertEqual(len(data["signals"]), 2)
 
     def test_visible_source_coverage_and_partial_tracking(self):
-        data = fleet.dashboard_data(self.path, self.now, probe="alpha")
+        data = hub.dashboard_data(self.path, self.now, probe="alpha")
         sources = {"host_ipv4": "complete", "host_ipv6": "complete", "docker": "disabled"}
         report = {"sources": sources, "state": "matches", "confirmed": 0, "findings": [], "tracking_partial": False,
                       "desired_revision": "0"*64, "observed_at": self.now}
@@ -246,7 +247,7 @@ class ConsoleTests(unittest.TestCase):
             status, confirm = self.post(review)
             self.assertEqual(status, 200)
             self.assertEqual(self.post(self.extract(confirm, action))[0], 200)
-            data = fleet.dashboard_data(self.path, self.now)
+            data = hub.dashboard_data(self.path, self.now)
             self.assertEqual(data["total"], 0)
             self.assertEqual(bool(data["probes"][0]["can_vote"]), action == "resume")
             self.audit.assert_any_call("fleet_vote_permission_changed", actor="alice", probe="alpha",

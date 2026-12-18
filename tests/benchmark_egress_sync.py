@@ -14,6 +14,7 @@ from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import mojatinysec_coordinator as hub
 import mojatinysec_fleet as fleet
 from mojatinysec_egress import wire
 
@@ -26,10 +27,10 @@ def replay(root):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     now = int(time.time())
-    fleet.initialize(state, "https://fleet.test:8443", 2, 600, 900)
-    _, invite = fleet.decode_invite(fleet.create_invite(state, "demo", now))
+    hub.initialize(state, "https://fleet.test:8443", 2, 600, 900)
+    _, invite = fleet.decode_invite(hub.create_invite(state, "demo", now))
     token = secrets.token_urlsafe(32)
-    fleet.redeem(state, invite, token, now)
+    hub.redeem(state, invite, token, now)
     # Pin this isolated HTTPS worker to the loopback test server. Keep certificate validation enabled.
     worker = ("import socket\nresolve = socket.getaddrinfo\n"
               "socket.getaddrinfo = lambda host,*a,**kw: resolve('127.0.0.1',*a,**kw)\n" + fleet.HTTPS_REQUEST_WORKER)
@@ -48,7 +49,7 @@ def replay(root):
     audit = SimpleNamespace(emit=lambda *a, **kw: None)
     with (patch.dict(os.environ, env, clear=True), patch.object(fleet, "HTTPS_REQUEST_WORKER", worker),
           patch.object(wire, "read", lambda stamp: read(stamp, queue)),
-          fleet.Coordinator(0, state, tls=tls, emit=audit.emit) as server):
+          hub.Coordinator(0, state, tls=tls, emit=audit.emit) as server):
         task = Thread(target=server.serve_forever, kwargs={"poll_interval": .025})
         task.start()
         try:

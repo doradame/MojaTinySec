@@ -324,7 +324,8 @@ def smoke(images, work):
 import json
 import time
 
-from mojatinysec_fleet import STATE, dashboard_data
+from mojatinysec_common import STATE
+from mojatinysec_coordinator import dashboard_data
 
 print(json.dumps(dashboard_data(STATE, int(time.time()))["probes"]))
 """, capture=True)

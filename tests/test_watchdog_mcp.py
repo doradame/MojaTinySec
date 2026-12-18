@@ -1,5 +1,6 @@
 import io
 import json
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import mojatinysec as sec
+import mojatinysec_coordinator as hub
 import mojatinysec_fleet as fleet
 import mojatinysec_mcp as mcp
 
@@ -27,14 +29,14 @@ class WatchdogMCPTests(unittest.TestCase):
 
     def test_external_stdio_only_exposes_typed_reads(self):
         state = self.directory / "fleet.sqlite"
-        _ = fleet.initialize(state, "https://fleet.example.test", 2, 60, 120)
-        inv = fleet.create_invite(state, "pilot", self.now - 10)
+        _ = hub.initialize(state, "https://fleet.example.test", 2, 60, 120)
+        inv = hub.create_invite(state, "pilot", self.now - 10)
         _, invite = fleet.decode_invite(inv)
-        token = fleet.secrets.token_urlsafe(32)
-        fleet.redeem(state, invite, token, self.now - 9)
+        token = secrets.token_urlsafe(32)
+        hub.redeem(state, invite, token, self.now - 9)
         policy = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None, "watchdog": self.snapshot}
-        fleet.sync(state, token, policy, self.now)
-        fleet.export_exposure_view(state, self.view)
+        hub.sync(state, token, policy, self.now)
+        hub.export_exposure_view(state, self.view)
         contents = self.view.read_text()
         self.assertNotIn(token, contents)
         self.assertNotIn(fleet.hash_token(token), contents)
@@ -68,7 +70,7 @@ class WatchdogMCPTests(unittest.TestCase):
         self.view.write_text('{"keep":"policy"}')
         self.view.chmod(0o640)
         with self.assertRaisesRegex(ValueError, "exposure view"):
-            fleet.export_exposure_view(self.directory / "fleet.sqlite", self.view)
+            hub.export_exposure_view(self.directory / "fleet.sqlite", self.view)
         self.assertEqual(self.view.read_text(), '{"keep":"policy"}')
 
     def test_mcp_rejects_an_oversize_frame_without_dispatch(self):
