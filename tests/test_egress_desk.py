@@ -148,6 +148,62 @@ class EgressDeskTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM study_cycles").fetchone()[0], 0)
         self.assertEqual(self.fetch(form=old)[0], 403)
 
+    def test_process_filter_directional_map_and_current_resolver(self):
+        batch = self.sample(self.now-50)
+        batch.update(v=2, incoming={"CA": 9})
+        batch["rows"][0].append("codex")
+        batch["rows"][1][1] = "b"*16
+        for _ in range(2):
+            self.assertTrue(self.store.accept("demo", batch, self.now))
+        self.desk.resolver.matches = {"192.0.2.1": [("example.org", self.now-40), ("old.example.org", self.now-700)]}
+        with patch.dict(os.environ, FLEET_EGRESS_COUNTRIES='{"demo":"FR"}'):
+            status, page = self.fetch(self.url+"&process=codex")
+            self.assertEqual(status, 200)
+            self.assertIn("codex", page)
+            self.assertIn("example.org", page)
+            self.assertNotIn("old.example.org", page)
+            self.assertIn("Canada → Francia · 9", page)
+            self.assertIn("Francia → Italia · 2", page)
+            self.assertEqual(page.count('class="flow-route"'), 2)
+            self.assertNotIn("198.51.100.3", page)
+            self.assertNotIn("example.org", self.fetch(actor="other")[1])
+            self.assertEqual(self.fetch(self.url+"&process=%2Fetc")[0], 404)
+
+    def test_scoped_peer_blocks_sync_retry_expiry_and_release(self):
+        from mojatinysec_egress import blocks
+
+        def poll(receipt, token):
+            conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+            try:
+                conn.request("POST", "/v1/sync", json.dumps({"peer_blocks": receipt}),
+                             {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                conn.close()
+
+        self.desk.block_admins = {"alice"}
+        self.assertNotIn('value="block"', self.fetch()[1])
+        self.assertEqual(poll("", secrets.token_urlsafe(32))[0], 403)
+        self.assertEqual(poll("", self.credential)[1]["rules"], [])
+        self.assertNotIn('value="block"', self.fetch(actor="bob")[1])
+        form = dict(self.form(self.fetch()[1], "block"), direction="out", peer="IT",
+                    duration="900", reason="test", confirm="yes")
+        self.assertEqual(self.fetch(form=form, actor="bob")[0], 403)
+        self.assertEqual(self.fetch(form=dict(form, peer="0.0.0.0/0"))[0], 403)
+        for _ in range(2):
+            self.assertEqual(self.fetch(form=form)[0], 303)
+        rules = poll("", self.credential)[1]["rules"]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0][1:3], ["out", "IT"])
+        with self.store.db(write=False) as db:
+            self.assertFalse(blocks.active(db, "demo", rules[0][3]))
+        poll(wire.digest(rules), self.credential)
+        page = self.fetch()[1]
+        self.assertIn("Confermato dalla sonda", page)
+        self.assertEqual(self.fetch(form=self.form(page, "unblock"))[0], 303)
+        self.assertEqual(poll("", self.credential)[1]["rules"], [])
+
     def test_real_sync_egress_ack_is_independent_of_ingress(self):
         def sync(batch, token):
             conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)

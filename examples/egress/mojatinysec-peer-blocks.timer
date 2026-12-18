@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh explicitly authorized Fleet peer blocks
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

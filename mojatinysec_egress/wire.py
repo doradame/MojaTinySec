@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Bounded version 1 transport. All timestamps are UTC seconds."""
+"""Bounded version 1 and 2 transport. All timestamps are UTC seconds."""
 
 import hashlib
 import ipaddress
@@ -17,6 +17,7 @@ MAX_PARTS = 8
 MAX_FILES = 360
 MAX_AGE = 86400
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,62}")
+PROCESS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,30}")
 ID = re.compile(r"[0-9a-f]{24}")
 ACTIVITY = {"tcp4", "tcp6", "udp4", "udp6"}
 METRICS = ACTIVITY | {"lost", "ambiguous", "excluded", "evicted", "partial", "unattributed", "records"}
@@ -36,8 +37,9 @@ def number(n, lo, hi):
 
 
 def validate(batch, now):
-    if (not isinstance(batch, dict) or set(batch) != {"v", "window", "start", "end", "part", "parts", "quality", "rows"}
-            or not number(batch["v"], 1, 1) or not isinstance(batch["window"], str) or not ID.fullmatch(batch["window"])
+    fields = {"v", "window", "start", "end", "part", "parts", "quality", "rows"}
+    if (not isinstance(batch, dict) or set(batch) not in (fields, fields | {"incoming"})
+            or not number(batch["v"], 1, 2) or not isinstance(batch["window"], str) or not ID.fullmatch(batch["window"])
             or not number(batch["end"], now - MAX_AGE, now + 30)
             or not number(batch["start"], batch["end"]-120, batch["end"])
             or not number(batch["parts"], 1, MAX_PARTS) or not number(batch["part"], 0, batch["parts"]-1)
@@ -49,11 +51,20 @@ def validate(batch, now):
             or batch["parts"] != max(1, (q["records"] + MAX_ROWS-1)//MAX_ROWS)
             or len(batch["rows"]) != min(MAX_ROWS, q["records"] - batch["part"]*MAX_ROWS)):
         raise ValueError("invalid egress coverage")
+    if "incoming" in batch:
+        incoming = batch["incoming"]
+        if (batch["v"] != 2 or batch["part"] or not isinstance(incoming, dict) or len(incoming) > 25
+                or any(not isinstance(code, str) or not re.fullmatch("[A-Z]{2}|-", code)
+                       or not number(value, 1, 2**31-1) for code, value in incoming.items())):
+            raise ValueError("invalid ingress counts")
     keys = set()
+    widths = (10, 11) if batch["v"] == 2 else (10,)
     for r in batch["rows"]:
-        if not isinstance(r, list) or len(r) != 10 or any(not isinstance(r[k], str) for k in (0, 1, 2, 3, 4, 6)):
+        if not isinstance(r, list) or len(r) not in widths or any(not isinstance(r[k], str) for k in (0, 1, 2, 3, 4, 6)):
             raise ValueError("invalid egress row")
-        name, instance, method, proto, ip, port, zone, first, last, count = r
+        name, instance, method, proto, ip, port, zone, first, last, count = r[:10]
+        if len(r) == 11 and (method == "unknown" or not isinstance(r[10], str) or not PROCESS.fullmatch(r[10])):
+            raise ValueError("invalid executable name")
         if (not NAME.fullmatch(name) or not re.fullmatch(r"[a-f0-9]{16}|-", instance)
                 or method not in ("unit", "container", "unknown") or (name == "unknown") != (method == "unknown")
                 or (instance == "-") != (method == "unknown") or proto not in ("tcp", "udp")
@@ -194,6 +205,13 @@ def read(now, folder=OUTBOX):
 def split(rows, start, end, quality):
     parts = max(1, (len(rows)+MAX_ROWS-1)//MAX_ROWS)
     window = secrets.token_hex(12)
-    return [{"v": 1, "window": window, "start": start, "end": end, "part": i, "parts": parts,
+    version = 2 if any(len(row) > 10 for row in rows) else 1
+    return [{"v": version, "window": window, "start": start, "end": end, "part": i, "parts": parts,
              "quality": {**dict.fromkeys(METRICS, 0), **quality, "records": len(rows)},
              "rows": rows[i*MAX_ROWS:(i+1)*MAX_ROWS]} for i in range(parts)]
+
+
+def legacy(batch):
+    # Extended instances already distinguish executables, even across a downgrade.
+    return {k: v for k, v in batch.items() if k != "incoming"} | {
+        "v": 1, "rows": [r[:10] for r in batch["rows"]]}

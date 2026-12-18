@@ -6,6 +6,7 @@ import errno
 import ipaddress
 import json
 import os
+import re
 import secrets
 import select
 import socket
@@ -72,14 +73,48 @@ def events(data):
             yield proto, src, sport, dest, port
 
 
+class Incoming:
+    """Only country totals leave this process. Never put source IPs in the queue."""
+
+    def __init__(self, reader, corporate, errors=(OSError, ValueError, AttributeError)):
+        self.reader = reader
+        self.errors = errors
+        self.corporate = corporate
+        self.counts = Counter()
+
+    def observe(self, ip):
+        if zone(ip, self.corporate) != "internet":
+            return
+        try:
+            row = self.reader.get(ip) or {}
+            code = row.get("country_code") or row.get("country", {}).get("iso_code")
+        except self.errors:
+            code = None
+        self.counts[code if isinstance(code, str) and re.fullmatch("[A-Z]{2}", code) else "-"] += 1
+
+    def attach(self, batch):
+        batch["v"] = 2
+        totals = dict(self.counts.most_common(24))
+        remainder = self.counts.total() - sum(totals.values())
+        if remainder:
+            totals["-"] = totals.get("-", 0) + remainder
+        batch["incoming"] = totals
+        while len(wire.encode(batch)) > wire.MAX_BYTES and len(totals) > 1:
+            smallest = min((k for k in totals if k != "-"), key=totals.get)
+            totals["-"] = totals.get("-", 0) + totals.pop(smallest)
+        self.counts.clear()
+
+
 class Window:
     def __init__(self, start, corporate, limit=LIMIT):
         self.start, self.corporate, self.limit = start, corporate, limit
         self.rows, self.quality = {}, Counter()
         self.unique = 0
 
-    def observe(self, key, owner, first, last, count):
+    def observe(self, key, owner, first, last, count, executable=""):
         proto, _, _, dest, port = key
+        if executable and owner != UNKNOWN:
+            owner = (owner[0], wire.digest([owner[1], executable])[:16], owner[2])
         k = (*owner, proto, dest, port, zone(dest, self.corporate))
         if owner == UNKNOWN:
             self.quality["unattributed"] += count
@@ -96,6 +131,8 @@ class Window:
                 return
             self.quality["excluded"] += self.rows.pop(tuple(self.rows)[index])[2]
         self.rows[k] = [first, last, count]
+        if executable and owner != UNKNOWN:
+            self.rows[k].append(executable)
 
     def batches(self, end):
         return wire.split([[*k, *v] for k, v in self.rows.items()], self.start, end, self.quality)
@@ -119,7 +156,7 @@ def subscribe():
     return sock
 
 
-def receive(sock, owners, pending, quality, now, short=False):
+def receive(sock, owners, pending, quality, now, short=False, incoming=None):
     try:
         data, _, flags, sender = sock.recvmsg(65536)
         stamp = time.monotonic_ns() if short else None
@@ -131,6 +168,8 @@ def receive(sock, owners, pending, quality, now, short=False):
                 quality["ambiguous"] += 1
             else:
                 quality[key[0]+("6" if ":" in key[1] else "4")] += 1
+            if incoming and key and key[1] not in owners.addresses and key[3] in owners.addresses:
+                incoming.observe(key[1])
             if key is not None and key[1] in owners.addresses:
                 if key not in pending and len(pending) >= 1024:
                     quality["excluded"] += 1
@@ -183,21 +222,43 @@ class ShortFlows:
             self.stats.clear()
 
 
-def flush(pending, owners, window, short=None):
+def flush(pending, owners, window, short=None, process_names=False):
     if pending:
         resolved, partial = owners.resolve(pending)
         window.quality["partial"] += int(partial)
         if short:
             short.supplement(pending, owners, resolved)
+        names = {}
+        if process_names:
+            candidates = {key for key, owner in resolved.items() if owner != UNKNOWN and pending[key][2] == 1}
+            if candidates:
+                checked, _ = owners.proc_owners(candidates, names=names)
+                names = {key: name for key, name in names.items()
+                         if key in checked and checked[key][0] == resolved[key][0]
+                         and checked[key][2] == resolved[key][2]}
         for key, times in pending.items():
-            window.observe(key, resolved.get(key, UNKNOWN), *times[:3])
+            window.observe(key, resolved.get(key, UNKNOWN), *times[:3], names.get(key, ""))
         pending.clear()
 
 
 def run():
     os.umask(0o077)
-    aliases, corporate = config(json.loads(wire.read_file("/etc/mojatinysec/egress.json", 65536, owners=(0,))))
+    settings = json.loads(wire.read_file("/etc/mojatinysec/egress.json", 65536, owners=(0,)))
+    aliases, corporate = config(settings)
     with ExitStack() as stack:
+        incoming = None
+        if settings.get("incoming_countries"):
+            try:
+                import maxminddb
+            except ImportError:
+                print(json.dumps({"event": "ingress_country_unavailable", "reason": "reader"}), flush=True)
+            else:
+                errors = (OSError, ValueError, AttributeError, maxminddb.InvalidDatabaseError)
+                try:
+                    reader = stack.enter_context(maxminddb.open_database("/etc/mojatinysec/egress-country.mmdb"))
+                    incoming = Incoming(reader, corporate, errors)
+                except errors:
+                    print(json.dumps({"event": "ingress_country_unavailable", "reason": "database"}), flush=True)
         short = ShortFlows(stack)
         sock = stack.enter_context(subscribe())
         if short.read:
@@ -212,12 +273,12 @@ def run():
         start = tick = refresh = time.monotonic()
         while True:
             if select.select([sock], [], [], max(0, tick + 1 - time.monotonic()))[0]:
-                receive(sock, owners, pending, window.quality, int(time.time()), short.read is not None)
+                receive(sock, owners, pending, window.quality, int(time.time()), short.read is not None, incoming)
             current = time.monotonic()
             if current - tick < 1:
                 continue
             tick = current
-            flush(pending, owners, window, short)
+            flush(pending, owners, window, short, settings.get("process_names", False))
             if current - refresh >= 10:
                 owners.refresh()
                 refresh = current
@@ -231,6 +292,8 @@ def run():
                     raise RuntimeError("Egress clock discontinuity")
                 short.report(window)
                 batches = window.batches(now)
+                if incoming:
+                    incoming.attach(batches[0])
                 try:
                     removed = wire.publish(wire.OUTBOX, batches, now)
                 except (OSError, ValueError):

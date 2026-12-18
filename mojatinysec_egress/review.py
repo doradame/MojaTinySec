@@ -3,6 +3,7 @@
 
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -17,7 +18,7 @@ from mojatinysec_console import Actions
 from mojatinysec_coordinator import database
 from mojatinysec_fleet import ADMIN_IDENTITY, NAME
 
-from . import baseline, evidence, maturity, trends, wire
+from . import baseline, blocks, evidence, maturity, routes, trends, wire
 from . import context as correlation
 from .baseline import note, require
 
@@ -72,7 +73,9 @@ class Desk:
                 and len(v) <= 128 and all(isinstance(p, str) and NAME.fullmatch(p) for p in v)
                 for k, v in self.readers.items()))
         with self.store.db(write=False) as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA+blocks.SCHEMA)
+        self.block_admins = set(os.getenv("FLEET_BLOCK_ADMINS", "").split(",")) & self.operators
+        self.resolver = routes.Resolver()
         self.stop = Event()
         self.thread = None
         self.cleanup_at = 0
@@ -82,6 +85,7 @@ class Desk:
             self.inspector.outbound = partial(correlation.panel, self)
 
     def start(self):
+        self.resolver.start(self.stop)
         self.thread = Thread(target=self.run, name="egress-review", daemon=True)
         self.thread.start()
 
@@ -107,7 +111,7 @@ class Desk:
         signature = fields.pop("sig", "")
         args = {k: fields.pop(k) for k in ("reason", "decision", "role", "days", "timezone", "private",
                                              "maintenance", "cycle", "observed", "applicability", "question", "delay", "revision",
-                                             "start0", "end0", "start1", "end1", "start2", "end2") if k in fields}
+                                             "peer", "duration", "direction", "confirm", "start0", "end0", "start1", "end1", "start2", "end2") if k in fields}
         require(signature.isascii() and hmac.compare_digest(signature, Actions.signature(self.key, actor, fields))
                 and now <= int(fields["expires"]) <= now+600)
         probe, base, plan = requested(fields)
@@ -123,7 +127,12 @@ class Desk:
             require(base == baseline.active(db, probe)[0] and plan == (baseline.study(db, probe) or {}).get("id", ""))
             db.execute("INSERT INTO submissions VALUES(?,?,?,?)", (key, now, actor, fingerprint))
             db.execute("DELETE FROM submissions WHERE created<?", (now-3600,))
-            if action == "learn":
+            if action in ("block", "unblock"):
+                require(actor in self.block_admins)
+                if action == "block":
+                    require(db.execute("SELECT 1 FROM peer_receipts WHERE probe=? AND seen>=?", (probe, now-150)).fetchone())
+                blocks.change(db, probe, actor, action, target, key, args, now)
+            elif action == "learn":
                 role = args.get("role", "")
                 private = [s.strip() for s in args.get("private", "").split(",") if s.strip()]
                 maintenance = windows(args)

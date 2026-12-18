@@ -20,7 +20,7 @@ class OptionalInstallation(unittest.TestCase):
             for _ in range(2):
                 result = self.stage(root, "probe")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual({f.name for f in modules.iterdir()}, {"__init__.py", "wire.py", "collector.py", "owners.py", "diagnostics.py"})
+                self.assertEqual({f.name for f in modules.iterdir()}, {"__init__.py", "wire.py", "collector.py", "blocks.py", "owners.py", "diagnostics.py"})
                 self.assertEqual(settings.read_text(), '{"corporate":["192.0.2.0/24"]}')
                 self.assertEqual((root / "var/lib/mojatinysec-egress").stat().st_mode & 0o777, 0o700)
                 unit = root / "etc/systemd/system/mojatinysec-egress.service"

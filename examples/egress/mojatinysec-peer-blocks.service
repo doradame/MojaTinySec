@@ -1,0 +1,19 @@
+[Unit]
+Description=Apply explicitly authorized Fleet peer blocks
+After=network.target nftables.service
+ConditionPathExists=/etc/mojatinysec/peer-blocks.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mojatinysec peer-blocks
+StateDirectory=mojatinysec-peer-blocks
+StateDirectoryMode=0700
+CapabilityBoundingSet=CAP_NET_ADMIN
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+TimeoutStartSec=90

@@ -5700,6 +5700,7 @@ def main():
     fleet_arguments(commands)
     http_guard_arguments(commands)
     audit_test_argument(commands)
+    commands.add_parser("peer-blocks", help="reconcile the separately authorized Fleet peer firewall")
     commands.add_parser("check", help="validate configuration and local data")
     feed_check = commands.add_parser("check-feed", help="validate a proposed replacement for one configured feed")
     feed_check.add_argument("provider", choices=("geo", "local-csv", "reportedip", "spamhaus-drop", "crowdsec"))
@@ -5824,6 +5825,12 @@ def main():
     args = parser.parse_args()
     audit = Audit({})
     try:
+        if args.command == "peer-blocks":
+            require_profile("probe")
+            from mojatinysec_egress.blocks import reconcile
+
+            reconcile(sys.modules[__name__])
+            return 0
         if args.command == "ssh-trial":
             return ssh_policy_trial(args)
         if args.command == "services":

@@ -1145,7 +1145,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise Denied("probe is not authorized")
                 node_token = headers[0][7:]
                 with database(self.server.path) as db:
-                    authorized_probe(db, hash_token(node_token))
+                    polling_probe = authorized_probe(db, hash_token(node_token))
             body = self.rfile.read(int(lengths[0]))
             if len(body) != int(lengths[0]):
                 raise ValueError("incomplete Fleet Guard request")
@@ -1157,6 +1157,10 @@ class Handler(BaseHTTPRequestHandler):
                 probe = redeem(self.server.path, payload["invite"], payload["token"], now)
                 self.server.emit("fleet_join", probe=probe)
                 answer = {"probe": probe}
+            elif self.server.desk and isinstance(payload, dict) and set(payload) == {"peer_blocks"}:
+                from mojatinysec_egress import blocks
+
+                answer = blocks.sync(self.server.egress, polling_probe, payload["peer_blocks"], now)
             else:
                 extensions = {}
                 probe, leases, created = sync(self.server.path, node_token, payload, now, optional_reply=extensions)
@@ -1170,7 +1174,7 @@ class Handler(BaseHTTPRequestHandler):
                     accepted = self.server.egress.accept(probe, payload["egress"], now)
                     if accepted:
                         extensions["egress_ack"] = accepted
-                answer = {"server_time": now, "leases": leases, "coordinator": identity(egress=bool(self.server.egress)),
+                answer = {"server_time": now, "leases": leases, "coordinator": identity(egress=bool(self.server.egress), flow_context=True),
                           "signal_ack": signal_receipt(payload["signals"]),
                           **self.server.reportedip(payload["feed_version"]), **extensions}
                 if "local_bans" in payload:

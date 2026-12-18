@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 from mojatinysec_console import Actions, clock, esc, pill
 
-from . import baseline, evidence, maturity
+from . import baseline, blocks, evidence, maturity, routes, wire
 
 IT = {
     "expected": "Atteso", "ask": "Chiedi conferma", "investigate": "Indaga", "alert": "Segnala",
@@ -33,6 +33,7 @@ IT = {
     "volume_change": "Volume anomalo", "cadence_change": "Frequenza anomala",
 }
 CSS = """<style>
+.out-color{color:#69e7ff}.in-color{color:#ffb36b}
 .out-map{display:grid;grid-template-columns: minmax(0,2fr) minmax(14rem,1fr);gap:18px;align-items:center}
 .out-map svg{display:block;width:100%;border-radius:14px;background:#0b1c1c}
 .out-map a:hover path,.out-map a:focus-visible path{fill:#fff1b6;stroke:white}
@@ -42,7 +43,7 @@ CSS = """<style>
 .out-panel{overflow-wrap:anywhere}.out-panel h2{margin-bottom:10px}
 .out-panel .card{padding:16px 0;border-top:1px solid var(--edge)}
 .out-panel details{margin:12px 0}.out-panel details[open]{max-width:none}
-.out-search{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) auto auto;gap:12px;align-items:end;margin:12px 0}
+.out-search{display:grid;grid-template-columns:repeat(5,minmax(0,1fr)) auto auto;gap:12px;align-items:end;margin:12px 0}
 .out-panel .out-search details{grid-column:1/-1;margin:0}.out-search a{text-align:center}
 @media(max-width:780px){.out-search{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.out-search input,.out-search select{font-size:14px}}.out-panel .quiet{color:var(--muted)}
 .out-panel summary{padding:10px 0}
@@ -104,10 +105,11 @@ def render(desk, data, actor, options, now):
     def field(name, value):
         return f'<input type=hidden name="{name}" value="{esc(value)}">'
 
-    def select(name, label, values, current="", *, any_value=True):
+    def select(name, label, values, current="", *, any_value=True, required=False):
         items = [("", t("All", "Tutti"))] if any_value else []
         items.extend(values)
-        return (f'<label>{label}<select name="{name}">' + "".join(
+        attrs = " required" if required else ""
+        return (f'<label>{label}<select name="{name}"{attrs}>' + "".join(
             f'<option value="{esc(v)}"{" selected" if str(v)==str(current) else ""}>{txt}</option>' for v, txt in items)
             + "</select></label>")
 
@@ -130,8 +132,10 @@ def render(desk, data, actor, options, now):
                 + "".join(field(k, v) for k, v in values.items()) + inputs+f"<button>{title}</button></form>")
 
     write = actor in desk.operators
+    manage = probe and actor in desk.block_admins
     scope = {probe} if probe else allowed
     where, params = evidence.selection(scope, start, now, selected)
+    hubs = routes.origins(data, scope, desk.store, now)
     geo, geo_params = evidence.selection(scope, start, now, {k: v for k, v in selected.items() if k != "country"})
     with desk.store.db(write=False) as db:
         end = time.monotonic()+1.5
@@ -139,13 +143,20 @@ def render(desk, data, actor, options, now):
         db.execute("BEGIN")
         regions = {r[0]: (r[1], r[2]) for r in db.execute(
             f"SELECT country,sum(count),count(DISTINCT ip) FROM observations WHERE {geo} GROUP BY country", geo_params)}
+        outgoing = db.execute(f"""SELECT probe,country,sum(count) FROM observations WHERE {where}
+                              AND zone='internet' GROUP BY probe,country ORDER BY 3 DESC,1,2""", params).fetchall()
+        placeholders = ",".join("?" for _ in scope)
+        incoming = db.execute(f"""SELECT probe,country,sum(count) FROM incoming WHERE probe IN ({placeholders})
+                              AND bucket BETWEEN ? AND ? GROUP BY probe,country ORDER BY 3 DESC,1,2""",
+                              (*sorted(scope), start//3600*3600, now)).fetchall()
         networks = list(db.execute(f"SELECT zone,sum(count) FROM observations WHERE {where} GROUP BY zone", params))
         timeline = db.execute(f"""SELECT bucket,sum(count),count(DISTINCT ip),sum(CASE WHEN method='unknown'
                             THEN count ELSE 0 END) FROM observations WHERE {where}
                             GROUP BY bucket ORDER BY bucket DESC LIMIT 168""", params).fetchall()
         totals = db.execute(f"SELECT sum(count),count(DISTINCT ip),count(DISTINCT workload) FROM observations WHERE {where}", params).fetchone()
         results = db.execute(f"""SELECT probe,key,workload,instance,method,protocol,ip,port,zone,country,asn,risk,conformance,
-                          revision,dataset,min(first) AS first,max(last) AS last,sum(count) AS volume FROM observations WHERE {where}
+                          revision,dataset,(SELECT process FROM executables e WHERE e.probe=observations.probe
+                          AND e.instance=observations.instance) AS process,min(first) AS first,max(last) AS last,sum(count) AS volume FROM observations WHERE {where}
                           GROUP BY probe,key,instance,zone,country,asn,risk,conformance,revision,dataset
                           ORDER BY volume ASC,last DESC,probe,key,instance LIMIT 51 OFFSET ?""", (*params, offset)).fetchall()
         alerts = db.execute(f"""SELECT * FROM alerts a WHERE (a.probe,a.key) IN (SELECT probe,key FROM observations WHERE {where})
@@ -158,6 +169,12 @@ def render(desk, data, actor, options, now):
             "SELECT * FROM decisions WHERE probe=? AND plan=?", (probe, plan["id"] if plan else ""))}
         jobs = db.execute("""SELECT * FROM reviews WHERE probe=? AND (mode='plan' OR actor=?)
                           ORDER BY created DESC,rowid DESC LIMIT 20""", (probe, actor)).fetchall()
+        if manage:
+            requested = [list(r) for r in blocks.active(db, probe, now)]
+            authors = {r["id"]: (r["actor"], r["reason"]) for r in db.execute(
+                "SELECT id,actor,reason FROM peer_rules WHERE probe=? AND removed IS NULL AND (expires=0 OR expires>?)",
+                (probe, now))}
+            receipt = db.execute("SELECT seen,applied FROM peer_receipts WHERE probe=?", (probe,)).fetchone()
         if probe:
             quality = desk.store.coverage(db, probe, start, now)
             if plan:
@@ -173,7 +190,7 @@ def render(desk, data, actor, options, now):
                + select("days", t("Period", "Periodo"), [(i, f"{i}d") for i in [1, 7, 14, 30]], days, any_value=False)
                + select("metric", t("Map", "Mappa"), [("flows", t("Flows", "Flussi")),
                         ("destinations", t("Unique IPs", "IP distinti"))], metric, any_value=False)
-               + text("workload", "Workload")
+               + text("workload", "Workload") + text("process", t("Process", "Processo"), 31)
                + f'<button>{t("Apply", "Filtra")}</button><a href="/?view=egress&amp;lang={options["lang"]}">{t("Reset", "Azzera")}</a>'
                + '<details><summary>'+t("More filters", "Altri filtri")+" · "+esc(" / ".join(
                    v for k, v in sorted(selected.items()) if k != "workload"))+'</summary><div class=out-inputs>'
@@ -194,6 +211,7 @@ def render(desk, data, actor, options, now):
     peak = max([v[idx] for v in regions.values()] or [1])
     countries = {}
     paths = []
+    sources = {c for _, c, _ in incoming}
     for code, en, italian, path in world():
         countries[code] = italian if it else en
         value = regions.get(code, (0, 0))[idx]
@@ -201,24 +219,77 @@ def render(desk, data, actor, options, now):
         if code == selected.get("country"):
             fill = "#ffcf84"
         shape = f'<path d="{esc(path)}" fill="{fill}" fill-rule="evenodd" stroke="#0a2220" stroke-width=".65"/>'
-        if value:
-            shape = f'<a href="{url(country=code)}"><title>{esc(countries[code])} · {value}</title>{shape}</a>'
+        if value or code in sources:
+            shape = f'<a href="{url(country=code, destination="")}"><title>{esc(countries[code])} · {value} {t("outbound", "in uscita")}</title>{shape}</a>'
         paths.append(shape)
-    geographic = [(link(countries.get(c, t("Unknown", "Sconosciuto") if c == "-" else c), country=c),
+    geographic = [(link(countries.get(c, t("Unknown", "Sconosciuto") if c == "-" else c), country=c, destination=""),
                    str(v[0]), str(v[1])) for c, v in sorted(regions.items(), key=lambda pair: -pair[1][idx])]
-    content += section(t("Destination networks", "Reti di destinazione"),
-        '<div class=out-map><svg role="group" aria-label="'+t("World map", "Mappa mondiale")+'" viewBox="0 0 1080 445">'
-        + "".join(paths) + "</svg>" + table([t("Country", "Paese"), t("Flows", "Flussi"), "IP"], geographic, empty)
+    overlay = routes.arcs(world(), countries, hubs, outgoing, incoming, t)
+    legend = ('<p><span class=out-color>➜ '+t("Outbound", "Uscita")+'</span> · '
+              + '<span class=in-color>➜ '+t("Inbound", "Ingresso")+'</span> · '
+              + t("Up to 24 routes per direction. Country estimates, not physical paths.",
+                  "Fino a 24 rotte per direzione. Posizioni indicative per paese.")+"</p>")
+    if scope - hubs.keys():
+        legend += "<p>"+t("Missing probe country", "Paese sonda mancante")+" · "+esc(", ".join(sorted(scope-hubs.keys())))+"</p>"
+    if incoming:
+        legend += "<details><summary>"+t("Inbound by hour bucket · probe and time filters only",
+            "Ingressi aggregati per ora · solo filtri sonda e periodo")+" · "+str(sum(r[2] for r in incoming))+"</summary>"
+        legend += table([t("Probe", "Sonda"), t("Origin", "Origine"), t("Flows", "Flussi")],
+                        [(esc(n), link(countries.get(c, c), probe=n, country=c, destination=""), str(v)) for n, c, v in incoming], empty)+"</details>"
+    else:
+        legend += "<p>"+t("No inbound samples", "Nessun campione in ingresso")+"</p>"
+    content += section(t("Traffic by country", "Traffico per paese"), legend
+        + '<div class=out-map><svg role="group" aria-label="'+t("World map", "Mappa mondiale")+'" viewBox="0 0 1080 445">'
+        + "".join(paths) + overlay + "</svg>" + table([t("Country", "Paese"), t("Flows", "Flussi"), "IP"], geographic, empty)
         + "</div><p>" + link(t("All countries", "Tutti i paesi"), country="") + " · "
         + t("Choose a country to filter the table and your question. Geography describes networks, not people.",
             "Scegli un paese per filtrare tabella e domanda. La geografia indica la rete di destinazione.")
         + " · Natural Earth</p><p>" + " · ".join(link(tr(zone)+" "+str(count), zone=zone)
                                                      for zone, count in networks) + "</p>")
+    if manage:
+        online = receipt and receipt["seen"] >= now-150
+        revision = wire.digest(requested)
+        if not online:
+            status = t("Waiting for the local firewall agent", "In attesa del servizio firewall locale")
+        elif receipt["applied"] == revision:
+            status = t("Confirmed by probe", "Confermato dalla sonda")
+        else:
+            status = t("Pending confirmation", "In attesa di conferma")
+        controls = "<p>"+esc(probe)+" · "+status+"</p>"
+        directions = {"out": t("Outbound", "Uscita"), "in": t("Inbound", "Ingresso")}
+        permanent = t("Until removed", "Fino a revoca")
+        if requested:
+            rows = [(directions[direction], esc(peer), clock(expiry) if expiry else permanent,
+                     esc(" · ".join(authors[identifier])), form("unblock", t("Unblock", "Sblocca"), "", identifier))
+                    for identifier, direction, peer, expiry in requested]
+            controls += table([t("Direction", "Direzione"), "IP / CIDR / ISO", t("Expiry UTC", "Scadenza UTC"),
+                               t("Operator and reason", "Operatore e motivo"), ""], rows, empty)
+        if online:
+            choice = selected.get("destination") or selected.get("country", "")
+            if choice == "-":
+                choice = ""
+            controls += form("block", t("Block", "Blocca"),
+                text("peer", t("Public IP, CIDR or country code", "IP pubblico, CIDR o codice paese"), 64, True, choice)
+                + select("direction", t("Direction", "Direzione"),
+                         [("", t("Choose direction", "Scegli direzione")), *directions.items()], any_value=False, required=True)
+                + select("duration", t("Duration", "Durata"), [(900, "15 min"), (3600, "1 h"), (86400, "24 h"),
+                         (604800, "7 d"), (0, permanent)], "900", any_value=False)
+                + text("reason", t("Reason", "Motivo"), 160, True)
+                + '<label><input type=checkbox name=confirm value=yes required> '
+                + t("I confirm all ports and workloads on this probe", "Confermo tutte le porte e i workload di questa sonda")
+                + "</label>", revision)
+        content += section(t("Peer blocks", "Blocchi di rete"), controls)
     records = []
     for row in results[:50]:
         subject = link(row["workload"], probe=row["probe"], evidence=row["key"])
+        if row["process"]:
+            subject += "<br>"+link(row["process"], process=row["process"])
+        hint = desk.resolver.hint(row["ip"], now, t)
+        address = esc(row["ip"])
+        if row["zone"] == "internet" and actor in desk.block_admins:
+            address = link(row["ip"], destination=row["ip"], probe=row["probe"], country="")
         records.append((link(row["probe"], probe=row["probe"]), subject+f'<small>{tr(row["method"])} · {esc(row["instance"])}</small>',
-                        f'<code>{esc(row["ip"])}</code><small>{row["protocol"]}/{row["port"]} · {tr(row["zone"])}</small>' + network(row["ip"], row["probe"]),
+                        f'<code>{address}</code><small>{row["protocol"]}/{row["port"]} · {tr(row["zone"])}</small>' + hint + network(row["ip"], row["probe"]),
                         esc(row["country"])+" · "+str(row["asn"] or "—"), str(row["volume"]),
                         pill(tr(row["risk"]), "warn" if row["risk"] == "flagged" else "")+f'<small>{esc(row["dataset"])}</small>',
                         tr(row["conformance"])+f' · r{row["revision"]}', clock(row["first"])+"<small>"+clock(row["last"])+"</small>"))

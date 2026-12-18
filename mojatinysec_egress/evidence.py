@@ -10,11 +10,11 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .baseline import active, require, review_interval, study
-from .wire import ID, NAME, digest, encode, number, read_file
+from .wire import ID, NAME, PROCESS, digest, encode, number, read_file
 
-FILTERS = {"workload", "method", "protocol", "destination", "port", "country", "asn", "risk", "conformance",
+FILTERS = {"process", "workload", "method", "protocol", "destination", "port", "country", "asn", "risk", "conformance",
            "evidence", "zone", "instance"}
-PATTERNS = {"method": "unit|container|unknown", "protocol": "tcp|udp", "country": "[A-Z]{2}|-",
+PATTERNS = {"process": PROCESS.pattern, "method": "unit|container|unknown", "protocol": "tcp|udp", "country": "[A-Z]{2}|-",
             "risk": "flagged|unknown|unlisted", "conformance": "expected|alert|no_baseline|unattributed|private_only|review",
             "workload": NAME.pattern, "instance": "[a-f0-9]{16}|-", "evidence": ID.pattern,
             "zone": "internet|internal|corporate|loopback|link_local|special"}
@@ -46,7 +46,10 @@ def selection(probes, start, end, selected):
     where = "probe IN (" + ",".join("?" for _ in probes) + ") AND first>=? AND last<?"
     for name, value in filters(selected).items():
         column = {"destination": "ip", "evidence": "key"}.get(name, name)
-        where += " AND "+column+"=?"
+        if name == "process":
+            where += " AND (probe,instance) IN (SELECT probe,instance FROM executables WHERE process=?)"
+        else:
+            where += " AND "+column+"=?"
         params.append(value)
     return where, params
 

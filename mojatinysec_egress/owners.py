@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import diagnostics
-from .wire import NAME, digest
+from .wire import NAME, PROCESS, digest
 
 UNKNOWN = ("unknown", "-", "unknown")
 CONTAINER = re.compile(r"(?:docker-|/docker/)([0-9a-f]{64})(?:\.scope)?(?:/|$)")
@@ -22,7 +22,9 @@ def config(settings):
         raise ValueError("invalid Egress settings")
     aliases = settings.get("containers", {})
     nets = settings.get("corporate", [])
-    if (set(settings) - {"containers", "corporate"} or not isinstance(nets, list) or len(nets) > 64
+    if (set(settings) - {"containers", "corporate", "process_names", "incoming_countries"}
+            or any(type(settings.get(k, False)) is not bool for k in ("process_names", "incoming_countries"))
+            or not isinstance(nets, list) or len(nets) > 64
             or not all(isinstance(n, str) for n in nets) or not isinstance(aliases, dict) or len(aliases) > 128
             or any(not re.fullmatch("[0-9a-f]{64}", k) or not isinstance(v, str) or not NAME.fullmatch(v)
                    or v == "unknown" for k, v in aliases.items())):
@@ -189,15 +191,24 @@ class Owners:
         except (OSError, ValueError, IndexError, struct.error):
             return self.proc_owners(keys, max(0, deadline-time.monotonic()))[0], True
 
-    def proc_owners(self, keys, budget=0.075):
+    def proc_owners(self, keys, budget=0.075, *, names=None):
         deadline = time.monotonic() + budget
         matches = defaultdict(set)
         socket_ids = {}
+        executables = defaultdict(set)
         try:
-            for ns, (pid, ips) in self.namespaces.items():
+            for namespace, (pid, ips) in self.namespaces.items():
+                ns = namespace
                 subset = {k for k in keys if k[1] in ips}
-                if not subset or not isinstance(ns, int):
+                if not subset:
                     continue
+                if not isinstance(ns, int):
+                    if names is None or ns not in self.aliases:
+                        continue
+                    match = CONTAINER.search((pid / "cgroup").read_text())
+                    if not match or match[1] != ns:
+                        continue
+                    ns = (pid / "ns/net").stat().st_ino
                 if (pid / "ns/net").stat().st_ino != ns:
                     raise ValueError("namespace changed")
                 for key, inodes in socket_rows(pid / "net", subset, deadline).items():
@@ -223,6 +234,13 @@ class Owners:
                             if not target.startswith("socket:[") or inode not in socket_ids:
                                 continue
                             exe = (pid / "exe").stat()
+                            if names is not None:
+                                path = os.readlink(pid / "exe")
+                                basename = os.path.basename(path)
+                                check = (pid / "exe").stat()
+                                if check != exe or not PROCESS.fullmatch(basename):
+                                    basename = ""
+                                executables[inode].add(basename)
                             after = process(pid)
                             if before != after or after[2] != socket_ids[inode] or os.readlink(fd.path) != target:
                                 labels[inode].add(UNKNOWN)
@@ -237,6 +255,8 @@ class Owners:
                 inode = next(iter(inodes))
                 if len(inodes) == 1 and len(labels[inode]) == 1:
                     result[key] = next(iter(labels[inode]))
+                    if names is not None and len(executables[inode]) == 1 and result[key] != UNKNOWN:
+                        names[key] = next(iter(executables[inode]))
             return result, partial
         except (OSError, ValueError, IndexError):
             return {}, True

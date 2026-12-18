@@ -146,6 +146,12 @@ class CollectorTests(unittest.TestCase):
         with patch.object(owners, "socket_rows", return_value={self.key: {"783"}}):
             with patch.object(owners, "process", return_value=before):
                 self.assertEqual(who.proc_owners({self.key})[0][self.key][0], "api.service")
+                (pid / "exe").unlink()
+                (self.root / "codex").touch()
+                (pid / "exe").symlink_to(self.root / "codex")
+                names = {}
+                who.proc_owners({self.key}, names=names)
+                self.assertEqual(names, {self.key: "codex"})
             with patch.object(owners, "process", side_effect=[before, ("24", before[1], ns)]):
                 self.assertEqual(who.proc_owners({self.key})[0][self.key], owners.UNKNOWN)
             (pid / "fd/4").unlink()
@@ -192,3 +198,53 @@ class CollectorTests(unittest.TestCase):
                 row = list(batch["rows"][0])
                 row[k] = v
                 wire.validate({**batch, "rows": [row]}, self.now+60)
+
+
+class FlowContextTests(unittest.TestCase):
+    def test_resolved_executable_and_legacy_transport(self):
+        window = collector.Window(100, [])
+        owner = ("test.service", "a"*16, "unit")
+        key = ("tcp", "10.0.0.1", 4100, "8.8.8.8", 443)
+        for name in ("codex", "other", ""):
+            window.observe(key, owner, 103, 105, 1, name)
+        batch = window.batches(160)[0]
+        self.assertEqual(len(wire.validate(batch, 160)["rows"]), 3)
+        self.assertEqual(wire.validate(wire.legacy(batch), 160)["v"], 1)
+        batch["rows"][0][-1] = "/tmp/codex"
+        with self.assertRaises(ValueError):
+            wire.validate(batch, 160)
+
+    def test_public_ingress_counts_only(self):
+        country = Mock()
+        country.get.return_value = {"country_code": "US"}
+        sample = collector.Incoming(country, [])
+        link = Mock()
+        link.recvmsg.return_value = (message("8.8.8.8", "10.0.0.1")+message("10.0.0.2", "10.0.0.1"),
+                                     None, 0, (0, 0))
+        pending = {}
+        window = collector.Window(100, [])
+        collector.receive(link, Mock(addresses={"10.0.0.1"}), pending, window.quality, 101, incoming=sample)
+        self.assertFalse(pending)
+        batch = window.batches(160)[0]
+        sample.attach(batch)
+        self.assertEqual(wire.validate(batch, 160)["incoming"], {"US": 1})
+        self.assertNotIn(b"8.8.8.8", wire.encode(batch))
+        batch["incoming"]["IT"] = -1
+        with self.assertRaises(ValueError):
+            wire.validate(batch, 160)
+
+    def test_directional_rules_and_local_exemptions(self):
+        from mojatinysec_egress import blocks
+
+        config = {"interface": "eth0", "protect": ["1.1.1.1"], "dbip": "/tmp/test"}
+        reader = Mock(return_value=[ipaddress.ip_network("8.8.8.0/24")])
+        rules = [["a"*24, "out", "US", 0], ["b"*24, "in", "2606:4700::/32", 1000]]
+        text = blocks.ruleset(config, rules, 900, reader)
+        self.assertIn("timeout 100s", text)
+        self.assertIn("peer_out ip daddr @ra", text)
+        self.assertIn("peer_in ip6 saddr @rb", text)
+        self.assertLess(text.index("1.1.1.1/32 return"), text.index("counter drop"))
+        self.assertNotIn("2606:4700", blocks.ruleset(config, rules, 1000, reader))
+        for value in ("0.0.0.0/0", "10.0.0.1", "::1", "8.8.8.8; drop", "8.8.8.8/24"):
+            with self.assertRaises(ValueError):
+                blocks.target(value)

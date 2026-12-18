@@ -81,6 +81,7 @@ WATCHDOG_ACTIONS = response_gate.ACTION_CAPABILITY
 PULSE = "pulse-v1"
 SERVICES = "services-v1"
 EGRESS = "egress-v1"
+FLOW_CONTEXT = "flow-context-v2"
 CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK,
                 QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS, PULSE, SERVICES)
 CAPABILITY_LABELS = {
@@ -105,9 +106,11 @@ ADMIN_IDENTITY = re.compile(r"[A-Za-z0-9_.@+:-]{1,128}")
 EDGE_PEER_HEADER = "X-MojaTinySec-Edge-Peer"
 
 
-def identity(*, egress=False):
+def identity(*, egress=False, flow_context=False):
     # Protocol 1 peers in the field reject more than 16 advertised features.
     caps = [*CAPABILITIES, *([EGRESS] if egress else [])]
+    if egress and flow_context:
+        caps.append(FLOW_CONTEXT)
     return {"version": VERSION, "protocol": PROTOCOL, "capabilities": caps[:16]}
 
 
@@ -696,6 +699,8 @@ class Probe:
                 from mojatinysec_egress import wire
 
                 outbox, batch = wire.read(int(time.time()))
+                if batch and batch["v"] == 2 and FLOW_CONTEXT not in self.coordinator["capabilities"]:
+                    batch = wire.legacy(batch)
                 if batch and len(wire.encode(base | extensions | {"egress": batch})) <= MAX_REQUEST:
                     extensions["egress"] = batch
             except (ImportError, OSError, ValueError, RecursionError):

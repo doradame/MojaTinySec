@@ -12,7 +12,7 @@ The versioned interfaces have three owners. A probe reports observations, Inspec
 
 ## Probe to Fleet
 
-The optional `egress` field travels in the authenticated `POST /v1/sync` request after the higher-priority extensions fit. The whole request is bounded at 32 KiB. Each batch contains integer `v=1`, a random 24-digit lowercase hex `window`, UTC epoch seconds `start` and `end`, zero-based `part`, total `parts`, identical `quality` across parts and up to 32 `rows`. The window can have one to eight parts. A part may occupy up to 8192 encoded bytes.
+The optional `egress` field travels in the authenticated `POST /v1/sync` request after the higher-priority extensions fit. The whole request is bounded at 32 KiB. The original batch contains integer `v=1`, a random 24-digit lowercase hex `window`, UTC epoch seconds `start` and `end`, zero-based `part`, total `parts`, identical `quality` across parts and up to 32 `rows`. The window can have one to eight parts. A part may occupy up to 8192 encoded bytes.
 
 Each row contains these values in order.
 
@@ -21,6 +21,10 @@ Each row contains these values in order.
 | 0–2 | Workload label, opaque instance ID, method of `unit`, `container` or `unknown` |
 | 3–6 | Transport, normalized peer IP, destination port, network class |
 | 7–9 | First and last observed Unix second and count of new tracked flows |
+
+Coordinators advertising `flow-context-v2` alongside `egress-v1` accept version 2 parts. Index 10 optionally carries an executable basename. The probe derives a separate instance per executable, keeping the evidence key stable. Part zero can include `incoming`, a dictionary of positive flow totals by two-letter country code with at most 25 entries including the optional `-` remainder. Each part still fits 8192 bytes and uses the existing receipt and deduplication rules. A v1-only peer receives only the original ten fields and outbound data.
+
+The separate authorized firewall helper polls the existing authenticated sync endpoint with a single `peer_blocks` field carrying the last applied rule digest. The server scopes the reply to the authenticated probe and includes server time and ordered rules with ID, direction, public address or network or country, and absolute expiry (zero for manual removal). The helper generates nftables instructions locally from validated fields. No script travels over this channel.
 
 Quality includes `records`, `lost`, `ambiguous`, `excluded`, `evicted`, `partial` and `unattributed`. Kernel activity counters for TCP and UDP per address family can include nonlocal initiators. Missing or zero activity cannot prove protocol coverage. Loss counters count detected problems and can understate actual loss. Unknown owners have workload `unknown` and instance `-`.
 

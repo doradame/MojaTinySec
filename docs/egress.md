@@ -18,9 +18,42 @@ Optional [IPinfo Lite](fleet-integrations.md) runs only at Fleet Guard. The curr
 | Volume | Number of observed new tracked entries | Bytes, payloads, unique application requests |
 | Destination | Actual peer address and port | Final destination behind a proxy or resolver, account, organization or person |
 
-Incoming web requests with a remote original source are excluded. Midstream TCP observations cannot establish initiation. The collector counts ambiguous TCP states separately. Local-to-local communications can appear. An address match is a heuristic on routers and overlapping network namespaces. Treat a network with spoofed or overlapping sources as unsuitable for reliable attribution. No packet capture, DNS lookup or external geolocation lookup is required.
+The outbound table excludes incoming web requests. The optional ingress counters below aggregate them separately. Midstream TCP observations cannot establish initiation. The collector counts ambiguous TCP states separately. Local-to-local communications can appear. An address match is a heuristic on routers and overlapping network namespaces. Treat a network with spoofed or overlapping sources as unsuitable for reliable attribution. No packet capture, DNS lookup or external geolocation lookup is required.
 
-A systemd unit is identified by its service label on cgroup v2. Two Python applications in separate units therefore have separate profiles. Processes in a shared service cannot reliably be distinguished. An additional opaque instance identifier helps surface changes. Docker aliases require an explicit full container ID mapping supplied by the administrator. Replace that association after verifying a deployment change. An unknown container ID stays unattributed. The agent never reads a Docker socket, command line or process environment for this mapping.
+A systemd unit is identified by its service label on cgroup v2. Two Python applications in separate units therefore have separate profiles. Without executable attribution, processes sharing one service appear under the same label. An additional opaque instance identifier helps surface changes. Docker aliases require an explicit full container ID mapping supplied by the administrator. Replace that association after verifying a deployment change. An unknown container ID stays unattributed. The agent never reads a Docker socket, command line or process environment for this mapping.
+
+## Identify programs and traffic directions
+
+Upgrade Fleet Guard first, then the native core and optional probe files. Keep the existing deployment profile and short-flow option. The following switches are independent. The observer reads them at startup. Merge them into the existing private `/etc/mojatinysec/egress.json`, preserving aliases and corporate ranges.
+
+* `"process_names": true` sends the executable basename for an unambiguous live socket when proc and the workload label agree. Only restricted names up to 31 characters qualify. The observer reads no arguments or environment. Closed sockets and restricted proc entries can still show only a workload. Use **Filters → Process** to match a name exactly. A process filter narrows the evidence view. Baseline rules still apply to the workload.
+* `"incoming_countries": true` uses the optional system Python `maxminddb` reader with a locally maintained country database at `/etc/mojatinysec/egress-country.mmdb`. It reads `country.iso_code` or `country_code`. Restart the observer after replacing the file. Only country counts for new public-source TCP and UDP flows to local addresses enter the queue. These include attempts that may subsequently fail. Unknown and overflow countries share the dash bucket. A missing database or module generates `ingress_country_unavailable`. The coordinator's IPinfo credentials stay at Fleet Guard.
+
+Set the following optional variables in the coordinator environment. With Compose use the existing Egress override. Recreate only the coordinator after validating the combined configuration.
+
+* `FLEET_EGRESS_DOMAINS=example.org,api.example.org` lets the coordinator resolve up to 32 approved names every five minutes. A matching public address shows candidate names, source and UTC time for up to ten minutes. The system resolver sees only configured names. No observed IP is submitted. The correlation is current and cannot prove which domain the original connection used.
+* `FLEET_EGRESS_COUNTRIES='{"demo":"FR"}'` positions a probe by country. Otherwise Fleet uses a single unambiguous country from public service addresses reported within the last day and local network data. Missing geography leaves a gap. The arrows use representative country points on the existing Natural Earth map. Blue indicates outgoing connections and orange indicates incoming connections. The map shows up to 24 busiest routes per direction. The inbound table uses hourly totals for the selected probes and period. Outbound filters only affect outbound evidence.
+
+## Authorize manual peer blocks
+
+This separate facility needs local authorization and an authenticated operator. The passive observer never writes firewall rules.
+
+1. Add a named operator to `FLEET_BLOCK_ADMINS` on Fleet Guard. The account also needs `FLEET_DASHBOARD_OPERATORS` and access to that probe through `FLEET_EGRESS_VIEWERS`. The new control becomes available after the local helper polls Fleet.
+2. On that probe install the matching native core and Egress add-on. Create root-owned `/etc/mojatinysec/peer-blocks.json` with mode 0600. Replace every example address with the actual management, resolver and Fleet endpoints, including IPv6 where applicable. Use the actual external interface. Country rules use a locally maintained DB-IP Country CSV or compressed CSV, independent of the display database.
+
+   ```json
+   {
+     "probe": "demo",
+     "interface": "eth0",
+     "credentials": "/etc/mojatinysec/fleet-node.json",
+     "protect": ["192.0.2.10/32", "198.51.100.8/32", "2001:db8::10/128"],
+     "dbip": "/etc/mojatinysec/dbip-country.csv.gz"
+   }
+   ```
+
+3. Run `systemctl daemon-reload` and `systemctl enable --now mojatinysec-peer-blocks.timer`. Check the service journal and the confirmation status in **Outbound → Peer blocks**. The helper uses the probe credentials over HTTPS and manages only the dedicated nftables table `inet mts_peer_blocks`. This is a separate enforcement grant, independent of automatic ban mode. A country or CIDR block affects all workloads and ports on the chosen uplink, including forwarded Docker traffic. Local exemptions take precedence. Reply traffic is excluded.
+4. Select one probe. Choose a country on the map or a public IP in the table, or enter a public network in CIDR notation. Select direction, enter a reason and confirm. Durations are 15 minutes, one hour, one day, seven days or until manually removed. A probe accepts up to 32 active rules. The helper polls approximately every 30 seconds. Fleet shows the last acknowledged rules and indicates pending changes. Unavailable feeds or failed transactions can delay changes. Inspect the service journal if confirmation stays pending.
+5. Use **Unblock** and wait for confirmation before removing the grant. Temporary entries use kernel timeouts. The helper caches applied rules under `/var/lib/mojatinysec-peer-blocks` for recovery after a reboot during a network outage. For emergency local removal stop and disable the timer, stop its service, then run `nft delete table inet mts_peer_blocks` if present. Reconcile Fleet and the local cache before enabling the timer again.
 
 ## Prepare a lab deployment
 

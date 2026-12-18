@@ -34,6 +34,9 @@ if [ "$profile" = coordinator ] || [ "$profile" = both ]; then
 fi
 if [ "$profile" != coordinator ]; then
     install -m 0644 mojatinysec_egress/collector.py mojatinysec_egress/owners.py mojatinysec_egress/diagnostics.py "$dest/"
+    install -m 0644 mojatinysec_egress/blocks.py "$dest/"
+    install -d -m 0755 "$units"
+    install -m 0644 examples/egress/mojatinysec-peer-blocks.service examples/egress/mojatinysec-peer-blocks.timer "$units/"
     if [ -n "$short" ]; then
         install -m 0644 mojatinysec_egress/short.py "$dest/"
         install -m 0644 "$short" "$dest/short.bpf.o"

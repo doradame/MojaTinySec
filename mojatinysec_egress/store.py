@@ -22,6 +22,12 @@ CREATE TABLE IF NOT EXISTS windows(
  PRIMARY KEY(probe,window));
 CREATE INDEX IF NOT EXISTS samples ON windows(probe,end);
 CREATE INDEX IF NOT EXISTS expired ON windows(end);
+CREATE TABLE IF NOT EXISTS executables(
+ probe TEXT,instance TEXT,process TEXT,seen INTEGER,PRIMARY KEY(probe,instance));
+CREATE INDEX IF NOT EXISTS exec_seen ON executables(seen);
+CREATE TABLE IF NOT EXISTS incoming(
+ probe TEXT,bucket INTEGER,country TEXT,count INTEGER,PRIMARY KEY(probe,bucket,country));
+CREATE INDEX IF NOT EXISTS incoming_time ON incoming(bucket);
 CREATE TABLE IF NOT EXISTS observations(
  probe TEXT,key TEXT,bucket INTEGER,workload TEXT,instance TEXT,method TEXT,protocol TEXT,ip TEXT,port INTEGER,
  zone TEXT,first INTEGER,last INTEGER,count INTEGER,country TEXT,asn INTEGER,risk TEXT,dataset TEXT,
@@ -102,12 +108,22 @@ class Store:
                             (now-batch["end"], *data))
             if not ok.rowcount:
                 raise ValueError("inconsistent window")
+            for code, count in batch.get("incoming", {}).items():
+                db.execute("""INSERT INTO incoming VALUES(?,?,?,?)
+                              ON CONFLICT DO UPDATE SET count=count+excluded.count""",
+                           (probe, batch["end"]//3600*3600, code, count))
             revision, rules = baseline.active(db, probe)
             plan = baseline.study(db, probe)
             private = plan["private"] if plan else []
             networks = self.integrations.current(now) if self.integrations else None
             for row in batch["rows"]:
-                item = dict(zip(("workload", "instance", "method", "protocol", "ip", "port", "zone", "first", "last", "count"), row, strict=True))
+                item = dict(zip(("workload", "instance", "method", "protocol", "ip", "port", "zone", "first", "last", "count"), row[:10], strict=True))
+                if len(row) == 11:
+                    changed = db.execute("""INSERT INTO executables VALUES(?,?,?,?)
+                        ON CONFLICT DO UPDATE SET seen=max(seen,excluded.seen)
+                        WHERE process=excluded.process""", (probe, row[1], row[10], row[8]))
+                    if not changed.rowcount:
+                        raise ValueError("conflicting process name")
                 item["key"] = wire.digest([row[0], row[2], *row[3:6]])[:24]
                 item["country"], item["asn"], item["risk"], item["dataset"] = self.data.lookup(item["ip"], now)
                 if networks and item["zone"] == "internet" and (item["country"] == "-" or not item["asn"]):
@@ -123,6 +139,7 @@ class Store:
                 alerts.extend(self.record(db, item))
             if self.prune_at <= now:
                 for table, field, age in (("receipts", "received", wire.MAX_AGE+120), ("windows", "end", RETENTION),
+                                          ("executables", "seen", RETENTION+7200), ("incoming", "bucket", RETENTION+3600),
                                           ("observations", "bucket", RETENTION+3600), ("cadence", "bucket", RETENTION+3600), ("alerts", "last", RETENTION)):
                     db.execute(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {field}<? LIMIT 512)",
                                (now-age,))

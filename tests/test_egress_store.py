@@ -227,6 +227,22 @@ class HistoryTests(unittest.TestCase):
                     probe.exchange(base, [])
                     self.assertFalse(file.exists())
 
+    def test_process_context_requires_peer_support(self):
+        batch = self.batch(self.now)
+        batch.update(v=2, incoming={"FR": 4})
+        batch["rows"][0].append("python3")
+        probe = fleet.Probe("https://example.org", "key", "observe", None, None, Mock(), report_egress=True)
+        base = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        reply = {"leases": [], "coordinator": fleet.identity(egress=True, flow_context=True), "server_time": self.now}
+        self.assertIn(fleet.FLOW_CONTEXT, reply["coordinator"]["capabilities"])
+        self.assertLessEqual(len(reply["coordinator"]["capabilities"]), 16)
+        probe.coordinator = fleet.identity(egress=True)
+        with patch.object(fleet, "request", return_value=reply) as send, patch.object(wire, "read", return_value=(None, batch)):
+            probe.exchange(base, [])
+            self.assertEqual(send.call_args.args[2]["egress"], wire.legacy(batch))
+            probe.exchange(base, [])
+            self.assertEqual(send.call_args.args[2]["egress"], batch)
+
     def test_peer_feature_limits_preserve_old_readers(self):
         actual = fleet.identity(egress=True)
         self.assertEqual(actual["capabilities"], [*fleet.CAPABILITIES, fleet.EGRESS])
