@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from html.parser import HTMLParser
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -101,6 +102,25 @@ class EgressDeskTests(unittest.TestCase):
         rows = [["shop.service", "a"*16, "unit", "tcp", "192.0.2.1" if port == 443 else "198.51.100.3", port,
                  "internet", end-40, end-38, 2] for port in ports]
         return wire.split(rows, end-60, end, {})[0]
+
+    def test_outbound_panel_parses_as_html(self):
+        class Panel(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.classes = set()
+
+            def handle_starttag(self, tag, attrs):
+                self.classes.update(dict(attrs).get("class", "").split())
+
+        for url in ("/?view=egress&lang=en", self.url):
+            with self.subTest(url=url):
+                status, page = self.fetch(url)
+                self.assertEqual(status, 200)
+                parser = Panel()
+                parser.feed(page)
+                parser.close()
+                self.assertIn("out-panel", parser.classes)
+                self.assertIn("out-search", parser.classes)
 
     def test_outbound_context_requires_independent_scope_and_active_probe(self):
         panel = self.server.inspector.outbound

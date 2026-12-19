@@ -41,6 +41,7 @@ CSS = """<style>
 .out-panel .out-search details{grid-column:1/-1;margin:0}.out-search a{text-align:center}
 @media(max-width:780px){.out-search{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.out-search input,.out-search select{font-size:14px}}.out-panel .quiet{color:var(--muted)}
 .out-panel summary{padding:10px 0}
+</style>
 """
 
 
