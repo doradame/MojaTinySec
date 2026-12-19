@@ -227,6 +227,10 @@ Each row gives prefix, network country or `-`, ASN or 0, and a label of `flagged
 
 ## Read the map and investigate a change
 
+For a presentation, choose **Hide IPs** (**Nascondi IP**) on the map. Peer addresses become numbered labels in the list, map and selection. Address links disappear and the search clears. The preference follows the browser tab when session storage works. Choose **Show IPs** to investigate. Labels can change after a reload.
+
+This is a display preference. The authorized browser still receives the data. Names, search input, other panels, URLs, history and exports can identify hosts. Check the entire screen before sharing and use synthetic data for public demos.
+
 **Traffic over time** shows hourly Internet flows and markers for recorded local blocks within the authorized traffic scope. Select a probe on the map to narrow the chart. The other map controls, including protocol, search and top routes, affect the map only. Select an hour or drag across adjacent hours to inspect that interval on the map. Keyboard users can move with the arrow keys and select an hour with Enter. Reset the map interval to see the entire period. The current bucket can still grow.
 
 **60 min** shows new totals per completed reporting window, grouped by the minute in which the window ended. The coordinator stores these counts for about two hours alongside the existing hourly history. It stores no additional addresses for the minute view. A gap means no sample. Hatched intervals lack a traffic sample and amber marks indicate incomplete observations. A probe that omits inbound reporting contributes no inbound value. The one-minute series starts after the coordinator upgrade. Only the hourly series can filter historical routes.

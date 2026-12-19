@@ -120,6 +120,42 @@ fleet_sso up -d gateway coordinator
 
 Use a Certbot deploy hook to copy the renewed fullchain and private key with the same modes and owner and then restart `gateway` in this Compose project. [Certbot deploy hooks](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)
 
+## Add a user and restrict their network
+
+Keep a separate recovery login and host access during setup. Start with one test account. The gateway authenticates the user and enforces the `fleet-admins` group and second factor. Fleet Guard applies a separate profile on each dashboard request. The profile does not grant an Authelia login.
+
+### 1. Prepare the Fleet profile
+
+1. Enable [console actions](#optional-console-actions) and set `FLEET_ACCESS_ADMINS` to the exact login of a trusted recovery administrator in the private environment file. Recreate the coordinator using the same Compose project and overrides. Assigning this role allows the user to grant global privileges.
+2. Open **Access → Add user** (**Accessi → Aggiungi utente**). For someone already listed, select the existing profile. Use the exact username Authelia returns. Confirm the displayed peer matches the expected public or VPN exit address.
+3. Enter up to 32 individual IPv4 or IPv6 addresses or aligned CIDRs, separated by commas or spaces. For example, `192.0.2.7, 2001:db8:42::/48` allows one IPv4 address and an entire IPv6 range. Replace both examples. A single IPv6 address authorizes only that address. An empty list allows **any network after SSO**. A restriction on your own account must include your current peer.
+4. Start with the [least privileges needed](fleet.md#manage-access-from-the-console). Review both the previous and proposed settings. Confirm within three minutes. The resulting profile shows **Set up or verify this login**. For an existing account, verify its group and continue to step 3 below.
+
+The bundled gateway replaces `X-MojaTinySec-Edge-Peer` with the direct socket peer. Only the trusted loopback gateway may supply it. The coordinator ignores `X-Forwarded-For` for this check and denies a restricted user when the peer is missing. Keep the coordinator private. A CDN, proxy, Docker forwarder or NAT can make many users appear under the same address. Stop if the observed peer is unexpected. Never authorize a shared intermediary as a shortcut. See [Caddy upstream headers](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#headers).
+
+### 2. Create a new login on the SSO host
+
+For the bundled [Authelia file backend](https://www.authelia.com/configuration/first-factor/file/), run these commands from a trusted checkout on the SSO host. Use the actual private file path. The helper requires an existing administrator in the block-style file shown above. The Python packages are needed only on the host running this helper. Use your identity provider’s normal account process for other backends.
+
+```sh
+sudo apt install python3-yaml python3-argon2
+users=/srv/mojatinysec-fleet/authelia-private/users.yml
+backup=$(sudo mktemp /root/fleet-users.XXXXXXXX) &&
+  sudo install -m 0600 "$users" "$backup" &&
+  sudo python3 -I examples/fleet-sso/add-user.py -- "$users" lea
+```
+
+Replace `lea` with the exact profile name. Provide a unique mailbox and a long, unique password at the private terminal prompts. The helper adds a `fleet-admins` login with an Argon2id digest, preserves the existing entries and refuses duplicate names or mailboxes. Keep the backup path available privately. Never send the password, digest, mailbox verification code or file to an agent.
+
+After successful creation, run `fleet_sso restart authelia` with the existing project settings. This briefly interrupts login. Check service health before testing. For a failed edit, stop concurrent changes, restore the known-good file using `sudo install -o 10003 -g 10003 -m 0600 "$backup" "$users"` for this deployment and restart Authelia. A restore replaces all later edits.
+
+### 3. Verify both outcomes
+
+- From an allowed network, sign in with a private browser window, complete mailbox verification and enroll the second factor as needed. Verify the visible probes, allowed actions and absence of unrelated privileges.
+- From an excluded network, verify that Fleet denies the dashboard and JSON export after SSO. Check for `fleet_dashboard_access_denied`. An existing session must also pass the network check on its next request. Probe sync and the Authelia login page have separate policies.
+- To restrict general read access to known profiles, inventory existing users first. Set `FLEET_REQUIRE_PROFILE=1` alongside `FLEET_ACCESS_ADMINS` and recreate the coordinator. Deployment defaults also count as profiles. Test an unlisted identity and recovery access. See [rollback guidance](fleet.md#manage-access-from-the-console).
+- To revoke access, suspend the Fleet profile and disable the login and sessions at the identity provider. Keep a second recovery administrator while changing deployment-managed access administrators.
+
 ## Optional console actions
 
 Leave `FLEET_DASHBOARD_OPERATORS` unset for read-only access. This is the default even for members of `fleet-admins`. Basic authentication is always read-only. For the bundled SSO stack, select individual users who should be able to change Fleet decisions. Add their exact, case-sensitive Authelia usernames to the existing private Compose environment file, separated by commas without spaces.
@@ -145,4 +181,4 @@ Check the **Operator** badge with a listed account and **Read only** with a diff
 
 Each form expires after three minutes and is bound to the authenticated user. After any successful browser change or coordinator restart, refresh other open tabs before use. If a form is rejected, check current state before retrying. Look for `fleet_vote_permission_changed`, `fleet_quarantine_released`, `fleet_action_denied` and `fleet_dashboard_export` in the coordinator audit stream.
 
-To disable actions, remove the variable from the environment, recreate the coordinator and verify **Read only**. This does not undo decisions already applied. Review voting permissions before leaving the deployment.
+To disable actions, check [saved profiles and rollback](fleet.md#manage-access-from-the-console) first. Remove `FLEET_REQUIRE_PROFILE` and `FLEET_ACCESS_ADMINS` together if configured, then remove `FLEET_DASHBOARD_OPERATORS`, recreate the coordinator and verify **Read only**. This does not undo decisions already applied. Review voting permissions before leaving the deployment.

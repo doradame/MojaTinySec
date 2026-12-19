@@ -21,7 +21,24 @@ document.addEventListener("DOMContentLoaded", () => {
   const saved = history.state?.endpoints || {};
   if (names.includes(saved.probe)) probe.value = saved.probe;
   if (["0", "10", "25"].includes(saved.limit)) limit.value = saved.limit;
+  const mask = find("#flow-mask");
+  let masked = false;
+  try { masked = sessionStorage.getItem("fleet.hideIPs")==="1"; } catch { /* No browser storage. */ }
+  const aliases = new Map();
+  let sequence = 0;
+  function alias(ip) {
+    if (!aliases.has(ip)) aliases.set(ip, ++sequence);
+    return t("Peer","Nodo")+" "+String(aliases.get(ip)).padStart(2,"0");
+  }
+  function showMask() {
+    mask.setAttribute("aria-pressed",String(masked));
+    mask.textContent=masked?t("Show IPs","Mostra IP"):t("Hide IPs","Nascondi IP");
+    if (masked) search.value="";
+    tip.hidden=true;
+    tip.textContent="";
+  }
   search.value = saved.query || "";
+  showMask();
   let direction = ["in", "out"].includes(saved.direction) ? saved.direction : "both";
   let selected = saved.selected || "";
   let zoom = saved.zoom || 1, cx = saved.cx ?? 540, cy = saved.cy ?? 222.5;
@@ -32,8 +49,8 @@ document.addEventListener("DOMContentLoaded", () => {
   context.font = "600 12px system-ui, sans-serif";
 
   function remember() {
-    history.replaceState({...history.state, endpoints: {direction, selected, zoom, cx, cy,
-      animate, fit, aggregates: aggregates.checked, protocol: protocol.value, probe: probe.value, limit: limit.value, query: search.value}}, "");
+    history.replaceState({...history.state, endpoints: {direction, selected:masked?"":selected, zoom, cx, cy,
+      animate, fit, aggregates: aggregates.checked, protocol: protocol.value, probe: probe.value, limit: limit.value, query: masked?"":search.value}}, "");
   }
 
   function node(parent, tag, text = "") {
@@ -56,7 +73,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const country = iso => byISO.get(iso) || (iso === "-" ? t("Unlocated","Non localizzato") : iso);
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
   const hubKey = name => "probe/" + name;
-  const title = e => e.aggregate ? country(e.code) : (e.ip.includes(":") ? "[" + e.ip + "]" : e.ip) + (e.way === "out" ? ":" + e.port : "");
+  const title = e => e.aggregate ? country(e.code) : (masked ? alias(e.ip) : e.ip.includes(":") ? "[" + e.ip + "]" : e.ip) + (e.way === "out" ? ":" + e.port : "");
   const describe = e => e.aggregate ? t("Country total","Totale paese") : e.proto.toUpperCase() + (e.way === "in" ? " → :" + e.port : "");
   const stamp = seconds => new Date(seconds*1000).toISOString().slice(0,16).replace("T"," ") + " UTC";
   const sum = entries => entries.reduce((acc,r) => acc + r.count, 0);
@@ -80,6 +97,12 @@ document.addEventListener("DOMContentLoaded", () => {
   }));
 
   let routes=buildRoutes(), countries=buildCountries();
+  mask.onclick=()=>{
+    masked=!masked;
+    try { sessionStorage.setItem("fleet.hideIPs",masked?"1":"0"); } catch { /* Tab storage unavailable. */ }
+    showMask();
+    update();
+  };
 
   // Keep the most active entries, reserving room for both directions and
   // explicit source IPs even if the historical country totals dwarf them.
@@ -231,6 +254,10 @@ document.addEventListener("DOMContentLoaded", () => {
           t("Executable unavailable · no verified socket match or reporting off",
             "Eseguibile assente · socket non verificato o rilevamento disattivato"));
         else node(card,"small",t("Public source · destination port on probe","Sorgente pubblica · porta di arrivo sulla sonda"));
+        if (masked) {
+          node(card,"small",t("Show IPs to investigate or manage blocks.","Mostra gli IP per indagare o gestire i blocchi."));
+          continue;
+        }
         const peer = {probe:r.name,destination:r.ip};
         if (r.way === "out") link(card,t("Details","Dettagli"),{...peer,protocol:r.proto,port:r.port});
         if (manage.includes(r.name)) {
@@ -921,6 +948,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if(!span)url.searchParams.delete("span");
       url.hash=location.hash;
       history.replaceState(history.state,"",url);
+      for (const ip of aliases.keys()) if (!Object.hasOwn(addresses,ip)) aliases.delete(ip);
       routes=buildRoutes();countries=buildCountries();
       if(changed)fit=true;
       highlighted="";tip.hidden=true;

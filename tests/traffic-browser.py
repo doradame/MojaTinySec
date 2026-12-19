@@ -1,18 +1,42 @@
 # SPDX-License-Identifier: MIT
 """Optional loopback browser smoke test. Run with PYTHONPATH=. and Playwright Chromium."""
 
+import os
+from pathlib import Path
 from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 from test_egress_desk import EgressDeskTests, hub
 
+import mojatinysec as core
+import mojatinysec_fleet as fleet
+from mojatinysec_access import Access
 from mojatinysec_egress import routes
+
+
+def snapshot(tab, name):
+    if folder := os.getenv("MTS_BROWSER_PREVIEWS"):
+        tab.screenshot(path=Path(folder) / (name + ".png"), full_page=True)
 
 
 def verify(t):
     t.server.inspector = None
     t.desk.block_admins = {"alice"}
-    hub.sync(t.state, t.credential, {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}, t.now)
+    t.server.access = Access("alice", t.origin, t.server)
+    t.server.actions.access = t.server.access
+    cfg = core.Config(raw={
+        "mode": "enforce", "scope": {"interfaces": ["eth0"], "tcp": [80, 443]},
+        "sources": [{"name": "edge", "path": "/test", "format": "json"}],
+        "fleet": {"credentials": "/unused", "report_services": True, "rules": ["login-failures"]},
+        "rules": [
+            {"name": "login-failures", "hits": 5, "statuses": [401], "methods": ["POST"], "paths": ["/login"]},
+            {"name": "git-config-probe", "paths": ["/.git/config"], "statuses": [403, 404], "ban_seconds": 3600},
+            {"name": "scanner-errors", "hits": 12, "statuses": [404], "window_seconds": 30},
+        ],
+    })
+    info = {"identity": fleet.identity(), "inventory": core.fleet_inventory(cfg)}
+    hub.sync(t.state, t.credential, {"mode": "observe", "signals": [], "applied": 0,
+                                    "feed_version": None, "probe_info": info}, t.now)
     points = {
         "192.0.2.1": [578, 136, "Roma", "IT"],
         "198.51.100.3": [305, 114, "Montréal", "CA"],
@@ -34,12 +58,13 @@ def verify(t):
     with patch.object(routes, "geography", geo), sync_playwright() as pw:
         browser = pw.chromium.launch(args=["--no-zygote", "--disable-gpu", "--disable-background-networking"])
         tab = browser.new_page(
-            viewport={"width": 1420, "height": 1000}, extra_http_headers={"X-MojaTinySec-Admin": "alice"}
+            viewport={"width": 1420, "height": 1000}, extra_http_headers={"X-MojaTinySec-Admin": "alice", fleet.EDGE_PEER_HEADER: "192.0.2.10"}
         )
         tab.set_default_timeout(8000)
         tab.clock.install()
         origin = "http://127.0.0.1:" + str(t.server.server_port)
         t.desk.origin = origin
+        t.server.access.origin = origin
         errors = []
         tab.on("pageerror", lambda error: errors.append(str(error)))
         tab.goto(origin + "/?lang=it&refresh=30")
@@ -48,6 +73,11 @@ def verify(t):
             tab.set_viewport_size({"width": width, "height": 920})
             tab.clock.run_for(300)
             assert tab.evaluate("document.documentElement.scrollWidth") <= width
+        tab.locator("#flow-mask").click()
+        expect(tab.locator("#flow-mask")).to_have_attribute("aria-pressed", "true")
+        expect(tab.locator("#traffic-map")).not_to_contain_text("192.0.2.1")
+        expect(tab.locator("#traffic-map")).not_to_contain_text("8.8.8.8")
+        snapshot(tab, "masked")
         tab.locator("#room").click()
         tab.locator("#flow-search").fill("nginx")
         tab.locator(".flow-row").first.click()
@@ -56,6 +86,8 @@ def verify(t):
         expect(tab.locator("#live-status")).to_contain_text("Live")
         assert tab.locator("#flow-search").input_value() == "nginx"
         assert "nginx" in tab.locator(".flow-detail").inner_text()
+        expect(tab.locator(".flow-detail")).not_to_contain_text("192.0.2.1")
+        assert not tab.locator(".flow-detail a[href*=destination]").count()
         tab.keyboard.press("Escape")
 
         def unavailable(route):
@@ -81,7 +113,48 @@ def verify(t):
         tab.locator(".out-search button").click()
         expect(tab.locator(".out-filter > summary")).to_contain_text("demo")
         expect(tab.locator("#peer-blocks")).to_be_visible()
+        tab.locator("nav").get_by_role("link", name="Sonde", exact=True).click()
+        tab.locator("table a[href*='view=rules']").first.click()
+        expect(tab.locator(".book")).to_contain_text("login-failures")
+        tab.locator(".guide summary").click()
+        tab.locator(".rule-item summary").first.click()
+        expect(tab.locator(".rule-item[open]")).to_contain_text("HTTP · 401")
+        snapshot(tab, "rules")
+        tab.set_viewport_size({"width": 390, "height": 840})
+        assert tab.evaluate("document.documentElement.scrollWidth") <= 390
+        snapshot(tab, "rules-mobile")
+        tab.locator(".page-menu summary").click()
+        expect(tab.locator(".page-menu").get_by_role("link", name="Sonde", exact=True)).to_be_visible()
+        tab.locator(".page-menu summary").click()
+        tab.locator(".rule-item[open] a").click()
+        expect(tab.locator("input[name=rule]")).to_have_value("login-failures")
+        tab.set_viewport_size({"width": 1280, "height": 940})
+        tab.goto(origin + "/?lang=it&view=access&new=1")
+        tab.locator("input[name=username]").fill("lea")
+        tab.locator("textarea[name=networks]").fill("192.0.2.7, 2001:db8:20::/64")
+        tab.locator("#access-editor select[name=p0]").select_option("read")
+        tab.mouse.move(0, 0)
+        snapshot(tab, "access")
+        tab.locator(".acl-save button").click()
+        expect(tab.locator(".confirm")).to_contain_text("2001:db8:20::/64")
+        tab.locator(".confirm button").click()
+        expect(tab.locator("#access-saved")).to_be_visible()
+        tab.locator("details.acl-start summary").click()
+        expect(tab.locator(".acl-start pre")).to_contain_text("/users.yml lea")
+        tab.set_viewport_size({"width": 390, "height": 840})
+        assert tab.evaluate("document.documentElement.scrollWidth") <= 390
+        tab.set_viewport_size({"width": 1280, "height": 940})
+        for view in ("nodes", "health", "services", "events", "history", "rules", "access", "egress"):
+            tab.goto(origin + "/?view=" + view + "&lang=en")
+            tab.locator(".guide summary").click()
+            expect(tab.locator(".guide-links")).to_be_visible()
+            tab.set_viewport_size({"width": 390, "height": 840})
+            assert tab.evaluate("document.documentElement.scrollWidth") <= 390, view
+            tab.set_viewport_size({"width": 1280, "height": 940})
         tab.goto(origin + "/?lang=en")
+        expect(tab.locator("#flow-mask")).to_have_text("Show IPs")
+        tab.locator("#flow-mask").click()
+        expect(tab.locator("#traffic-map")).to_contain_text("192.0.2.1")
         tab.wait_for_selector(".flow-row")
         tab.locator("#flow-help summary").click()
         tab.context.set_extra_http_headers({"X-MojaTinySec-Admin": "other"})

@@ -83,8 +83,9 @@ SERVICES = "services-v1"
 EGRESS = "egress-v1"
 FLOW_CONTEXT = "flow-context-v2"
 FLOW_ENDPOINTS = "flow-endpoints-v1"
+RULEBOOK = "ban-rules-v1"
 CAPABILITIES = ("quarantines-v1", "signals-v1", "reportedip-v1", HTTP_GUARDS, PROBE_INFO, SIGNAL_ACK,
-                QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS, PULSE, SERVICES)
+                QUORUM_PROOF, LOCAL_BANS, WATCHDOG, WATCHDOG_ACTIONS, PULSE, SERVICES, RULEBOOK)
 CAPABILITY_LABELS = {
     "quarantines-v1": "Fleet quarantines",
     "signals-v1": "Rule votes",
@@ -97,6 +98,7 @@ CAPABILITY_LABELS = {
     WATCHDOG_ACTIONS: "Signed watchdog response support",
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
+    RULEBOOK: "Ban rule summaries",
     SIGNAL_ACK: "Signal acknowledgments",
     QUORUM_PROOF: "Signed quorum evidence",
 }
@@ -125,13 +127,77 @@ def peer_identity(raw):
     return raw
 
 
+def rulebook(config, rules, sources, trial):
+    """Bounded policy metadata. No URLs, filesystem paths, raw events or credentials."""
+    ports = {key: sorted(set(values)) for key, values in config.default_ports.items()}
+    expose = config.fleet_report_services and not trial
+    details = {}
+    for position, rule in enumerate(config.rules, 1):
+        if rule.name not in rules:
+            continue
+        selected = set(rule.sources)
+        scope = [i for i, s in enumerate(sources) if not selected or s["name"] in selected]
+        direct = sum(sources[i]["ingress"] == "direct" for i in scope)
+        methods = list(dict.fromkeys(rule.methods))
+        statuses = sorted(set(rule.statuses))
+        details[rule.name] = {
+            "order": position, "hits": rule.hits, "seconds": rule.window, "ban": rule.duration,
+            "distinct": rule.distinct_paths, "exact": len(rule.paths), "prefix": len(rule.prefixes),
+            "event": bool(rule.event), "direct": direct, "proxied": len(scope)-direct,
+            "sources": [i for i in scope if i < MAX_INVENTORY],
+            "methods": methods[:6], "statuses": statuses[:12],
+            "partial": len(methods) > 6 or len(statuses) > 12,
+            "vote": bool(direct and rule.name in config.fleet_rules)}
+    return {"tcp": ports["tcp"][:24] if expose else [], "udp": ports["udp"][:24] if expose else [],
+            "port_count": sum(map(len, ports.values())), "local_history": config.fleet_report_local_bans,
+            "rules": details}
+
+
+def validate_rulebook(summary, inv):
+    def number(n, low=0, high=2**31-1):
+        return type(n) is int and low <= n <= high
+
+    def valid(condition):
+        if not condition:
+            raise ValueError("invalid Fleet ban rule summary")
+
+    valid(isinstance(summary, dict) and set(summary) == {"tcp", "udp", "port_count", "local_history", "rules"}
+          and type(summary["local_history"]) is bool and number(summary["port_count"]))
+    for proto in ("tcp", "udp"):
+        ports = summary[proto]
+        valid(isinstance(ports, list) and len(ports) <= 24 and all(number(p, 1, 65535) for p in ports))
+    valid(len(summary["tcp"]) + len(summary["udp"]) <= summary["port_count"])
+    rules = summary["rules"]
+    valid(isinstance(rules, dict) and set(rules) == set(inv["local_rules"]))
+    for key, r in rules.items():
+        valid(isinstance(r, dict) and set(r) == {"order", "hits", "seconds", "ban", "distinct", "exact", "prefix",
+              "event", "direct", "proxied", "sources", "methods", "statuses", "partial", "vote"})
+        valid(number(r["order"], 1, inv["local_rule_count"]) and number(r["hits"], 1, 100)
+              and number(r["seconds"], 1, 3600) and number(r["ban"], 1, 604800)
+              and all(number(r[k]) for k in ("direct", "proxied", "exact", "prefix"))
+              and all(type(r[k]) is bool for k in ("event", "distinct", "vote", "partial")))
+        valid(isinstance(r["methods"], list) and len(r["methods"]) <= 6 and all(name(m) for m in r["methods"])
+              and isinstance(r["statuses"], list) and len(r["statuses"]) <= 12
+              and all(number(s, 100, 599) for s in r["statuses"]))
+        indices = r["sources"]
+        valid(isinstance(indices, list) and len(indices) <= MAX_INVENTORY
+              and all(number(i, 0, len(inv["sources"])-1) for i in indices) and indices == sorted(set(indices)))
+        for ingress in ("direct", "proxied"):
+            valid(sum(inv["sources"][i]["ingress"] == ingress for i in indices) <= r[ingress])
+        missing = r["direct"] + r["proxied"] - len(indices)
+        valid(0 <= missing <= inv["source_count"] - len(inv["sources"])
+              and (not r["vote"] or r["direct"]) and (key in inv["vote_rules"]) == r["vote"]
+              and (not r["distinct"] or 2 <= r["hits"] <= r["exact"] and not r["prefix"])
+              and (r["exact"] or r["prefix"] or r["event"] or r["statuses"]))
+
+
 def probe_info(raw):
     if not isinstance(raw, dict) or set(raw) != {"identity", "inventory"}:
         raise ValueError("invalid Fleet Guard probe information")
     peer_identity(raw["identity"])
     inv = raw["inventory"]
     if (not isinstance(inv, dict)
-            or set(inv) != {"policy_mode", "trial", "sources", "source_count", "vote_rules",
+            or set(inv) - {"rulebook"} != {"policy_mode", "trial", "sources", "source_count", "vote_rules",
                             "vote_rule_count", "local_rules", "local_rule_count", "reportedip", "http_guard_sources"}
             or inv["policy_mode"] not in ("observe", "enforce")
             or type(inv["trial"]) is not bool or type(inv["reportedip"]) is not bool
@@ -148,6 +214,8 @@ def probe_info(raw):
         name(source["name"])
     for rule in inv["local_rules"] + inv["vote_rules"]:
         name(rule)
+    if "rulebook" in inv:
+        validate_rulebook(inv["rulebook"], inv)
     return raw
 
 
@@ -646,10 +714,15 @@ class Probe:
     def exchange(self, base, guards):
         base = self.vote_payload(base)
         extensions = {}
+        book = None
         if self.coordinator and self.coordinator["protocol"] == PROTOCOL and time.monotonic() >= self.retry_extensions_at:
             capabilities = self.coordinator["capabilities"]
             if self.inventory is not None and PROBE_INFO in capabilities:
-                extensions["probe_info"] = {"identity": identity(egress=self.report_egress), "inventory": self.inventory}
+                inventory = self.inventory.copy()
+                if RULEBOOK in capabilities:
+                    book = inventory.get("rulebook")
+                inventory.pop("rulebook", None)
+                extensions["probe_info"] = {"identity": identity(egress=self.report_egress), "inventory": inventory}
             if guards is not None and HTTP_GUARDS in capabilities:
                 extensions["http_guards"] = guards
             if self.watchdog_actions and WATCHDOG_ACTIONS in capabilities:
@@ -710,6 +783,12 @@ class Probe:
                 if time.monotonic() >= self.egress_warn_at:
                     self.egress_warn_at = time.monotonic() + 300
                     self.audit.emit("egress_queue_unavailable", 4)
+        # Last priority. Older readers require the exact original inventory shape.
+        if book is not None:
+            report = extensions["probe_info"]["inventory"]
+            report["rulebook"] = book
+            if len(json.dumps(base | extensions, separators=(",", ":")).encode()) > MAX_REQUEST:
+                del report["rulebook"]
         signatures = extensions.get("vote_signatures")
         if signatures:
             self.vote_signature_ack_required = True

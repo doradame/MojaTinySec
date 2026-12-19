@@ -2791,6 +2791,7 @@ def fleet_inventory(config, trial=False):
     limit = common.MAX_INVENTORY
     return {"policy_mode": config.mode, "trial": bool(trial), "source_count": len(sources), "sources": sources[:limit],
             "local_rule_count": len(local_rules), "local_rules": local_rules[:limit],
+            "rulebook": probe_module().rulebook(config, local_rules[:limit], sources, trial),
             "vote_rule_count": len(rules), "vote_rules": rules[:limit], "reportedip": config.fleet_reportedip,
             "http_guard_sources": len(config.fleet_http_guards)}
 

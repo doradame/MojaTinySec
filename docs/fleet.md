@@ -4,7 +4,7 @@ Fleet Guard correlates selected log-triggered rules across MojaTinySec probes. T
 
 ## Fleet console
 
-For optional evidence review and follow-up checks, see [Inspector](inspector.md).
+Open the question below the navigation bar for help with the current task. On small screens, **Menu** shows the current section and opens the full list. The console keeps optional tools out of the menu when they are unavailable to your account. For optional evidence review and follow-up checks, see [Inspector](inspector.md).
 
 Open the coordinator URL after signing in. The console starts in the browser's preferred supported language and falls back to English. Choose **Italiano** or **English** in the header. Bookmark `/?lang=it` or `/?lang=en` to keep that preference. Links carry the language, filters and time range. Authelia stores its own language preference on the login hostname.
 
@@ -22,8 +22,12 @@ See [Fleet integrations](fleet-integrations.md) for network labels, manual IP ch
 | --- | --- |
 | Overview | Start with **Needs attention**. Check recent syncs, active quarantines, Pulse alerts and Watchdog coverage. Missing or stale measurements do not count as fresh. |
 | Probes | Choose a name to isolate one probe. Expand **Monitoring** to compare its version, negotiated features, sources, local rules and voting rules. Local policy and Fleet mode are independent. |
+| Ban rules | Pick a probe and expand a rule. Follow **Investigate events** to check that rule on the same probe. |
+| VPS & TLS | Check the listening address, port and ingress path against reported controls. Open the certificate and key exchange explanations separately. |
 | Health & exposure | Compare fresh Pulse samples, open Watchdog health and findings, inspect the latest action outcome and check temporary HTTP guards. Older probes may provide only part of this information. |
 | Investigate | Follow an address from a signal to its witnesses and active quarantine. Signals cover the last hour. The quorum window may be shorter. A reported local ban records a past event and may have expired. |
+| Outbound | Use **Filters** to select a probe, period and destination. Check attribution and sample coverage before learning a baseline or blocking a peer. |
+| Access | [Prepare a named profile and test the login](fleet-sso.md#add-a-user-and-restrict-their-network) with an access administrator. |
 | History | Switch between 24 hours and seven days. Compare gaps in heartbeat coverage with quarantine outcomes and reported local bans. |
 
 For example, select a probe, open **Investigate**, and enter a public IPv4 or IPv6 address and the exact rule name. IP and rule filters apply to event lists. A quarantine matches a probe and rule together only if the same witness reported both. Filters run before the 100-row limit per event list. The active quarantine count includes all matches.
@@ -54,12 +58,22 @@ A peer action opens [a separate review](egress.md#authorize-manual-peer-blocks).
 
 On a private coordinator behind the trusted Authelia gateway, set `FLEET_ACCESS_ADMINS` to a comma-separated list of exact Authelia usernames. Configure at least one `FLEET_DASHBOARD_OPERATORS` entry. Recreate only the coordinator after changing environment settings. The feature is off by default. Access administrators can grant themselves or other users Fleet operator, integration and network block privileges. Treat them as trusted administrators. Only deployment configuration controls this recovery role. Access administrators cannot be suspended in the console.
 
-1. Open **Access** and select a profile or choose **New**. Enter the exact identity returned by Authelia. Manage accounts, passwords and second factors in Authelia.
-2. Select global roles. **Fleet operator** allows voting and quarantine changes across Fleet. **Integration admin** manages the configured integration service. Authenticated users retain ordinary Fleet dashboard access unless suspended.
+1. Open **Access** and select a profile or choose **Add user**. Enter the exact identity returned by Authelia. Set allowed IPs or CIDRs for that person. An empty field accepts any network after SSO. Follow the [login and network checks](fleet-sso.md#add-a-user-and-restrict-their-network) before enabling a new account.
+2. Select global roles. **Fleet operator** allows voting and quarantine changes across Fleet. **Integration admin** manages the configured integration service. By default other authenticated dashboard users retain general read access. Set `FLEET_REQUIRE_PROFILE=1` to require a named profile, including profiles provided by deployment defaults.
 3. Choose map and outbound permissions per probe. **Read** includes observations, **Manage** adds baseline and review actions, and **Manage and block** adds peer blocks when the probe supports them. Both write levels require the global operator role. Choose **All current and future probes** to replace the individual selection with one level for every active probe, including future enrollments. Returning to per-probe mode captures only the current list.
 4. Review the effective permissions and confirm within three minutes. A concurrent change or a change to the probe list requires reopening the editor. Suspension denies subsequent Fleet requests, including exports. It leaves the Authelia account and previously applied rules intact.
 
-Profiles inherit the deployment's operator, integration, block and outbound settings until first saved. A saved profile overrides those settings for that username and persists in the coordinator SQLite database. Changes apply immediately on the single coordinator. The console displays the last 20 changes and stores the last 500. Back up the database before upgrades. Disabling access administration or rolling back to a build without it returns to environment permissions, including for previously suspended identities. Reconcile those grants before rollback.
+Profiles inherit the deployment's operator, integration, block and outbound settings until first saved. A saved profile overrides those settings for that username and persists in the coordinator SQLite database. Changes apply immediately on the single coordinator. The console displays the last 20 changes and stores the last 500. Back up the database before upgrades. With Authelia, disabling the editor restores environment role grants but retains saved suspensions and network restrictions. Strict profile mode requires the editor. Older builds may reject newer profiles or ignore these controls. Before downgrading, enforce equivalent restrictions independently at the gateway, reconcile role grants and restore a compatible private backup or clear network fields using the current editor. Keep the gateway closed to unverified users until denial tests pass.
+
+## Explain a ban
+
+1. Open **Probes → Ban rules** (**Sonde → Regole di ban**). Pick one probe. Check the report time, local policy, Fleet mode, voting state and quorum separately. A stale report describes an earlier configuration.
+2. Expand a rule. The probe checks the rules in order. A request can match an exact path **or** a prefix. All other configured conditions must also hold. The first rule to reach its threshold wins. A rule can count matching events or distinct paths within its time window. Counters are separate per rule, log source and client (one IPv4 address or one IPv6 /64). Local allow rules take precedence.
+3. Read the effect. For example, five matching events in one minute on a direct source can trigger a 15-minute local ban in `enforce`. In `observe` the probe can still vote for an eligible direct match. Proxied sources only observe. A trial pauses voting. The shared quarantine targets one address and has its own quorum and expiry. The receiving probe needs Fleet enforcement to drop the address.
+4. Choose **Investigate events**. Check the witness list and times. Follow a rule name back to its latest reported settings. An older event may predate a policy change. If the event is missing, check the selected period, [local reporting](#local-ban-history) and the probe journal.
+5. Check **VPS & TLS** for current port coverage and **Health & exposure** for missing reports. Standard ban ports exclude separate geographic port policies. Manual traffic blocks have [their own scope](egress.md#authorize-manual-peer-blocks). Use `status` and `doctor` on the host for live checks.
+
+After both sides negotiate `ban-rules-v1`, the probe includes a summary for up to 24 rules and 24 named sources. Method and status lists show up to six and twelve values respectively. Path and prefix counts, and the presence of an application event condition, replace the actual strings. Standard port numbers appear only with `fleet.report_services` outside a trial, up to 24 per protocol. The summary yields to other reports within the 32 KiB request limit. When only names arrive, check **Monitoring** and the next sync before inspecting the local configuration. Fleet cannot reconstruct missing thresholds from a rule name.
 
 ## Local ban history
 

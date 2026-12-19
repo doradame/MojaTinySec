@@ -23,6 +23,8 @@ The optional Fleet Guard SSO stack builds Caddy and Authelia from upstream relea
 
 The Authelia image uses Ubuntu packages with their own terms and notices under `/usr/share/doc`. It includes the MIT-licensed `su-exec` launch helper from the upstream Authelia image. [Ubuntu package notices](https://ubuntu.com/project/docs/how-ubuntu-is-made/concepts/debian-directory/) · [su-exec license](examples/fleet-sso/su-exec.LICENSE)
 
+The optional Authelia login helper uses [PyYAML](https://github.com/yaml/pyyaml/blob/main/LICENSE) and [argon2-cffi](https://github.com/hynek/argon2-cffi/blob/main/LICENSE), both MIT licensed. Install them separately on the SSO host. Consult the distribution packages for their native dependencies and notices.
+
 ## IP geolocation and reputation data
 
 - **IPinfo Lite.** Network and country data by [IPinfo](https://ipinfo.io/), licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The optional coordinator downloads the [database](https://ipinfo.io/developers/ipinfo-lite-database) separately or queries the [Lite API](https://ipinfo.io/developers/lite-api) on request. Fleet selects fields, normalizes AS numbers and can combine them with recorded observations. Credit IPinfo, indicate changes and apply the share-alike terms when distributing adapted data. [Provider FAQ](https://community.ipinfo.io/t/ipinfo-lite-faq/6768)

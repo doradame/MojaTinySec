@@ -193,6 +193,12 @@ def create_invite(path, probe, now=None, *, observer=False, save_credential=None
     return invitation
 
 
+class ProfileError(ValueError):
+    def __init__(self, lang, user, new, english, italian):
+        self.lang, self.user, self.new = lang, user, new
+        super().__init__(italian if lang == "it" else english)
+
+
 class Denied(ValueError):
     pass
 
@@ -762,6 +768,9 @@ class Coordinator(ThreadingHTTPServer):
             except (ImportError, ValueError, OSError, sqlite3.Error, TypeError, RecursionError):
                 self.egress = None
                 self.emit("fleet_egress_unavailable")
+        self.restricted_profiles = {}
+        if os.getenv("FLEET_REQUIRE_PROFILE", "0") != "0" and not os.getenv("FLEET_ACCESS_ADMINS"):
+            raise ValueError("FLEET_REQUIRE_PROFILE requires FLEET_ACCESS_ADMINS")
         if managers := os.getenv("FLEET_ACCESS_ADMINS"):
             from mojatinysec_access import Access
 
@@ -771,6 +780,10 @@ class Coordinator(ThreadingHTTPServer):
             self.actions.access = self.access
             if self.integrations:
                 self.integrations.access = self.access
+        elif dashboard_auth == "authelia":
+            from mojatinysec_access import retained_networks
+
+            self.restricted_profiles = retained_networks(path)
         self.slots = BoundedSemaphore(MAX_CONNECTIONS)
         self.peer_lock = Lock()
         self.peers = Counter()
@@ -922,6 +935,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         self.edge_peer = None
+        self.dashboard_peer = None
         super().setup()
         self.deadline = time.monotonic() + HTTP_DEADLINE
         self.rfile.close()
@@ -939,6 +953,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(peers) != 1 or len(peers[0]) > 45 or "%" in peers[0]:
                 raise ValueError
             peer = peer_network(peers[0])
+            address = ipaddress.ip_address(peers[0])
+            self.dashboard_peer = getattr(address, "ipv4_mapped", None) or address
         except ValueError:
             self.respond(400, {"error": "invalid gateway peer"})
             return False
@@ -1013,8 +1029,16 @@ class Handler(BaseHTTPRequestHandler):
             self.server.emit("fleet_dashboard_auth_failed", peer=self.client_address[0], gateway=True)
             self.respond(403, {"error": "dashboard requires the authenticated gateway"})
             return None
-        if self.server.access and self.server.access.suspended(identities[0]):
-            self.respond(403, {"error": "Fleet access suspended"})
+        admitted = True
+        if self.server.access:
+            admitted = self.server.access.admits(identities[0], self.dashboard_peer)
+        elif profile := self.server.restricted_profiles.get(identities[0]):
+            from mojatinysec_access import matches
+
+            admitted = not profile["suspended"] and matches(profile.get("networks"), self.dashboard_peer)
+        if not admitted:
+            self.server.emit("fleet_dashboard_access_denied", actor=identities[0], gateway=True)
+            self.respond(403, {"error": "Fleet access denied. Check profile and network. / Verifica profilo e rete."})
             return None
         return identities[0]
 
@@ -1045,7 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not access or ("user" in options and options["user"] not in manager.records):
                     self.respond(404, {"error": "not found"})
                     return
-                access = manager.render(actor, options, now)
+                access = manager.render(actor, options, now, self.dashboard_peer)
             actions = self.server.actions
             form = actions.forms(actor, now, options["lang"]) if actions else None
             data = dashboard_data(self.server.path, now, days=7 if options.get("range") == "7d" else 1,
@@ -1115,10 +1139,16 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(int(lengths[0]))
             if len(raw) != int(lengths[0]):
                 raise ValueError
-            content = actions.submit(self.server, actor, raw.decode("ascii"), int(time.time()))
+            if self.server.access and not self.server.access.admits(actor, self.dashboard_peer):
+                raise ValueError
+            extra = {"peer": self.dashboard_peer} if access else {}
+            content = actions.submit(self.server, actor, raw.decode("ascii"), int(time.time()), **extra)
             if inspector or ((outbound or access) and content.startswith("/?")):
                 self.respond(303, {}, headers=(("Location", content),))
                 return
+        except ProfileError as error:
+            self.server.emit("fleet_action_denied", actor=actor)
+            self.respond(403, actions.error_page(error), "text/html; charset=utf-8")
         except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
             self.server.emit("fleet_action_denied", actor=actor)
             self.respond(403, {"error": "Action unavailable. Refresh Fleet Guard. / Aggiorna Fleet Guard e riprova."})

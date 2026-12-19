@@ -8,6 +8,10 @@ MojaTinySec's main security boundaries are firewall enforcement, trusted client-
 
 Fleet Guard trusts the private Authelia gateway to authenticate administrators and replace browser-supplied identity headers. [Optional console operators](docs/fleet-sso.md#optional-console-actions) can withdraw shared quarantines and change voting permissions. Protect the gateway, coordinator network namespace and operator list accordingly. Treat dashboard exports as sensitive operational data.
 
+[Per-user network restrictions](docs/fleet-sso.md#add-a-user-and-restrict-their-network) depend on the exact authenticated username and the socket peer supplied by the trusted loopback gateway. Verify the gateway replaces incoming headers and receives a meaningful peer. The IPv6 rate-limit bucket remains separate from address matching. A blank network list permits any origin after SSO. Enable mandatory profiles to deny unlisted users. Shared Basic credentials cannot enforce individual restrictions. The local user helper belongs on the SSO host. The coordinator must never have write access to the identity database.
+
+Treat profile history, rule summaries and filtered URLs as private operational data. Hiding map addresses changes presentation only. Authorized browsers still receive the original addresses.
+
 ## Optional traffic visibility and manual blocks
 
 Treat endpoint history, process basenames, deployment labels and reasons as private operational data. Grant map access per probe. Search filters narrow the display after data reaches the authorized browser. A suspended viewer may retain a previously delivered page or export. Protect the private coordinator listener even when the authenticated gateway is public.

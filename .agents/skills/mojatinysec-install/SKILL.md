@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Fleet Control Room, process names, inbound traffic coverage, per-probe access, manual peer blocks, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including IPinfo, dashboard auto-refresh, remembered sessions, Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Fleet Control Room, process names, inbound traffic coverage, per-probe access, ban rule explanations, map privacy, SSO user provisioning and per-user IP restrictions, manual peer blocks, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including IPinfo, dashboard auto-refresh, remembered sessions, Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
 ---
 
 # Install MojaTinySec
@@ -76,6 +76,8 @@ Check `mojatinysec --profile` on the installed host when supported. This describ
 - For a temporary request guard on Caddy, Nginx, or Apache, verify the intended virtual host, proxy check and reload commands, exact operation, and UTC expiry. Review matching log counts before activation. Use the same operator for guard changes that share a proxy configuration, and let an active validation or restoration finish before editing the proxy directly. Test the selected operation and an unaffected operation on the first proxy. [HTTP guard guide](../../../docs/http-guard.md)
 
 ## Fleet Guard
+
+- For “aggiungi un utente”, “limita gli accessi”, “nascondi gli IP” or “perché ha bannato”, follow the [guided console workflows](references/fleet-coordinator.md#guide-an-operator-through-the-console). Explain the next step, who performs it and the expected result in the operator’s language. Keep SSO credentials off chat.
 
 - For “aggiornamento automatico”, “ricordami 30 giorni”, IP context or web service settings, use [Fleet console and integration checks](references/fleet-coordinator.md#console-preferences-and-integrations). Keep IPinfo on the coordinator. Distinguish the user's display preference from a service upgrade or a scheduled reminder.
 

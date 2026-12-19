@@ -2,11 +2,14 @@
 """Fleet console permissions. Authentication and the recovery administrators stay external."""
 
 import hmac
+import ipaddress
 import json
+import os
+import re
 from urllib.parse import parse_qsl, urlencode
 
 from mojatinysec_console import Actions, clock, esc, page, pill
-from mojatinysec_coordinator import database
+from mojatinysec_coordinator import ProfileError, database
 from mojatinysec_fleet import ADMIN_IDENTITY, MAX_PROBES, NAME
 
 LEVELS = ("none", "read", "manage", "block")
@@ -24,9 +27,49 @@ def require(condition):
         raise ValueError("Invalid or outdated access change")
 
 
+def networks(text):
+    """Accept an exact address or a strictly aligned network. Empty means unrestricted."""
+    require(isinstance(text, str) and len(text) <= 1800)
+    entries = text.replace(",", " ").split()
+    require(len(entries) <= 32 and (entries or not text.strip()))
+    result = []
+    for value in entries:
+        require(re.fullmatch(r"[a-fA-F0-9:.]+(?:/[0-9]{1,3})?", value))
+        net = ipaddress.ip_network(value)
+        require(net.prefixlen and not net.is_multicast and not net.network_address.is_unspecified)
+        if net.version == 6:
+            require(not net.overlaps(ipaddress.ip_network("::ffff:0:0/96")))
+        canonical = str(net.network_address) if net.num_addresses == 1 else str(net)
+        if canonical not in result:
+            result.append(canonical)
+    return result
+
+
+def retained_networks(path):
+    """Removing the editor must not silently open restricted profiles."""
+    with database(path) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fleet_access'").fetchone():
+            return {}
+        restrictions = {}
+        for user, data in db.execute("SELECT username,policy FROM fleet_access"):
+            record = json.loads(data)
+            validate(record)
+            if record.get("networks") or record["suspended"]:
+                restrictions[user] = record
+        return restrictions
+
+
+def matches(entries, peer):
+    return not entries or peer is not None and any(peer in ipaddress.ip_network(net) for net in entries)
+
+
 def validate(record):
-    require(isinstance(record, dict) and set(record) == {"operator", "integration", "suspended", "all", "probes"})
+    require(isinstance(record, dict) and set(record) - {"networks"} == {"operator", "integration", "suspended", "all", "probes"})
     require(all(type(record[k]) is bool for k in ("operator", "integration", "suspended")))
+    if "networks" in record:
+        entries = record["networks"]
+        require(isinstance(entries, list) and all(isinstance(n, str) for n in entries)
+                and networks(" ".join(entries)) == entries)
     probes = record["probes"]
     require(isinstance(probes, dict) and len(probes) <= MAX_PROBES and record["all"] in LEVELS)
     require(record["all"] == "none" or not probes)
@@ -61,6 +104,10 @@ def describe(record, lang):
     roles.append(("Operatore" if it else "Operator") if record["operator"] else ("Lettore" if it else "Reader"))
     if record["integration"]:
         roles.append("Admin integrazioni" if it else "Integration admin")
+    if allowed := record.get("networks"):
+        roles.append(("Reti ammesse · " if it else "Allowed networks · ") + ", ".join(allowed))
+    else:
+        roles.append("Qualsiasi rete dopo SSO" if it else "Any network after SSO")
     levels = labels(lang)
     if record["all"] != "none":
         roles.append(("Tutte le sonde, anche future" if it else "All current and future probes") + " · " + levels[record["all"]])
@@ -80,6 +127,9 @@ class Access(Actions):
     def __init__(self, names, url, server):
         super().__init__(names, url)
         self.server = server
+        strict = os.getenv("FLEET_REQUIRE_PROFILE", "0")
+        require(strict in ("0", "1"))
+        self.require_profile = strict == "1"
         desk = server.desk
         self.defaults = {}
         users = self.operators | server.actions.operators
@@ -102,6 +152,21 @@ class Access(Actions):
                 validate(record)
                 records[user] = record
             self.records = records
+
+    def admits(self, actor, peer):
+        record = self.records.get(actor)
+        if record is None:
+            return not self.require_profile
+        return not self.suspended(actor) and matches(record.get("networks"), peer)
+
+    @staticmethod
+    def error_page(error):
+        it = error.lang == "it"
+        back = esc(address(error.lang, "" if error.new else error.user, error.new))
+        return page(error.lang, f"""<main class="confirm"><section>
+        <h2>{"Profilo invariato" if it else "Profile unchanged"}</h2><p>{esc(error)}</p>
+        <a class="term" href="{back}#access-editor">← {"Riapri il profilo" if it else "Reopen profile"}</a>
+        </section></main>""")
 
     def suspended(self, actor):
         return actor not in self.operators and self.records.get(actor, {}).get("suspended", False)
@@ -135,7 +200,7 @@ class Access(Actions):
     def token(self, actor, values, names):
         return self.signature(self.key, actor, [values, names])
 
-    def render(self, actor, options, now):
+    def render(self, actor, options, now, peer=None):
         require(actor in self.operators)
         with self.lock, database(self.server.path) as db:
             names = self.names(db)
@@ -147,9 +212,9 @@ class Access(Actions):
         lang = options["lang"]
         base = {"stage": "review", "subject": user, "revision": revision, "lang": lang, "expires": str(now+900)}
         base["sig"] = self.token(actor, base, names)
-        return editor(lang, actor, records, user, names, base, log, self.operators, self.server)
+        return editor(lang, actor, records, user, names, base, log, self.operators, self.server, peer)
 
-    def submit(self, server, actor, body, now):
+    def submit(self, server, actor, body, now, peer=None):
         require(actor in self.operators)
         pairs = parse_qsl(body, strict_parsing=True, keep_blank_values=True, max_num_fields=MAX_PROBES+16, errors="strict")
         values = dict(pairs)
@@ -158,6 +223,7 @@ class Access(Actions):
         lang, target = values["lang"], values["subject"]
         require(lang in ("en", "it") and now <= int(values["expires"]) <= now+900)
         with self.lock, database(server.path) as db:
+            require(self.admits(actor, peer))
             db.execute("BEGIN IMMEDIATE")
             names = self.names(db)
             require(len(names) <= MAX_PROBES)
@@ -167,11 +233,15 @@ class Access(Actions):
             expected = self.token(actor, base if stage == "review" else values, names)
             require(sig.isascii() and hmac.compare_digest(sig, expected) and base["revision"] == self.revision(db))
             fields = {"p"+str(i) for i in range(len(names))}
-            allowed = set(base) | fields | {"operator", "integration", "suspended", "all"}
+            allowed = set(base) | fields | {"operator", "integration", "suspended", "all", "networks"}
             if not target:
                 target = values["username"]
                 allowed.add("username")
-                require(ADMIN_IDENTITY.fullmatch(target) and target not in self.records and len(self.records) < 256)
+                if not ADMIN_IDENTITY.fullmatch(target) or target in self.records:
+                    raise ProfileError(lang, "", True,
+                                       "Check the exact SSO username. For an existing profile, select it in Profiles.",
+                                       "Controlla il nome utente SSO esatto. Se il profilo esiste già, selezionalo in Profili.")
+                require(len(self.records) < 256)
             else:
                 require(target in self.records)
             require(values.keys() <= allowed and fields <= values.keys())
@@ -191,8 +261,22 @@ class Access(Actions):
                 if record["all"] != "none":
                     record["all"] = "read"
                 record["probes"] = dict.fromkeys(record["probes"], "read")
-            validate(record)
             previous = self.records.get(target)
+            require("networks" in values or not (previous and previous.get("networks")))
+            try:
+                entries = networks(values.get("networks", ""))
+            except ValueError:
+                raise ProfileError(lang, target, not previous,
+                                   "Enter up to 32 individual IPs or aligned CIDRs, such as 192.0.2.7 or 192.0.2.0/24.",
+                                   "Inserisci fino a 32 IP o reti CIDR allineate, ad esempio 192.0.2.7 o 192.0.2.0/24.") from None
+            if entries:
+                if peer is None or actor == target and not matches(entries, peer):
+                    raise ProfileError(lang, target, not previous,
+                                       "Check the trusted gateway address. Your own profile must include your current IP.",
+                                       "Controlla l’indirizzo del gateway fidato. Il tuo profilo deve includere il tuo IP attuale.")
+                record["networks"] = entries
+                values["networks"] = ", ".join(entries)
+            validate(record)
             if stage == "review":
                 values.update(stage="apply", expires=str(now+180))
                 values["sig"] = self.token(actor, values, names)
@@ -204,7 +288,7 @@ class Access(Actions):
             db.commit()
             self.records = {**self.records, target: record}
         server.emit("fleet_access_changed", actor=actor, username=target, suspended=record["suspended"],
-                    operator=record["operator"], integration=record["integration"], future=record["all"])
+                    operator=record["operator"], integration=record["integration"], future=record["all"], networks=len(entries))
         return address(lang, target) + "#access-saved"
 
 
@@ -220,17 +304,20 @@ def confirmation(lang, user, old, new, values, reduced):
     elif new["suspended"]:
         warning = ("La sospensione nega l’accesso a Fleet. I blocchi esistenti restano attivi."
                    if it else "Suspension denies Fleet access. Existing blocks remain active.")
+    if old and old.get("networks") and not new.get("networks"):
+        warning += (" La limitazione di rete verrà rimossa." if it else " The network restriction will be removed.")
     before = describe(old, lang) if old else ("Nuovo profilo" if it else "New profile")
     back = esc(address(lang, user if old else "", not old))
     return page(lang, f"""<main class="confirm"><a href="{back}">← {"Indietro" if it else "Back"}</a>
     <section><h2>{"Verifica permessi" if it else "Review access"}</h2><p>{esc(user)}</p>
+    <p>{"Conferma entro 3 minuti. Controlla in particolare reti e privilegi globali." if it else "Confirm within 3 minutes. Check the networks and global privileges carefully."}</p>
     <h3>{"Prima" if it else "Before"}</h3><p>{before}</p>
     <h3>{"Dopo" if it else "After"}</h3><p>{describe(new, lang)}</p><p><strong>{warning}</strong></p>
     <form method="post" action="/admin/access">{hidden(values)}
     <button>{"Conferma modifiche" if it else "Confirm changes"}</button></form></section></main>""")
 
 
-def editor(lang, actor, records, user, names, base, log, admins, server):
+def editor(lang, actor, records, user, names, base, log, admins, server, peer):
     def t(en, it):
         return it if lang == "it" else en
 
@@ -259,6 +346,8 @@ def editor(lang, actor, records, user, names, base, log, admins, server):
             t("Operator", "Operatore") if profile["operator"] else t("Reader", "Lettore"))
         current = ' aria-current="true"' if name == user else ""
         you = t(" · You", " · Tu") if actor == name else ""
+        if profile.get("networks"):
+            tag += " · " + t("Restricted network", "Reti limitate")
         people.append(f'<a href="{esc(address(lang, name))}#access-editor"{current}>{esc(name)}<small>{tag}{you}</small></a>')
     title = esc(user) if user else t("New profile", "Nuovo profilo")
     badge = pill(t("Access admin", "Admin accessi"), "ok") if user in admins else ""
@@ -288,20 +377,55 @@ def editor(lang, actor, records, user, names, base, log, admins, server):
         <p><b>{t("Before","Prima")}</b><br>{previous}</p><p><b>{t("After","Dopo")}</b><br>{after}</p></details>""")
     help_text = t("Manage authorizes baselines and reviews. The last level also enables network blocks. Readers can only view data.",
                   "Gestione abilita baseline e revisioni. L’ultimo livello include i blocchi di rete. Senza il ruolo Operatore vale solo la lettura.")
+    network_value = esc(", ".join(record.get("networks", [])))
+    observed = esc(peer) if peer else t("Unavailable · check the trusted gateway", "Assente · controlla il gateway fidato")
+    acceptance = t("Only listed profiles can sign in.", "Entrano solo i profili in elenco.") if server.access.require_profile else t(
+        "Other authenticated users still have general read access.", "Gli altri utenti autenticati conservano la lettura generale.")
+    onboarding = ""
+    if not user:
+        onboarding = f"""<div class="acl-start"><strong>{t("1 · Prepare the Fleet profile", "1 · Prepara il profilo Fleet")}</strong>
+        <p>{t("Choose the exact login, networks and permissions. Review and confirm before creating the login.",
+              "Scegli il nome esatto, le reti e i permessi. Rivedi e conferma prima di creare il login.")}</p>
+        <p><b>{t("2 · Enable the same user in Authelia", "2 · Abilita lo stesso utente in Authelia")}</b>
+        · {t("Open the setup steps after saving. An existing account needs no new password.",
+            "Apri le istruzioni dopo il salvataggio. Un account esistente mantiene la sua password.")}</p></div>"""
+    else:
+        onboarding = f"""<details class="acl-start"><summary>{t("Set up or verify this login", "Configura o verifica il login")}</summary>
+        <p>{t("Existing user? Verify the fleet-admins group and the exact username. For a new account on the bundled stack, run the helper locally from the trusted checkout on the SSO host. Adjust the private path to your installation.",
+              "Utente esistente? Verifica il gruppo fleet-admins e il nome esatto. Per un nuovo account nello stack incluso esegui il comando sul server SSO dalla copia verificata del progetto. Adatta il percorso privato alla tua installazione.")}</p>
+        <p>{t("Back up the private file first. The helper needs python3-yaml and python3-argon2. Enter credentials only in the private terminal.",
+              "Prima salva una copia privata del file. Servono python3-yaml e python3-argon2. Inserisci le credenziali solo nel terminale privato.")}</p>
+        <pre>sudo python3 -I examples/fleet-sso/add-user.py -- /srv/mojatinysec-fleet/authelia-private/users.yml {esc(user)}</pre>
+        <p>{t("After creating the login, restart Authelia using the existing Compose settings.",
+              "Dopo aver creato il login, riavvia Authelia con la configurazione Compose esistente.")}</p>
+        <p><b>{t("Verify access", "Verifica l’accesso")}</b> · {t("Keep a recovery login open. In a private window test two-factor sign-in and permissions. If restricted, also check that another network cannot open the dashboard or export.",
+              "Tieni aperto un accesso di recupero. In una finestra privata prova il secondo fattore e i permessi. Se hai limitato le reti, verifica anche che da una rete esclusa sia impossibile aprire la dashboard o esportare dati.")}</p></details>"""
     return f"""<style>{CSS}</style><div class="acl">
     <aside><section><div class="bar"><h2>{t("Profiles","Profili")} · {len(records)}</h2>
-    <a class="term" href="{esc(address(lang, new=True))}#access-editor">+ {t("New","Nuovo")}</a></div>
+    <a class="term" href="{esc(address(lang, new=True))}#access-editor">+ {t("Add user","Aggiungi utente")}</a></div>
     <div class="acl-people">{''.join(people)}</div>
     <p>{t("Use the exact Authelia username. Passwords and two-factor authentication stay in Authelia.",
           "Usa il nome utente esatto di Authelia. Password e secondo fattore restano in Authelia.")}</p></section>
     <section><h2>{t("Changes","Modifiche")}</h2>{''.join(entries) or '<p>'+t("No changes yet.","Nessuna modifica.")+'</p>'}</section></aside>
     <section id="access-editor">
-    <p id="access-saved" role="status">{t("Profile saved","Profilo salvato")} · {title}</p>
+    <p id="access-saved" role="status">{t("Profile saved","Profilo salvato")} · {title}<br>
+    {t("Fleet permissions are updated. Authelia accounts are unchanged. Open the steps below to verify this login.",
+       "Permessi Fleet aggiornati. Gli account Authelia sono invariati. Apri le istruzioni qui sotto per verificare il login.")}</p>
     <div class="bar"><h2>{title}</h2>{badge}</div>
+    {onboarding}
     <form method="post" action="/admin/access">{hidden(base)}{identity}
+    <h3>{t("Allowed sign-in networks","Reti ammesse per l’accesso")}</h3>
+    <p>{t("Your IP at the gateway","Il tuo IP visto dal gateway")} · <code>{observed}</code></p>
+    <label class="acl-net">{t("IPv4, IPv6 or CIDR · leave empty for any network", "IPv4, IPv6 o CIDR · lascia vuoto per qualsiasi rete")}
+    <textarea name="networks" maxlength="1800" rows="2" placeholder="192.0.2.7, 2001:db8:42::/48">{network_value}</textarea></label>
+    <details><summary>{t("How is access checked?", "Come viene verificato l’accesso?")}</summary>
+    <p>{t("Use up to 32 addresses or aligned networks, separated by commas or spaces. A single address matches only that host. A CIDR includes the whole range. Allow your current IP when editing yourself.",
+          "Inserisci fino a 32 indirizzi o reti allineate separati da spazi o virgole. Un indirizzo vale per un solo host, un CIDR per l’intera rete. Includi il tuo IP se stai modificando il tuo profilo.")}</p>
+    <p>{t("Fleet checks the gateway’s connection source on every request after SSO. A VPN or another proxy may share one address across users. Verify the IP above before saving.",
+          "Fleet verifica a ogni richiesta la provenienza vista dal gateway dopo SSO. Una VPN o un proxy possono condividere un solo IP tra più utenti. Controlla l’indirizzo qui sopra prima di salvare.")} {acceptance}</p></details>
     <h3>{t("Fleet roles","Ruoli Fleet")}</h3>
-    <p>{t("Basic dashboard access is shared by authenticated users. Probe permissions below apply to outbound data and the map.",
-          "La dashboard generale è visibile agli utenti autenticati. I permessi per sonda riguardano Uscite e la mappa.")}</p>
+    <p>{t("The general dashboard, including ban rules, is shared by admitted users. Probe permissions below apply to outbound data and the map.",
+          "La dashboard generale, incluse le regole di ban, è visibile agli utenti ammessi. I permessi per sonda riguardano Uscite e la mappa.")} {acceptance}</p>
     <div class="acl-roles">{roles}</div>
     <h3>{t("Map and outbound","Mappa e uscite")}</h3>
     <p>{help_text if server.desk else t("Outbound unavailable","Uscite non disponibili")}</p>
@@ -312,6 +436,10 @@ def editor(lang, actor, records, user, names, base, log, admins, server):
 
 
 CSS = """
+.acl .acl-start{padding:13px;background:#102321;border:1px solid var(--edge);border-radius:11px;max-width:none}
+.acl-net{display:block;margin:10px 0}.acl-net textarea{display:block;width:100%;margin-top:5px;border:1px solid var(--edge);
+border-radius:9px;padding:10px;resize:vertical;color:var(--text);background:var(--bg);font-size:15px}
+.acl pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--mint)}
 .acl{display:grid;grid-template-columns:minmax(260px,1fr) minmax(0,2.4fr);gap:18px;align-items:start;overflow-wrap:anywhere}
 #access-saved{display:none}#access-saved:target{display:block;color:var(--mint);margin:0 0 12px}
 .acl section{margin:0 0 16px}.acl h3{margin:22px 0 0;font-size:16px}

@@ -73,7 +73,11 @@ def render(desk, data, actor, options, now):
     probe = options.get("probe", "")
     allowed = desk.authorized(actor) & {r["name"] for r in data["probes"] if not r["revoked"]}
     if not allowed or probe and probe not in allowed:
-        return "<section>"+t("No accessible probe in this selection.", "Nessuna sonda accessibile nella selezione.")+"</section>"
+        message = t("No accessible probe in this selection.", "Nessuna sonda accessibile nella selezione.")
+        if allowed:
+            message += (f' <a class="term" href="/?view=egress&amp;lang={options["lang"]}">' +
+                        t("Show accessible probes", "Mostra le sonde accessibili") + "</a>")
+        return "<section>" + message + "</section>"
     days = int(options.get("days", 7 if options.get("range") == "7d" else 1))
     start = now-days*86400
     metric = options.get("metric", "flows")
@@ -207,6 +211,11 @@ def render(desk, data, actor, options, now):
         else:
             status = t("Pending confirmation", "In attesa di conferma")
         controls = "<p>"+esc(probe)+" · "+pill(status, "ok" if online and receipt["applied"] == revision else "warn")+"</p>"
+        controls += ("<details><summary>" + t("Which traffic will this affect?", "Su quale traffico agisce?") + "</summary><p>"
+                     + t("Inbound matches the public source. Outbound matches the remote destination. Both cover every port on the configured uplink, including forwarded containers. Replies and local exemptions are skipped.",
+                         "In ingresso conta la sorgente pubblica, in uscita la destinazione remota. Il blocco riguarda tutte le porte dell’interfaccia configurata, inclusi i container inoltrati. Risposte ed esenzioni locali sono escluse.")
+                     + "</p><p>" + t("Review management, DNS and Fleet access first. Wait for confirmation and test a control connection. Observe mode does not disable manual blocks.",
+                                      "Controlla prima gli accessi di gestione, DNS e Fleet. Attendi la conferma e prova una connessione di controllo. I blocchi manuali agiscono anche in observe.") + "</p></details>")
         if receipt:
             controls += "<p>"+t("Last firewall report", "Ultimo riscontro firewall")+" · "+clock(receipt["seen"])+" UTC</p>"
         if not online:
@@ -277,6 +286,10 @@ def render(desk, data, actor, options, now):
             table([t("Probe", "Sonda"), t("Last window UTC", "Ultima finestra UTC")],
                   [(link(p, probe=p), clock(latest.get(p))) for p in sorted(scope)], empty))
     content += section(t("Collection quality", "Qualità della raccolta"),
+        "<details><summary>" + t("Are these samples sufficient?", "I campioni sono sufficienti?") + "</summary><p>"
+        + t("Missing seconds are gaps. Loss and exclusions reduce the flows represented. Unattributed flows were seen but lack a verified owner. Check the observer, queue and sync delay before learning.",
+            "I secondi scoperti sono intervalli senza dati. Perdite ed esclusioni riducono i flussi rappresentati. I flussi non attribuiti sono osservati ma senza proprietario verificato. Controlla raccolta, coda e ritardo di sincronizzazione prima dello studio.")
+        + "</p></details>" +
         f'<p>{pill(tr(quality["state"]))} · {clock(quality["latest"])} UTC · conntrack NEW · '
         + t("Missing seconds", "Secondi scoperti")+f' {quality["uncovered"]} · '+t("Loss reports", "Perdite segnalate")
         + f' {quality["lost"]} · '+t("Excluded", "Esclusi")+f' {quality["excluded"]} · '+t("Unattributed", "Non attribuiti")
@@ -390,7 +403,11 @@ def render(desk, data, actor, options, now):
             state += form("restore", t("Restore as new revision", "Ripristina come nuova revisione"), select(
                 "revision", t("Revision", "Revisione"), [(v, "r"+v) for v in revisions_available], any_value=False)+reason)
         state += "</details>"
-    content += section(t("Learning and baseline", "Apprendimento e baseline"), state)
+    content += section(t("Learning and baseline", "Apprendimento e baseline"),
+                       "<details><summary>" + t("What happens when I approve?", "Cosa succede se approvo?") + "</summary><p>"
+                       + t("Approval records expected behavior for a workload. Compare the next observation with that expectation. The baseline does not grant network access or install a firewall block.",
+                           "L’approvazione registra il comportamento atteso per un servizio. Confronta la prossima osservazione con questa attesa. La baseline non concede accessi di rete e non installa blocchi firewall.")
+                       + "</p></details>" + state)
     reports = ""
     if write and desk.enabled:
         reports += form("ask", t("Open a case", "Apri un caso"),

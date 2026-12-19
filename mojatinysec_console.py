@@ -71,7 +71,7 @@ def query(path, header):
     if (len(options) != len(fields) or options.keys() - {"span", "refresh", "range", "lang", "probe", "ip", "rule", "view", "export", "case", "status", "before", "severity"}
             or options.get("lang", "en") not in ("it", "en")
             or options.get("range", "24h") not in ("24h", "7d")
-            or options.get("view", "all") not in ("all", "nodes", "events", "health", "history", "services", "inspector")
+            or options.get("view", "all") not in ("all", "nodes", "events", "health", "history", "services", "inspector", "rules")
             or options.get("export", "json") != "json"):
         raise ValueError
     if "span" in options:
@@ -129,6 +129,7 @@ IT = {
     "Exposure watchdog": "Controllo esposizione", "Pulse resource monitoring support": "Monitoraggio Pulse",
     "Signed watchdog response support": "Interventi firmati Watchdog", "HTTP guard reports": "Protezioni HTTP",
     "VPS services and TLS": "Servizi VPS e TLS", "Monitoring inventory": "Inventario monitoraggio", "Signal acknowledgments": "Conferme delle segnalazioni",
+    "Ban rule summaries": "Dettagli delle regole di ban",
     "Signed quorum evidence": "Prove firmate del quorum", "Probe": "Sonda", "Status": "Stato",
     "Time": "Ora", "Rule": "Regola", "Address": "Indirizzo", "Source": "Sorgente", "Witnesses": "Conferme",
     "Started": "Inizio", "Expires": "Scadenza", "Outcome": "Esito", "Ended": "Fine", "Quarantines applied": "Quarantene applicate",
@@ -175,6 +176,8 @@ def fresh(stamp, now, ttl):
 
 
 def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None, egress="", traffic="", access="", selection=None, info=None):
+    from mojatinysec_guide import explain_table, guide, rule_view
+
     it = lang == "it"
 
     def t(en, italian):
@@ -192,6 +195,10 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
 
     def link(**change):
         pairs = {"lang": lang, "range": period, "view": view, **filters, **change}
+        if pairs["view"] in ("nodes", "health", "services", "rules") and "export" not in pairs:
+            pairs.pop("ip", None)
+            if pairs["view"] != "rules" or "rule" not in change and view != "rules":
+                pairs.pop("rule", None)
         if pairs["view"] in ("integrations", "access"):
             pairs = {"view": pairs["view"], "lang": pairs["lang"]}
         if pairs["view"] == "access" and view == "access" and "lang" in change:
@@ -215,6 +222,10 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     def node(name):
         return f'<a class=term href="{link(probe=name, view="all")}">{esc(name)}</a>'
 
+    def rule_link(probe, rule="", title=""):
+        href = link(view="rules", probe=probe, rule=rule, ip="")
+        return f'<a class=term href="{href}">{esc(title or rule)}</a>'
+
     def network(ip):
         return info.badge(ip) if info else ""
 
@@ -226,7 +237,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         body = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in rows)
         grid = (f'<div class=scroll tabindex=0 role=region aria-label="{esc(title)}"><table><thead><tr>{titles}</tr></thead>'
                 f'<tbody>{body}</tbody></table></div>') if body else f'<p class=empty>{empty or no_data}</p>'
-        return f'<section><h2>{title}</h2>{intro}{grid}</section>'
+        return f'<section><h2>{title}</h2>{intro}{explain_table(columns, t)}{grid}</section>'
 
     def fold(title, body):
         return f'<details><summary>{title}</summary>{body}</details>'
@@ -261,7 +272,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     choices = "".join(f'<option value="{esc(n)}"{" selected" if n == filters["probe"] else ""}>{esc(txt)}</option>'
                       for n, txt in names)
     views = [("all", t("Overview", "Panoramica")), ("nodes", t("Probes", "Sonde")),
-             ("services", t("VPS & TLS", "VPS e TLS")), ("health", t("Health & exposure", "Salute ed esposizione")),
+             ("rules", t("Ban rules", "Regole di ban")), ("services", t("VPS & TLS", "VPS e TLS")), ("health", t("Health & exposure", "Salute ed esposizione")),
              ("events", t("Investigate", "Indaga")), ("history", t("History", "Storico"))]
     if egress:
         views.append(("egress", t("Outbound", "Uscite")))
@@ -272,6 +283,9 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     if access:
         views.append(("access", t("Access", "Accessi")))
     nav = "".join(button(txt, view == key, view=key) for key, txt in views)
+    page_menu = (f'<div class=tabs>{nav}</div><details class="page-menu"><summary>Menu · {dict(views).get(view, "")}</summary>'
+                 f'<div class=tabs>{nav}</div></details>')
+    guidance = guide(view, t, views, link)
     role = t("Operator", "Operatore") if action_form else t("Read only", "Sola lettura")
     if info and info.admin:
         role = (role+" · " if action_form else "") + t("Integration admin", "Admin integrazioni")
@@ -281,12 +295,19 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     <label>{t("Client IP","IP client")}<input name=ip maxlength=45 value="{esc(filters["ip"])}" placeholder="IPv4 / IPv6"></label>
     <label>{label("Rule")}<input name=rule maxlength=64 value="{esc(filters["rule"])}" placeholder="{t("Exact name","Nome esatto")}"></label>
     <button>{t("Apply filters","Filtra")}</button>{button(t("Clear","Azzera"),probe="",ip="",rule="")}</form>"""
+    if view in ("nodes", "services", "health", "rules"):
+        filter_form = f"""<form class="filters focus-filter" method=get action="/">{refresh_field}{field("lang", lang)}
+        {field("view", view)}{field("range", period)}
+        <label>{label("Probe")}<select name=probe>{choices}</select></label>
+        <button>{t("Open probe", "Apri sonda")}</button></form>"""
+    date_range = "" if view == "rules" else (
+        f'<div class=seg>{button("24h", period=="24h", range="24h")}{button("7d", period=="7d", range="7d")}</div>')
     header = f"""<header><div class=bar><div class=brand><i></i>MojaTinySec</div>
     <div class=seg>{button("Italiano", it, lang="it")}{button("English", not it, lang="en")}</div></div></header>
     <main><div class=bar><div><h1>Fleet Guard</h1>
     <p>{t("Coordinator","Coordinatore")} <code>{esc(fleet.VERSION)}</code> · Fleet v{fleet.PROTOCOL} · {clock(now)} UTC</p></div>
     <div class=tools>{pill(role, "ok" if action_form else "")}{button(t("Refresh","Aggiorna"))}{button(t("Export JSON","Esporta JSON"), export="json")}</div></div>
-    <nav class=bar><div class=tabs>{nav}</div><div class=seg>{button("24h", period=="24h", range="24h")}{button("7d", period=="7d", range="7d")}</div></nav>"""
+    <nav class=bar>{page_menu}{date_range}</nav>"""
     modern = view == "all" and '<section id="traffic-map"' in traffic
     attribution = info.credit() if info and view != "integrations" else ""
     credit = "" if modern else attribution
@@ -309,7 +330,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
     if view in ("egress", "inspector", "integrations", "access"):
         rights = pill(role) if view == "egress" else ""
         header = header.split("<div class=tools>", 1)[0] + f'<div class=tools>{rights}{button(t("Refresh","Aggiorna"))}</div></div>'
-        header += f'<nav class=bar><div class=tabs>{nav}</div></nav>'
+        header += f'<nav class=bar>{page_menu}</nav>' + guidance
         if view == "access":
             return page(lang, header + access + "</main>")
         header += credit
@@ -351,6 +372,9 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         {button(t("Refresh","Aggiorna"))}{button(t("Export JSON","Esporta JSON"), export="json")}</div></div>"""
     else:
         header += filter_form + credit
+    header += guidance
+    if view == "rules":
+        return page(lang, header + rule_view(data, now, t, link) + "</main>", auto)
     if filters["ip"] or filters["rule"]:
         header += "<p>" + t("IP and rule filters apply to event tables only.", "I filtri IP e regola valgono solo per gli eventi.") + "</p>"
 
@@ -389,6 +413,8 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
             inspect = f'<small><a class=term href="{link(view="services", probe=name)}">VPS · TLS →</a></small>'
         if inspector and not row["revoked"]:
             inspect += f'<small><a class=term href="{link(view="inspector", probe=name)}">{t("Analyze", "Analizza")} →</a></small>'
+        if not row["revoked"]:
+            inspect += '<small>' + rule_link(name, title=t("Ban rules", "Regole di ban")+" →") + "</small>"
         probe_rows.append((node(name) + inspect, pill(tr(state), color), version, label(inv.get("policy_mode", "—")),
                            label(row["mode"]), votes + actions, inventory(peer_info),
                            clock(row["seen"]) + (f'<small>{duration(now-row["seen"])}</small>' if row["seen"] else ""),
@@ -511,7 +537,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
             status_link = "#checks" if gaps and not issues else link(view=target, probe=name)
             elapsed = (f'<time data-stamp="{row["seen"]}">{duration(max(0, now-row["seen"]))}</time>'
                        if row["seen"] else "—")
-            compact.append(f'<div class="probe-row">{node(name)}{pill(tr(state),color)}'
+            compact.append(f'<div class="probe-row"><span>{node(name)}<small>{rule_link(name, title=t("Ban rules", "Regole di ban")+" →")}</small></span>{pill(tr(state),color)}'
                            f'<span>{esc(row["mode"]) if online else "—"}</span>'
                            f'<a class="term" href="{status_link}">{state_text} →</a>'
                            f'{version}{elapsed}</div>')
@@ -578,7 +604,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
             for r in data[kind]:
                 key = (r["seen"], r["probe"], r["ip"], r["rule"])
                 activity[key] = title
-        feed = [(stamp, node(name), esc(ip), esc(rule), title)
+        feed = [(stamp, node(name), esc(ip), rule_link(name, rule), title)
                 for (stamp, name, ip, rule), title in sorted(activity.items(), reverse=True)]
         events = "".join(f'<div class="feed-row"><time data-stamp="{stamp}">{duration(now-stamp)}</time>'
                          f'{name}<span>{kind} · {rule}</span><code>{address}</code></div>'
@@ -614,6 +640,10 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         overview += f'<section class=attention><h2>{t("Needs attention","Da verificare")} · {len(problems)}</h2><ul>{"".join(problems)}</ul></section>'
     elif not enrolled:
         overview += f'<section>{t("No enrolled probes in this selection.", "Nessuna sonda registrata in questa selezione.")}</section>'
+    if view != "all":
+        overview = ('<details class="fleet-summary"><summary>' + t("Fleet status", "Stato della flotta")
+                    + f' · {states["Online"]}/{enrolled} online · ' + str(len(problems))
+                    + t(" to check", " da verificare") + "</summary>" + overview + "</details>")
     if view == "all" and traffic:
         overview += traffic
     sections = [inspector] if inspector and view == "all" else []
@@ -715,7 +745,7 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
                                   "Probe|Proxy|ID|Revision|Request|Status|Expires", guards))
 
     def evidence(row):
-        return "<br>".join(f'{node(item["probe"])} · {esc(item["rule"])}' for item in json.loads(row["evidence"]))
+        return "<br>".join(f'{node(item["probe"])} · {rule_link(item["probe"], item["rule"])}' for item in json.loads(row["evidence"]))
 
     if view in ("all", "events", "history"):
         if data["capped"]:
@@ -726,11 +756,11 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
                        *((action_form("release", r["ip"], r["created"]),) if action_form else ())) for r in data["leases"]]
             sections.append(table(t("Active quarantines", "Quarantene attive"),
                                   "Address|Witnesses|Started|Expires|Remaining" + ("|Actions" if action_form else ""), leases))
-            signals = [(clock(r["seen"]), node(r["probe"]), address(r["ip"]), esc(r["rule"]),
+            signals = [(clock(r["seen"]), node(r["probe"]), address(r["ip"]), rule_link(r["probe"], r["rule"]),
                         pill(t("In window", "In finestra"), "ok") if r["seen"] >= now - data["window"]
                         else pill(t("Outside window", "Fuori finestra"))) for r in data["signals"]]
             sections.append(table(t("Signals · last hour", "Segnalazioni · ultima ora"), "Time|Probe|Address|Rule|Status", signals))
-        bans = [(clock(r["seen"]), node(r["probe"]), address(r["ip"]), esc(r["source"]), esc(r["rule"])) for r in data["local_bans"]]
+        bans = [(clock(r["seen"]), node(r["probe"]), address(r["ip"]), esc(r["source"]), rule_link(r["probe"], r["rule"])) for r in data["local_bans"]]
         sections.append(table(t("Local ban history", "Storico blocchi locali"), "Time|Probe|Address|Source|Rule", bans,
                               intro="<p>" + t("Confirmed at the time shown. A local block may have expired.",
                                               "Confermati all’ora indicata. Un blocco locale potrebbe essere già scaduto.") + "</p>"))
@@ -847,6 +877,40 @@ details p{margin-top:12px}details b{color:var(--text)}.empty{padding:18px 0 4px}
 .pill{display:inline-block;font-size:12px;border:1px solid currentColor;border-radius:1rem;padding:2px 9px}
 meter{display:block;width:60px;height:10px;accent-color:var(--mint)}meter.high{accent-color:var(--red)}
 meter::-webkit-meter-optimum-value{background:var(--mint)}meter.high::-webkit-meter-optimum-value{background:var(--red)}
+.page-menu{display:none}
+@media(max-width:1050px){
+ nav.bar:has(.page-menu)>.tabs{display:none}
+ .page-menu{display:block;position:relative}
+ .page-menu summary{padding:9px 0}
+ .page-menu .tabs{display:grid;grid-template-columns:1fr 1fr;width:min(345px,90vw);border:1px solid var(--edge);
+ padding:10px;position:absolute;left:0;top:100%;background:var(--bg);z-index:5;box-shadow:0 12px 30px #04131180;border-radius:12px}
+ .page-menu .tabs a{white-space:normal}}
+.context{margin-top:10px}.context summary{font-size:13px;font-weight:500}.context p{margin:6px 0}
+.rule-item .rule-sentence{font-size:15px;max-width:92ch;color:var(--text);line-height:1.55}
+.guide+.acl{margin-top:14px}.guide,.fleet-summary{margin:12px 0 0;padding:9px 14px;border:1px solid var(--edge);background:#102320;border-radius:11px}
+details.guide[open],details.fleet-summary[open],.book details[open]{max-width:none;min-width:0}
+.guide summary,.fleet-summary summary{display:flex;align-items:center;gap:10px;font-weight:550}
+.guide summary:before{content:"?";font-size:13px;width:21px;line-height:21px;text-align:center;border-radius:50%;background:#20473f;color:var(--mint)}
+.guide summary:after,.fleet-summary summary:after{content:"+";margin-left:auto;font-size:18px}
+.guide[open] summary:after,.fleet-summary[open] summary:after{content:"−"}
+.guide[open] summary{color:#fff}.guide>div{padding:0 12px 5px 31px}.guide p{max-width:92ch;font-size:14px}
+.guide-links{display:flex;gap:8px 20px;flex-wrap:wrap;margin-top:12px}.ops-room .guide{display:none}
+.fleet-summary{background:transparent}.fleet-summary summary{font-size:13px;color:var(--muted)}
+.filters.focus-filter{grid-template-columns:minmax(0,320px) auto;justify-content:start}
+.rule-grid,.book-modes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr));gap:12px;margin:15px 0}
+@media(max-width:640px){.book-modes{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.book .book-modes>div{padding:10px}.book .book-modes b{font-size:15px}}
+.rule-pick{background:#102320;display:grid;justify-items:start;gap:8px;overflow-wrap:anywhere;padding:16px}
+.rule-pick strong{font-size:18px}.rule-pick strong,.book h2{overflow-wrap:anywhere}
+.book-modes>div{background:var(--bg);padding:12px 16px;border-radius:10px;color:var(--muted);font-size:13px}
+.book-modes b{display:block;color:var(--text);font-size:18px}.book-help{margin:15px 0 20px}
+.rule-item{border-top:1px solid var(--edge);overflow-wrap:anywhere}
+.rule-item summary{display:grid;grid-template-columns:20px minmax(0,1.4fr) 1fr 1fr minmax(110px,.7fr);
+padding:15px 0;align-items:center;gap:12px;font-weight:500;justify-items:start;color:var(--text)}
+.rule-item summary:before{content:"+";color:var(--mint);font-size:20px}.rule-item[open] summary:before{content:"−"}
+.rule-item[open]{background:#102421;border-radius:8px;padding:0 14px 14px}
+.rule-item p{margin:5px 0 10px}.rule-item a{display:inline-block;margin-top:6px}
+@media(max-width:820px){.rule-item summary{grid-template-columns:18px minmax(0,1fr);gap:5px}
+.rule-item summary>*{grid-column:2}.guide>div{padding-left:0}.guide summary:before{flex-shrink:0}}
 .timeline{border-spacing:3px}.timeline td,.timeline th{padding:1px;border:0;text-align:center;font-size:12px}
 .timeline tr>:first-child{position:sticky;left:0;text-align:left;background:var(--surface);max-width:180px;overflow:hidden;text-overflow:ellipsis}
 .timeline span{display:block;min-width:22px;height:20px;border-radius:4px}
@@ -869,7 +933,7 @@ p i{display:inline-block;width:10px;height:10px;border-radius:2px}
 td .action button{color:var(--amber);background:var(--bg);border-color:#80693d}td .action button:hover{background:#403521}
 @media(max-width:850px){dl{grid-template-columns:repeat(2,minmax(0,1fr))}
 .filters{grid-template-columns:repeat(2,minmax(0,1fr))}.filters label:first-of-type{grid-column:1/-1}
-.tabs{width:100%;flex-wrap:wrap}.tabs a{white-space:nowrap;font-size:13px;padding:7px 9px}input,select{font-size:16px}}
+.filters.focus-filter label:first-of-type{grid-column:1}.filters.focus-filter button{padding-inline:10px}.tabs{width:100%;flex-wrap:wrap}.tabs a{white-space:nowrap;font-size:13px;padding:7px 9px}input,select{font-size:16px}}
 @media(max-width:550px){main{padding-top:22px}.bar{gap:10px}.brand{font-size:17px}
 .seg a{padding:7px 9px;font-size:13px}dl{gap:8px}dl>div,section{padding:13px;border-radius:13px}
 dt,small{font-size:12px}dd{font-size:26px}.filters{gap:8px}nav{margin:12px 0}

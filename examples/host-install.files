@@ -10,6 +10,7 @@ coordinator 0644 mojatinysec_shadow.py /usr/local/sbin/mojatinysec_shadow.py
 standalone 0644 mojatinysec_response.py /usr/local/sbin/mojatinysec_response.py
 standalone 0644 mojatinysec_pulse.py /usr/local/sbin/mojatinysec_pulse.py
 coordinator 0644 mojatinysec_access.py /usr/local/sbin/mojatinysec_access.py
+coordinator 0644 mojatinysec_guide.py /usr/local/sbin/mojatinysec_guide.py
 coordinator 0644 mojatinysec_console.py /usr/local/sbin/mojatinysec_console.py
 standalone 0644 mojatinysec_services.py /usr/local/sbin/mojatinysec_services.py
 coordinator 0644 mojatinysec_inspector.py /usr/local/sbin/mojatinysec_inspector.py

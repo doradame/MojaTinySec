@@ -16,6 +16,10 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
+
+- Fleet Guard adds bilingual contextual help, a compact mobile menu and [per-probe rule explanations](docs/fleet.md#explain-a-ban). Older probes can continue sending names only.
+- [Named Authelia profiles](docs/fleet-sso.md#add-a-user-and-restrict-their-network) support IPv4 and IPv6 restrictions, optional mandatory profiles and a separate local helper for provisioning logins.
+- [Hide IPs](docs/egress.md#read-the-map-and-investigate-a-change) masks map peer labels for the current browser tab. Other views, exports and underlying data stay unchanged.
 - Bilingual Fleet Control Room, per-probe access, optional process and inbound context, and separately authorized peer blocks with preflight and a signed review. See the [operator guide](docs/egress.md#authorize-manual-peer-blocks) before enabling enforcement.
 - Optional timed dashboard refresh with pauses during interaction and a bilingual 30-day remember-me option for the bundled Authelia portal.
 - Separate SSO administration of [Fleet integrations](docs/fleet-integrations.md), including offline IPinfo Lite, deliberate online checks, ReportedIP refresh, approved Graylog receivers and optional MojaAgent settings.

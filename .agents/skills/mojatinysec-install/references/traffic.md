@@ -8,6 +8,8 @@ Use the operator's language. Keep enrollment credentials, access databases, real
 | --- | --- |
 | “Show me what is happening” | Start read-only. Compare Fleet and traffic scope, heartbeat and sample times. Show the user the current visibility before offering extra collection. |
 | “Which program made this request?” | Inspect the route and then the Outbound evidence. Separate workload, executable, timestamp and attempt count. A shared IP, DNS candidate or guessed city cannot identify a request. |
+| “Hide IPs / Nascondi IP” | Use the map toggle and check the labels, selection and surrounding panels before sharing. Show IPs restores investigation links. The authorized browser, exports and other views retain the data. Use synthetic data for public screenshots. |
+| “Limit this user's login by IP” | Follow [the SSO and network checks](fleet-coordinator.md#add-a-user-or-change-an-allowed-network). Traffic grants control which probes the person can inspect. |
 | “Why is the map empty?” | Follow the checks below. Keep missing, filtered, stale, quiet and partial data distinct. |
 | “Block this source on IMAP only” | Use the normal per-port ingress policy. Peer blocks affect the whole configured uplink in one direction. |
 | “Block a destination across this VPS” | Explain the [manual workflow](#manual-peer-blocks), verify recovery, and review one controlled address with the operator. |

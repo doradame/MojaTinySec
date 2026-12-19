@@ -853,10 +853,62 @@ class FleetTests(unittest.TestCase):
         for label in (fleet.VERSION, "origin · json · proxied", "edge-probe", "Paused for trial"):
             self.assertIn(label, page)
         self.assertIn("origin-probe", page)
+        rules = hub.dashboard(hub.dashboard_data(self.state, self.now, probe="alpha"), self.now, view="rules")
+        self.assertIn("Vote paused", rules)
+        self.assertIn("Observe only", rules)
+        self.assertIn("No vote", rules)
+        self.assertNotIn("Vote enabled", rules)
         with self.assertRaises(ValueError):
             hub.sync(self.state, node, dict(payload, probe_info={"identity": {"version": "<script>"}}), self.now)
         hub.sync(self.state, node, payload, self.now + 1)
         self.assertIsNone(hub.dashboard_data(self.state, self.now + 1)["probes"][0]["info"])
+
+    def test_rule_guide_negotiation_privacy_and_validation(self):
+        cfg = sec.Config(raw={
+            "mode": "enforce", "scope": {"interfaces": ["eth0"], "tcp": [443, 993]},
+            "port_policies": [{"name": "mail", "tcp": [993], "geo": {
+                "mode": "allow", "countries": ["IT"], "database": "/private/country.csv", "format": "dbip"}}],
+            "sources": [{"name": "web", "path": "/private/log", "format": "json"}],
+            "fleet": {"credentials": "/private/creds", "report_services": True, "rules": ["login"]},
+            "rules": [{"name": "login", "hits": 5, "statuses": [401], "paths": ["/private/login"],
+                       "methods": ["POST"], "event": "internal-event"}]})
+        inv = sec.fleet_inventory(cfg)
+        self.assertEqual(inv["rulebook"]["tcp"], [443])
+        self.assertNotIn("/private", json.dumps(inv))
+        self.assertNotIn("internal-event", json.dumps(inv))
+        self.assertFalse(sec.fleet_inventory(cfg, trial=True)["rulebook"]["tcp"])
+        info = {"identity": fleet.identity(), "inventory": inv}
+        _, token = self.enroll("alpha")
+        base = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
+        hub.sync(self.state, token, dict(base, probe_info=info), self.now)
+        data = hub.dashboard_data(self.state, self.now, probe="alpha")
+        for lang, words in (("en", ("Ban rules", "Vote enabled", "5 matches", "Local ban on direct sources")),
+                            ("it", ("Regole di ban", "Voto abilitato", "5 corrispondenze", "Ban locale"))):
+            page = hub.dashboard(data, self.now, lang=lang, view="rules")
+            for word in (*words, "login", "401", "POST", "TCP 443", "view=events"):
+                self.assertIn(word, page)
+        self.assertIn("Stale or missing", hub.dashboard(data, self.now+600, view="rules"))
+        client = fleet.Probe(self.url, token, "observe", None, None, Mock(), inventory=inv)
+        client.coordinator = dict(fleet.identity(), capabilities=[fleet.PROBE_INFO])
+        reply = {"leases": [], "coordinator": fleet.identity(), "server_time": self.now}
+        with patch.object(fleet, "request", return_value=reply) as send:
+            client.exchange(base, None)
+            old = send.call_args.args[2]["probe_info"]
+            self.assertNotIn("rulebook", old["inventory"])
+            client.exchange(base, None)
+            self.assertEqual(send.call_args.args[2]["probe_info"]["inventory"], inv)
+            limit = len(json.dumps(send.call_args.args[2], separators=(",", ":")).encode()) - 1
+            with patch.object(fleet, "MAX_REQUEST", limit):
+                client.exchange(base, None)
+                self.assertEqual(send.call_args.args[2]["probe_info"], old)
+            self.assertIn("rulebook", inv)
+        hub.sync(self.state, token, dict(base, probe_info=old), self.now+1)
+        legacy = hub.dashboard_data(self.state, self.now+1, probe="alpha")
+        self.assertIn("Names only", hub.dashboard(legacy, self.now+1, view="rules"))
+        for key, bad in (("hits", True), ("ban", 0), ("statuses", [600]), ("sources", [100]),
+                         ("vote", False), ("methods", ["<script>"]), ("extra", "text")):
+            with patch.dict(inv["rulebook"]["rules"]["login"], {key: bad}), self.assertRaises(ValueError):
+                fleet.probe_info(info)
 
     def test_optional_extensions_follow_peer_capabilities_and_retry_legacy(self):
         probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock(),

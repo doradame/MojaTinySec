@@ -280,6 +280,8 @@ def timeline(t):
             "Il trattino indica un dato assente. Zero indica nessun tentativo corrispondente. L’ambra segnala perdite, copertura parziale o meno di 55 campioni per sonda in un’ora conclusa. Un tentativo può fallire.")}</p>
       <p>{t("The chart follows the probe selection. Search and protocol filter the map only. Route totals include all workloads. The label describes the latest observation.",
             "Il grafico segue la sonda selezionata. Ricerca e protocollo filtrano solo la mappa. I totali di rotta includono tutti i servizi. Il nome si riferisce all’ultima osservazione.")}</p>
+      <p>{t("Hide IPs replaces addresses with labels for this tab. The map still receives the data. Other panels and exports can show addresses.",
+            "Nascondi IP usa etichette in questa scheda del browser. La mappa riceve comunque i dati. Altri pannelli ed esportazioni possono mostrare gli indirizzi.")}</p>
       <div id="flow-samples"></div>
       <p>{t("For missing data check the observer, the reporting queue and Fleet sync. Inbound reporting is optional.",
             "Se mancano dati, verifica il servizio di osservazione, la coda e la sincronizzazione Fleet. Il monitoraggio degli ingressi è facoltativo.")}</p>
@@ -357,6 +359,8 @@ def overview(desk, data, actor, options, now):
       <button data-dir="out" aria-pressed="false"><i></i>{t("Outbound","Uscita")} <b></b></button>
     </div>
     <div class="flow-controls">
+      <button id="flow-mask" aria-pressed="false" title="{t("Mask peer addresses on this map only. Data remains available in the browser.",
+          "Nasconde gli indirizzi solo sulla mappa. I dati restano disponibili nel browser.")}">{t("Hide IPs","Nascondi IP")}</button>
       <select id="flow-probe" aria-label="{t("Map probe","Sonda sulla mappa")}"></select>
       <select id="flow-protocol" aria-label="{t("Protocol","Protocollo")}">
         <option value="">TCP + UDP</option><option value="tcp">TCP</option><option value="udp">UDP</option>
