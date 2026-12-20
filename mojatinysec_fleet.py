@@ -72,6 +72,7 @@ LOCAL_BAN_BATCH = 16
 MAX_QUARANTINE_HISTORY = 8192
 PROTOCOL = 1
 PROBE_INFO = "probe-info-v1"
+RULE_DETAILS = "rule-delta-v2"
 HTTP_GUARDS = "http-guards-v1"
 SIGNAL_ACK = "signal-ack-v1"
 QUORUM_PROOF = "quorum-proof-v1"
@@ -99,6 +100,7 @@ CAPABILITY_LABELS = {
     HTTP_GUARDS: "HTTP guard reports",
     PROBE_INFO: "Monitoring inventory",
     RULEBOOK: "Ban rule summaries",
+    RULE_DETAILS: "Signed rule inventory",
     SIGNAL_ACK: "Signal acknowledgments",
     QUORUM_PROOF: "Signed quorum evidence",
 }
@@ -109,9 +111,12 @@ ADMIN_IDENTITY = re.compile(r"[A-Za-z0-9_.@+:-]{1,128}")
 EDGE_PEER_HEADER = "X-MojaTinySec-Edge-Peer"
 
 
-def identity(*, egress=False, flow_context=False):
+def identity(*, egress=False, flow_context=False, signed=False):
     # Protocol 1 peers in the field reject more than 16 advertised features.
     caps = [*CAPABILITIES, *([EGRESS] if egress else [])]
+    if signed:
+        # The signed extension includes the v1 summary. Preserve all egress slots.
+        caps[caps.index(RULEBOOK)] = RULE_DETAILS
     if egress and flow_context:
         caps.extend((FLOW_CONTEXT, FLOW_ENDPOINTS))
     return {"version": VERSION, "protocol": PROTOCOL, "capabilities": caps[:16]}
@@ -252,10 +257,19 @@ def hub_url(value):
     return value.rstrip("/")
 
 
+def credential(secret, raw):
+    secret = token(secret)
+    if "pq" in raw:
+        from mojatinysec_pq import Credential
+
+        return Credential(secret, raw["pq"])
+    return secret
+
+
 def credentials(path):
     try:
         raw = json.loads(read_secret(path))
-        return hub_url(raw["url"]), token(raw["token"])
+        return hub_url(raw["url"]), credential(raw["token"], raw)
     except (ValueError, KeyError, TypeError):
         raise ValueError("invalid Fleet Guard probe credentials (use a private JSON file created by fleet join)") from None
 
@@ -442,6 +456,8 @@ def request(url, path, payload, secret=None):
     # A separate process bounds DNS and the complete HTTPS exchange without replacing urllib's TLS or proxy handling.
     if path not in ("/v1/join", "/v1/sync"):
         raise ValueError("unrecognized Fleet Guard request path")
+    if hasattr(secret, "exchange"):
+        return secret.exchange(hub_url(url), path, payload, PROBE_REQUEST_TIMEOUT, MAX_RESPONSE)
     command = [sys.executable, "-I", "-S", "-c", HTTPS_REQUEST_WORKER]
     request_data = [PROBE_REQUEST_TIMEOUT, MAX_RESPONSE, hub_url(url) + path, payload, secret]
     message = json.dumps(request_data, separators=(",", ":")).encode()
@@ -556,7 +572,7 @@ class SnapshotBudget:
 class Probe:
     def __init__(self, url, secret, mode, reportedip, parse_feed, audit_log, *, http_guards=(), inventory=None,
                  limits=None, quorum_proof=None, budget=None, vote_guard=None, watchdog_snapshot=None, watchdog_actions=False,
-                 report_services=False, report_egress=False):
+                 report_services=False, report_egress=False, signed_idle_seconds=SYNC_INTERVAL):
         self.url = url
         self.secret = secret
         self.mode = mode
@@ -564,6 +580,7 @@ class Probe:
         self.parse_feed = parse_feed
         self.audit = audit_log
         self.http_guards = http_guards
+        self.signed_idle_seconds = signed_idle_seconds
         self.pulse = self.pulse_ack = None
         self.report_services = report_services
         self.report_egress = report_egress
@@ -577,6 +594,7 @@ class Probe:
         self.watchdog_action = Queue(maxsize=1)
         self.watchdog_receipt = None
         self.inventory = inventory
+        self.inventory_ack = None
         self.quorum_proof = quorum_proof
         self.budget = budget if budget is not None else SnapshotBudget(limits or {})
         self.rejection_at = {}
@@ -715,20 +733,31 @@ class Probe:
         base = self.vote_payload(base)
         extensions = {}
         book = None
+        report = self.inventory
+        info_digest = None
         if self.coordinator and self.coordinator["protocol"] == PROTOCOL and time.monotonic() >= self.retry_extensions_at:
             capabilities = self.coordinator["capabilities"]
-            if self.inventory is not None and PROBE_INFO in capabilities:
-                inventory = self.inventory.copy()
-                if RULEBOOK in capabilities:
-                    book = inventory.get("rulebook")
-                inventory.pop("rulebook", None)
-                extensions["probe_info"] = {"identity": identity(egress=self.report_egress), "inventory": inventory}
+            if report is not None and PROBE_INFO in capabilities:
+                inventory = report.copy()
+                summary = inventory.pop("rulebook", None)
+                signed = RULE_DETAILS in capabilities and hasattr(self.secret, "exchange")
+                if signed or RULEBOOK in capabilities:
+                    book = summary
+                info = {"identity": identity(egress=self.report_egress), "inventory": inventory}
+                if signed and hasattr(report, "delta"):
+                    # Hash exactly what the manager persisted, including the optional summary.
+                    full = dict(info, inventory=dict(inventory, rulebook=book)) if book is not None else info
+                    info_digest = signal_receipt(full)
+                if info_digest and self.inventory_ack == info_digest:
+                    extensions["info_ref"] = info_digest
+                else:
+                    extensions["probe_info"] = info
             if guards is not None and HTTP_GUARDS in capabilities:
                 extensions["http_guards"] = guards
             if self.watchdog_actions and WATCHDOG_ACTIONS in capabilities:
-                report = self.watchdog_receipt or True
-                if len(json.dumps(base | extensions | {"watchdog_action": report}, separators=(",", ":")).encode()) <= MAX_REQUEST:
-                    extensions["watchdog_action"] = report
+                action_report = self.watchdog_receipt or True
+                if len(json.dumps(base | extensions | {"watchdog_action": action_report}, separators=(",", ":")).encode()) <= MAX_REQUEST:
+                    extensions["watchdog_action"] = action_report
             if self.quorum_proof and QUORUM_PROOF in capabilities:
                 if self.quorum_proof.keys:
                     extensions["quorum_proof"] = True
@@ -766,6 +795,13 @@ class Probe:
             if (inventory and signal_receipt(inventory) != self.services_ack
                     and len(json.dumps(base | extensions | {"services": inventory}, separators=(",", ":")).encode()) <= MAX_REQUEST):
                 extensions["services"] = inventory
+        if ("probe_info" in extensions and RULE_DETAILS in self.coordinator["capabilities"]
+                and hasattr(self.secret, "exchange") and not hasattr(report, "delta")):
+            extensions["clear_rules"] = True
+        if info_digest:
+            delta = report.delta(time.monotonic())
+            if delta and len(json.dumps(base | extensions | {"rule_delta": delta}, separators=(",", ":"))) <= MAX_REQUEST:
+                extensions["rule_delta"] = delta
         outbox = None
         if (self.report_egress and self.coordinator and self.coordinator["protocol"] == PROTOCOL
                 and EGRESS in self.coordinator["capabilities"] and time.monotonic() >= self.retry_extensions_at):
@@ -784,11 +820,10 @@ class Probe:
                     self.egress_warn_at = time.monotonic() + 300
                     self.audit.emit("egress_queue_unavailable", 4)
         # Last priority. Older readers require the exact original inventory shape.
-        if book is not None:
-            report = extensions["probe_info"]["inventory"]
-            report["rulebook"] = book
+        if book is not None and "probe_info" in extensions:
+            info["inventory"]["rulebook"] = book
             if len(json.dumps(base | extensions, separators=(",", ":")).encode()) > MAX_REQUEST:
-                del report["rulebook"]
+                del info["inventory"]["rulebook"]
         signatures = extensions.get("vote_signatures")
         if signatures:
             self.vote_signature_ack_required = True
@@ -808,6 +843,17 @@ class Probe:
             ban_batch = []
         if not isinstance(response, dict):
             raise ValueError("invalid Fleet Guard sync response")
+        if info_digest:
+            self.inventory_ack = info_digest if response.get("info_ack") == info_digest else None
+        if "rule_delta" in extensions and "rule_error" in response:
+            report.remote = None
+            report.refresh = time.monotonic() + 60
+            self.warn_snapshot_rejected("rule_inventory", ValueError("manager rejected rule inventory"))
+        elif "rule_delta" in extensions and "rule_ack" in response:
+            try:
+                report.accept(response["rule_ack"], time.monotonic())
+            except ValueError as error:
+                self.warn_snapshot_rejected("rule_inventory", error)
         if "watchdog_action" in extensions and "watchdog_action" in response:
             try:
                 action = response_gate.action_fields(response["watchdog_action"])
@@ -879,6 +925,34 @@ class Probe:
             return self.budget.quarantine(verified, server_time, current, time.monotonic(),
                                           commit=lambda: proof.record(history, verified))
 
+    def wait_for_sync(self, idle):
+        # Even during a quiet interval, check local work at the usual cadence.
+        receipt = self.watchdog_receipt
+        elapsed = 0
+        while not self.stopping.wait(SYNC_INTERVAL):
+            elapsed += SYNC_INTERVAL
+            if (not idle or elapsed >= self.signed_idle_seconds or not hasattr(self.secret, "exchange")
+                    or not self.coordinator or self.coordinator["protocol"] != PROTOCOL
+                    or self.applied or not self.watchdog_action.empty() or self.watchdog_receipt is not receipt):
+                return
+            with self.signal_lock:
+                if self.inbox or self.pending or self.local_bans:
+                    return
+            sample = self.pulse
+            if sample and signal_receipt(sample) != self.pulse_ack:
+                return
+            if getattr(self.inventory, "refresh", float("inf")) <= time.monotonic():
+                return
+            if self.report_egress:
+                try:
+                    from mojatinysec_egress import wire
+
+                    received = wire.receipts()
+                    if any(p.name not in received for p in wire.pending(wire.OUTBOX)):
+                        return
+                except (ImportError, OSError, ValueError, AttributeError):
+                    return
+
     def run(self):
         version = "" if self.reportedip else None
         feed = {}
@@ -886,6 +960,7 @@ class Probe:
         ack_warning_at = 0
         guard_errors = set()
         while not self.stopping.is_set():
+            idle = False
             pending, expired = self.signal_batch(int(time.time()))
             if expired:
                 self.audit.emit("fleet_signals_expired", 4, count=expired)
@@ -968,6 +1043,7 @@ class Probe:
                 except Empty:
                     pass
                 self.outbox.put_nowait((leases, feed))
+                idle = valid_snapshot and not (leases or pending or discovery_only or "rule_error" in response)
                 warning_at = 0
             except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
                 if self.stopping.is_set():
@@ -975,4 +1051,4 @@ class Probe:
                 if time.monotonic() >= warning_at:
                     self.audit.emit("fleet_sync_failed", 4, detail=str(error)[:180])
                     warning_at = time.monotonic() + 60
-            self.stopping.wait(SYNC_INTERVAL)
+            self.wait_for_sync(idle)

@@ -39,3 +39,8 @@
 !mojatinysec_ipinfo.py
 !mojatinysec_egress/traffic.js
 !mojatinysec_egress/traffic.css
+!mojatinysec_pq.py
+!mojatinysec_rules.py
+!examples/config.json
+!examples/fleet-probe-rules.json
+!examples/fleet-requirements.txt

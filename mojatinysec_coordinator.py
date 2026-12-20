@@ -24,8 +24,10 @@ from urllib.parse import parse_qsl, urlsplit
 
 import mojatinysec_http as http_guard
 import mojatinysec_mcp as mcp
+import mojatinysec_pq as pq
 import mojatinysec_pulse as pulse
 import mojatinysec_response as response_gate
+import mojatinysec_rules as rules
 import mojatinysec_watchdog as watchdog
 from mojatinysec_common import (
     MAX_SIGNALS,
@@ -101,6 +103,9 @@ HISTORY_SCHEMA = (
 
 
 def ensure_history(db):
+    db.execute(rules.SCHEMA)
+    for statement in pq.SCHEMA:
+        db.execute(statement)
     db.execute("CREATE TABLE IF NOT EXISTS service_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
                "summary TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS pulse_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
@@ -284,6 +289,7 @@ def revoke(path, probe, now=None):
             raise ValueError("unknown or already revoked probe")
         ensure_history(db)
         db.execute("DELETE FROM invites WHERE name=?", (probe,))
+        db.execute("DELETE FROM rule_inventory WHERE probe=?", (probe,))
         db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM pulse_reports WHERE probe=?", (probe,))
@@ -310,7 +316,7 @@ def release(path, ip, now=None, *, expected_created=None):
 
 def validated_sync(payload, now):
     if (not isinstance(payload, dict) or set(payload) - {
-            "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action", "pulse", "services", "egress"} != {
+            "clear_rules", "info_ref", "rule_delta", "local_bans", "http_guards", "probe_info", "quorum_proof", "vote_signatures", "watchdog", "watchdog_action", "pulse", "services", "egress"} != {
             "signals", "mode", "applied", "feed_version"}
             or payload["mode"] not in ("observe", "enforce")
             or type(payload["applied"]) is not int or not 0 <= payload["applied"] <= MAX_LEASES
@@ -433,7 +439,7 @@ def sync_watchdog_action(db, probe, raw, now, reply):
         reply["watchdog_action"] = action
 
 
-def sync(path, node_token, payload, now, *, optional_reply=None):
+def sync(path, node_token, payload, now, *, optional_reply=None, signed=False):
     digest = hash_token(token(node_token))
     with database(path) as db:
         authorized_probe(db, digest)
@@ -460,6 +466,28 @@ def sync(path, node_token, payload, now, *, optional_reply=None):
                 local_bans.append((entry["stamp"], public_ip(entry["ip"]), name(entry["source"]), name(entry["rule"])))
         db.execute("BEGIN IMMEDIATE")
         probe = authorized_probe(db, digest)
+        if ("info_ref" in payload or "rule_delta" in payload) and (not signed or optional_reply is None):
+            raise Denied("rule inventory requires a signed sync")
+        if "clear_rules" in payload:
+            if not signed or payload["clear_rules"] is not True or "rule_delta" in payload or info is None:
+                raise Denied("invalid rule inventory withdrawal")
+            db.execute("DELETE FROM rule_inventory WHERE probe=?", (probe,))
+        if "info_ref" in payload:
+            ref = payload["info_ref"]
+            if info is not None or not isinstance(ref, str) or not rules.DIGEST.fullmatch(ref):
+                raise ValueError("invalid inventory reference")
+            record = db.execute("SELECT info FROM probe_info_reports WHERE probe=?", (probe,)).fetchone()
+            if record and signal_receipt(json.loads(record[0])) == ref:
+                optional_reply["info_ack"] = ref
+        elif signed and info and optional_reply is not None:
+            optional_reply["info_ack"] = signal_receipt(info)
+        if "rule_delta" in payload and optional_reply and "info_ack" in optional_reply:
+            try:
+                optional_reply["rule_ack"] = rules.receive(db, probe, payload["rule_delta"], now)
+            except ValueError:
+                # Validation precedes the inventory write. Keep core sync available.
+                optional_reply["rule_error"] = "invalid"
+        db.execute("DELETE FROM rule_inventory WHERE sampled<?", (now - 86400,))
         if "services" in payload:
             db.execute("INSERT INTO service_reports VALUES (?,?,?) ON CONFLICT(probe) DO UPDATE SET "
                        "sampled=excluded.sampled,summary=excluded.summary WHERE excluded.sampled > service_reports.sampled",
@@ -494,7 +522,7 @@ def sync(path, node_token, payload, now, *, optional_reply=None):
         if info is not None:
             db.execute("INSERT INTO probe_info_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET info=excluded.info "
                        "WHERE info!=excluded.info", (probe, json.dumps(info, sort_keys=True)))
-        else:
+        elif "info_ref" not in payload:
             db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
         if guards:
             db.execute("INSERT INTO http_guard_reports VALUES (?,?) ON CONFLICT(probe) DO UPDATE SET guards=excluded.guards "
@@ -1083,6 +1111,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, export(data, now), headers=(("Content-Disposition", 'attachment; filename="fleet.json"'),))
                 return
             view = options.get("view", "all")
+            if manager:
+                scope = manager.scope(actor)
+            elif self.server.dashboard_auth == "basic" or actions and actions.allowed(actor):
+                scope = set(data["names"])
+            else:
+                scope = set()
+            data["rule_scope"] = scope
+            # Keep the existing summary accessible. Only load authorized full definitions.
+            if view == "rules" and scope and (not options.get("probe") or options["probe"] in scope):
+                with database(self.server.path) as db:
+                    data["rule_reports"] = rules.reports(db, scope & {r["name"] for r in data["probes"]}, now)
             if view == "inspector" and not self.server.inspector:
                 self.respond(404, {"error": "not found"})
                 return
@@ -1229,9 +1268,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("incomplete Fleet Guard request")
             payload = json.loads(body)
             now = int(time.time())
+            with database(self.server.path) as db:
+                if node_token is None:
+                    if not isinstance(payload, dict) or set(payload) != {"invite", "token"}:
+                        raise ValueError
+                    digest = hash_token(token(payload["invite"]))
+                    sender = invite_row(db, digest, now)["name"]
+                else:
+                    digest = hash_token(node_token)
+                    sender = authorized_probe(db, digest)
+                try:
+                    proof = pq.authenticate(db, sender, self.path, digest, self.headers.get_all(pq.HEADER) or [],
+                                            body, now, self.server.path)
+                except (ValueError, ImportError) as error:
+                    raise Denied("Fleet signature required or invalid") from error
             if self.path == "/v1/join":
-                if not isinstance(payload, dict) or set(payload) != {"invite", "token"}:
-                    raise ValueError
                 probe = redeem(self.server.path, payload["invite"], payload["token"], now)
                 self.server.emit("fleet_join", probe=probe)
                 answer = {"probe": probe}
@@ -1247,7 +1298,7 @@ class Handler(BaseHTTPRequestHandler):
                                          hash_token(digest), joined)
             else:
                 extensions = {}
-                probe, leases, created = sync(self.server.path, node_token, payload, now, optional_reply=extensions)
+                probe, leases, created = sync(self.server.path, node_token, payload, now, optional_reply=extensions, signed=bool(proof))
                 if receipt := extensions.pop("watchdog_receipt_changed", None):
                     self.server.emit("fleet_watchdog_receipt", **receipt)
                 for entry in created:
@@ -1258,7 +1309,7 @@ class Handler(BaseHTTPRequestHandler):
                     accepted = self.server.egress.accept(probe, payload["egress"], now)
                     if accepted:
                         extensions["egress_ack"] = accepted
-                answer = {"server_time": now, "leases": leases, "coordinator": identity(egress=bool(self.server.egress), flow_context=True),
+                answer = {"server_time": now, "leases": leases, "coordinator": identity(egress=bool(self.server.egress), flow_context=True, signed=bool(proof)),
                           "signal_ack": signal_receipt(payload["signals"]),
                           **self.server.reportedip(payload["feed_version"]), **extensions}
                 if "local_bans" in payload:
@@ -1282,7 +1333,12 @@ class Handler(BaseHTTPRequestHandler):
         except (sqlite3.Error, OSError):
             self.respond(503, {"error": "coordinator unavailable"})
         else:
-            self.respond(200, answer)
+            signed = ()
+            if proof:
+                signer, context = proof
+                encoded = json.dumps(answer, ensure_ascii=True).encode("utf-8")
+                signed = ((pq.HEADER, pq.sign(signer, b"response", context, encoded)),)
+            self.respond(200, answer, headers=signed)
 
 
 def serve(path, bind, port, cert, key, on_ready=None, dashboard_auth="basic", *, emit=None, trusted_edge_peer=False, runtime=None):
