@@ -8,6 +8,7 @@ import os
 import re
 from urllib.parse import parse_qsl, urlencode
 
+import mojatinysec_invites as invites
 from mojatinysec_console import Actions, clock, esc, page, pill
 from mojatinysec_coordinator import ProfileError, database
 from mojatinysec_fleet import ADMIN_IDENTITY, MAX_PROBES, NAME
@@ -64,8 +65,9 @@ def matches(entries, peer):
 
 
 def validate(record):
-    require(isinstance(record, dict) and set(record) - {"networks"} == {"operator", "integration", "suspended", "all", "probes"})
+    require(isinstance(record, dict) and set(record) - {"networks", "locale"} == {"operator", "integration", "suspended", "all", "probes"})
     require(all(type(record[k]) is bool for k in ("operator", "integration", "suspended")))
+    require("locale" not in record or record["locale"] in ("it", "en"))
     if "networks" in record:
         entries = record["networks"]
         require(isinstance(entries, list) and all(isinstance(n, str) for n in entries)
@@ -104,6 +106,8 @@ def describe(record, lang):
     roles.append(("Operatore" if it else "Operator") if record["operator"] else ("Lettore" if it else "Reader"))
     if record["integration"]:
         roles.append("Admin integrazioni" if it else "Integration admin")
+    if record.get("locale"):
+        roles.append(("Lingua · " if it else "Language · ") + ("Italiano" if record["locale"] == "it" else "English"))
     if allowed := record.get("networks"):
         roles.append(("Reti ammesse · " if it else "Allowed networks · ") + ", ".join(allowed))
     else:
@@ -130,6 +134,7 @@ class Access(Actions):
         strict = os.getenv("FLEET_REQUIRE_PROFILE", "0")
         require(strict in ("0", "1"))
         self.require_profile = strict == "1"
+        self.invite_socket = os.getenv("FLEET_INVITE_SOCKET")
         desk = server.desk
         self.defaults = {}
         users = self.operators | server.actions.operators
@@ -229,11 +234,14 @@ class Access(Actions):
             require(len(names) <= MAX_PROBES)
             base = {k: values[k] for k in ("stage", "subject", "revision", "lang", "expires")}
             stage = base["stage"]
+            if stage in ("invite", "invite_apply"):
+                require(base["revision"] == self.revision(db))
+                return invites.submit(self, actor, base, values, sig, names, now)
             require(stage in ("review", "apply"))
             expected = self.token(actor, base if stage == "review" else values, names)
             require(sig.isascii() and hmac.compare_digest(sig, expected) and base["revision"] == self.revision(db))
             fields = {"p"+str(i) for i in range(len(names))}
-            allowed = set(base) | fields | {"operator", "integration", "suspended", "all", "networks"}
+            allowed = set(base) | fields | {"operator", "integration", "suspended", "all", "networks", "locale"}
             if not target:
                 target = values["username"]
                 allowed.add("username")
@@ -262,6 +270,9 @@ class Access(Actions):
                     record["all"] = "read"
                 record["probes"] = dict.fromkeys(record["probes"], "read")
             previous = self.records.get(target)
+            locale = values.get("locale", (previous or {}).get("locale", ""))
+            if locale:
+                record["locale"] = locale
             require("networks" in values or not (previous and previous.get("networks")))
             try:
                 entries = networks(values.get("networks", ""))
@@ -280,7 +291,15 @@ class Access(Actions):
             if stage == "review":
                 values.update(stage="apply", expires=str(now+180))
                 values["sig"] = self.token(actor, values, names)
-                return confirmation(lang, target, previous, record, values, reduced)
+                return confirmation(lang, target, previous, record, values, reduced, bool(previous and self.invite_socket))
+            if previous and self.invite_socket and invites.eligible(self, target):
+                try:
+                    invites.control(self.invite_socket, "invalidate", user=target)
+                except (ValueError, OSError):
+                    if not record["suspended"]:
+                        raise ProfileError(lang, target, False, "Restore the invitation service before changing a profile.",
+                                           "Ripristina il servizio inviti prima di modificare il profilo.") from None
+                    server.emit("fleet_invitation_invalidation_failed", username=target)
             db.execute("INSERT OR REPLACE INTO fleet_access VALUES (?,?)", (target, json.dumps(record)))
             db.execute("INSERT INTO fleet_access_log(stamp,actor,username,previous,policy) VALUES (?,?,?,?,?)",
                        (now, actor, target, json.dumps(previous), json.dumps(record)))
@@ -292,7 +311,7 @@ class Access(Actions):
         return address(lang, target) + "#access-saved"
 
 
-def confirmation(lang, user, old, new, values, reduced):
+def confirmation(lang, user, old, new, values, reduced, invalidates=False):
     it = lang == "it"
     warning = ""
     if reduced:
@@ -306,6 +325,8 @@ def confirmation(lang, user, old, new, values, reduced):
                    if it else "Suspension denies Fleet access. Existing blocks remain active.")
     if old and old.get("networks") and not new.get("networks"):
         warning += (" La limitazione di rete verrà rimossa." if it else " The network restriction will be removed.")
+    if invalidates:
+        warning += (" Il salvataggio revoca eventuali inviti in attesa." if it else " Saving revokes any pending invitation.")
     before = describe(old, lang) if old else ("Nuovo profilo" if it else "New profile")
     back = esc(address(lang, user if old else "", not old))
     return page(lang, f"""<main class="confirm"><a href="{back}">← {"Indietro" if it else "Back"}</a>
@@ -338,6 +359,12 @@ def editor(lang, actor, records, user, names, base, log, admins, server, peer):
         return (f'<label class="acl-check"><input type="checkbox" name="{key}" value="1"{checked}>'
                 f'<span><b>{title}</b><small>{detail}</small></span></label>')
 
+    invitations = None
+    if server.access.invite_socket:
+        try:
+            invitations = invites.control(server.access.invite_socket, "list")
+        except (ValueError, OSError):
+            pass
     people = []
     for name in sorted(records):
         profile = records[name]
@@ -346,6 +373,8 @@ def editor(lang, actor, records, user, names, base, log, admins, server, peer):
             t("Operator", "Operatore") if profile["operator"] else t("Reader", "Lettore"))
         current = ' aria-current="true"' if name == user else ""
         you = t(" · You", " · Tu") if actor == name else ""
+        if invitations and name in invitations:
+            tag += " · " + invites.status(invitations[name], lang)
         if profile.get("networks"):
             tag += " · " + t("Restricted network", "Reti limitate")
         people.append(f'<a href="{esc(address(lang, name))}#access-editor"{current}>{esc(name)}<small>{tag}{you}</small></a>')
@@ -400,6 +429,11 @@ def editor(lang, actor, records, user, names, base, log, admins, server, peer):
               "Dopo aver creato il login, riavvia Authelia con la configurazione Compose esistente.")}</p>
         <p><b>{t("Verify access", "Verifica l’accesso")}</b> · {t("Keep a recovery login open. In a private window test two-factor sign-in and permissions. If restricted, also check that another network cannot open the dashboard or export.",
               "Tieni aperto un accesso di recupero. In una finestra privata prova il secondo fattore e i permessi. Se hai limitato le reti, verifica anche che da una rete esclusa sia impossibile aprire la dashboard o esportare dati.")}</p></details>"""
+    if server.access.invite_socket:
+        onboarding = invites.section(server.access, actor, user, record, base, names, invitations)
+    language = record.get("locale", "" if user else lang)
+    locales = "".join(f'<option value="{code}"{" selected" if code == language else ""}>{text}</option>'
+                      for code, text in (("", t("Browser default", "Lingua del browser")), ("it", "Italiano"), ("en", "English")))
     return f"""<style>{CSS}</style><div class="acl">
     <aside><section><div class="bar"><h2>{t("Profiles","Profili")} · {len(records)}</h2>
     <a class="term" href="{esc(address(lang, new=True))}#access-editor">+ {t("Add user","Aggiungi utente")}</a></div>
@@ -409,11 +443,14 @@ def editor(lang, actor, records, user, names, base, log, admins, server, peer):
     <section><h2>{t("Changes","Modifiche")}</h2>{''.join(entries) or '<p>'+t("No changes yet.","Nessuna modifica.")+'</p>'}</section></aside>
     <section id="access-editor">
     <p id="access-saved" role="status">{t("Profile saved","Profilo salvato")} · {title}<br>
-    {t("Fleet permissions are updated. Authelia accounts are unchanged. Open the steps below to verify this login.",
-       "Permessi Fleet aggiornati. Gli account Authelia sono invariati. Apri le istruzioni qui sotto per verificare il login.")}</p>
+    {t("Fleet permissions updated. This does not create a login or send an invitation. Check the next step below.",
+       "Permessi Fleet aggiornati. Il salvataggio non crea un login e non invia email. Controlla il passaggio successivo qui sotto.")}</p>
     <div class="bar"><h2>{title}</h2>{badge}</div>
     {onboarding}
     <form method="post" action="/admin/access">{hidden(base)}{identity}
+    <label class="acl-row"><span>{t("Preferred language","Lingua preferita")}</span><select name="locale">{locales}</select></label>
+    <p>{t("Used for invitations and the console when the URL has no language. Authelia has its own language selector.",
+          "Vale per gli inviti e la console quando il link non specifica la lingua. Authelia ha un selettore separato.")}</p>
     <h3>{t("Allowed sign-in networks","Reti ammesse per l’accesso")}</h3>
     <p>{t("Your IP at the gateway","Il tuo IP visto dal gateway")} · <code>{observed}</code></p>
     <label class="acl-net">{t("IPv4, IPv6 or CIDR · leave empty for any network", "IPv4, IPv6 o CIDR · lascia vuoto per qualsiasi rete")}
@@ -437,6 +474,7 @@ def editor(lang, actor, records, user, names, base, log, admins, server, peer):
 
 CSS = """
 .acl .acl-start{padding:13px;background:#102321;border:1px solid var(--edge);border-radius:11px;max-width:none}
+.acl .invite-form{margin:10px 0}.invite-form button{margin-top:8px}.invite-form:first-of-type button{background:var(--mint);color:var(--bg)}
 .acl-net{display:block;margin:10px 0}.acl-net textarea{display:block;width:100%;margin-top:5px;border:1px solid var(--edge);
 border-radius:9px;padding:10px;resize:vertical;color:var(--text);background:var(--bg);font-size:15px}
 .acl pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--mint)}

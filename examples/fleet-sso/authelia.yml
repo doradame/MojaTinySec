@@ -16,7 +16,12 @@ authentication_backend:
   password_reset:
     disable: true
   file:
+    {{ if eq (env "FLEET_INVITE_USERS") "1" }}
+    path: "/accounts/users.yml"
+    watch: true
+    {{ else }}
     path: "/private/users.yml"
+    {{ end }}
 
 access_control:
   default_policy: "deny"

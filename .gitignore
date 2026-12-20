@@ -33,3 +33,5 @@ authelia-state/
 fleet-integrations.json
 .integrations-*
 .ipinfo-*
+
+/fleet-invitations/

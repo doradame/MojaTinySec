@@ -20,7 +20,7 @@ from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import mojatinysec_http as http_guard
 import mojatinysec_mcp as mcp
@@ -769,6 +769,8 @@ class Coordinator(ThreadingHTTPServer):
                 self.egress = None
                 self.emit("fleet_egress_unavailable")
         self.restricted_profiles = {}
+        if os.getenv("FLEET_INVITE_SOCKET") and not os.getenv("FLEET_ACCESS_ADMINS"):
+            raise ValueError("Fleet invitations require FLEET_ACCESS_ADMINS")
         if os.getenv("FLEET_REQUIRE_PROFILE", "0") != "0" and not os.getenv("FLEET_ACCESS_ADMINS"):
             raise ValueError("FLEET_REQUIRE_PROFILE requires FLEET_ACCESS_ADMINS")
         if managers := os.getenv("FLEET_ACCESS_ADMINS"):
@@ -1053,6 +1055,8 @@ class Handler(BaseHTTPRequestHandler):
         actor = self.dashboard_identity()
         if actor is None:
             return
+        if self.server.access and "lang" not in dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True)):
+            options["lang"] = self.server.access.records.get(actor, {}).get("locale", options["lang"])
         now = int(time.time())
         try:
             info = None

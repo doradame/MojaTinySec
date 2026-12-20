@@ -70,6 +70,8 @@ When a feed update is rejected, check the updater journal and preserve the activ
 
 Back up the private coordinator database and existing SSO files. Preserve the active Compose project, overrides, gateway, exact identity mappings, administrator defaults and profile settings. Upgrade the coordinator first. Keep strict mode off on a first rollout until existing users and recovery paths are checked. Preserve any strict mode already enabled. Verify the observed peer, allowed login, denied export and an older probe heartbeat independently. Use [the guided console checks](fleet-coordinator.md#guide-an-operator-through-the-console) to demonstrate help, map masking and `ban-rules-v1` on a canary. Neither an account change nor new dependencies on probes are required.
 
+Check for [email invitations](fleet-coordinator.md#invite-a-person-by-email). Preserve the active accounts directory, private state, socket permissions and overlay. The original users file may be stale. Do not copy it over active accounts on upgrade. Revoke pending links before removing the overlay. Reset preferred languages to browser defaults before rolling back to a build without locale support.
+
 Before a downgrade, apply independent gateway restrictions. A prior build may reject saved network fields or ignore them. Follow [access rollback](../../../../docs/fleet.md#manage-access-from-the-console) and recheck effective permissions. Simply disabling the editor on a current Authelia deployment retains suspensions and network restrictions.
 
 ## Demonstrate the relevant features

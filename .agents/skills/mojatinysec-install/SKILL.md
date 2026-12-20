@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Fleet Control Room, process names, inbound traffic coverage, per-probe access, ban rule explanations, map privacy, SSO user provisioning and per-user IP restrictions, manual peer blocks, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including IPinfo, dashboard auto-refresh, remembered sessions, Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Fleet Control Room, process names, inbound traffic coverage, per-probe access, ban rule explanations, map privacy, SSO user provisioning, bilingual email invitations, preferred language and per-user IP restrictions, manual peer blocks, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including IPinfo, dashboard auto-refresh, remembered sessions, Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
 ---
 
 # Install MojaTinySec
@@ -77,6 +77,7 @@ Check `mojatinysec --profile` on the installed host when supported. This describ
 
 ## Fleet Guard
 
+- For “invita un utente”, “lingua per utente”, “resend an invitation” or invitation deployment, use [Fleet email invitations](references/fleet-coordinator.md#invite-a-person-by-email). Distinguish a person from a probe before acting. Never paste activation links or passwords into chat.
 - For “aggiungi un utente”, “limita gli accessi”, “nascondi gli IP” or “perché ha bannato”, follow the [guided console workflows](references/fleet-coordinator.md#guide-an-operator-through-the-console). Explain the next step, who performs it and the expected result in the operator’s language. Keep SSO credentials off chat.
 
 - For “aggiornamento automatico”, “ricordami 30 giorni”, IP context or web service settings, use [Fleet console and integration checks](references/fleet-coordinator.md#console-preferences-and-integrations). Keep IPinfo on the coordinator. Distinguish the user's display preference from a service upgrade or a scheduled reminder.

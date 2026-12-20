@@ -17,6 +17,8 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 
 ### Added
 
+- Fleet Guard can [invite a user by email](docs/fleet-invitations.md) through an optional isolated SSO service. A saved language selects English or Italian for the invitation, activation and initial dashboard view. Resending or revoking invalidates the previous link.
+
 - Fleet Guard adds bilingual contextual help, a compact mobile menu and [per-probe rule explanations](docs/fleet.md#explain-a-ban). Older probes can continue sending names only.
 - [Named Authelia profiles](docs/fleet-sso.md#add-a-user-and-restrict-their-network) support IPv4 and IPv6 restrictions, optional mandatory profiles and a separate local helper for provisioning logins.
 - [Hide IPs](docs/egress.md#read-the-map-and-investigate-a-change) masks map peer labels for the current browser tab. Other views, exports and underlying data stay unchanged.

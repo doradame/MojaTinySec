@@ -122,6 +122,8 @@ Use a Certbot deploy hook to copy the renewed fullchain and private key with the
 
 ## Add a user and restrict their network
 
+For email invitations and user-selected passwords, follow [Invite a Fleet Guard user by email](fleet-invitations.md). With this overlay, save the profile with a preferred language and use the invitation card instead of the local helper in step 2. Existing SSO accounts need no invitation.
+
 Keep a separate recovery login and host access during setup. Start with one test account. The gateway authenticates the user and enforces the `fleet-admins` group and second factor. Fleet Guard applies a separate profile on each dashboard request. The profile does not grant an Authelia login.
 
 ### 1. Prepare the Fleet profile
@@ -129,7 +131,7 @@ Keep a separate recovery login and host access during setup. Start with one test
 1. Enable [console actions](#optional-console-actions) and set `FLEET_ACCESS_ADMINS` to the exact login of a trusted recovery administrator in the private environment file. Recreate the coordinator using the same Compose project and overrides. Assigning this role allows the user to grant global privileges.
 2. Open **Access → Add user** (**Accessi → Aggiungi utente**). For someone already listed, select the existing profile. Use the exact username Authelia returns. Confirm the displayed peer matches the expected public or VPN exit address.
 3. Enter up to 32 individual IPv4 or IPv6 addresses or aligned CIDRs, separated by commas or spaces. For example, `192.0.2.7, 2001:db8:42::/48` allows one IPv4 address and an entire IPv6 range. Replace both examples. A single IPv6 address authorizes only that address. An empty list allows **any network after SSO**. A restriction on your own account must include your current peer.
-4. Start with the [least privileges needed](fleet.md#manage-access-from-the-console). Review both the previous and proposed settings. Confirm within three minutes. The resulting profile shows **Set up or verify this login**. For an existing account, verify its group and continue to step 3 below.
+4. Set the preferred language for this user. An explicit console URL language overrides the saved default. **Browser default** preserves legacy language selection. Start with the [least privileges needed](fleet.md#manage-access-from-the-console). Review both the previous and proposed settings. Confirm within three minutes. The resulting profile shows **Set up or verify this login**. For an existing account, verify its group and continue to step 3 below.
 
 The bundled gateway replaces `X-MojaTinySec-Edge-Peer` with the direct socket peer. Only the trusted loopback gateway may supply it. The coordinator ignores `X-Forwarded-For` for this check and denies a restricted user when the peer is missing. Keep the coordinator private. A CDN, proxy, Docker forwarder or NAT can make many users appear under the same address. Stop if the observed peer is unexpected. Never authorize a shared intermediary as a shortcut. See [Caddy upstream headers](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#headers).
 

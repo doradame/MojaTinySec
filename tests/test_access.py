@@ -71,7 +71,7 @@ class AccessTests(unittest.TestCase):
         link = "user="+user if user else "new=1"
         status, page = self.request("/?view=access&lang=it&"+link)
         self.assertEqual(status, 200)
-        return {**self.fields(page), "all": "none", "p0": "none", "p1": "none", **kwargs}
+        return {**self.fields(page.rsplit('<form method="post" action="/admin/access"', 1)[-1]), "all": "none", "p0": "none", "p1": "none", **kwargs}
 
     def review(self, form):
         status, page = self.request(data=form)
@@ -197,6 +197,19 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.request(data=change)[0], 200)
         self.assertEqual(self.request(peer=None)[0], 403)
         self.assertEqual(self.request()[0], 200)
+
+    def test_profile_language_prefers_explicit_url_then_profile_then_browser(self):
+        headers = {"Accept-Language": "en-US"}
+        self.assertIn('<html lang="en">', self.request("/", actor="legacy", **headers)[1])
+        self.assertEqual(self.request(data=self.form("legacy", locale="fr"))[0], 403)
+        approved = self.review(self.form("legacy", locale="it"))
+        self.assertEqual(self.request(data={**approved, "locale": "en"})[0], 403)
+        self.assertEqual(self.request(data=approved)[0], 303)
+        self.assertIn('<html lang="it">', self.request("/", actor="legacy", **headers)[1])
+        self.assertIn('<html lang="it">', self.request("/?view=rules", actor="legacy", **headers)[1])
+        self.assertIn('<html lang="en">', self.request("/?lang=en", actor="legacy")[1])
+        self.apply(self.form("legacy", locale=""))
+        self.assertIn('<html lang="en">', self.request("/", actor="legacy", **headers)[1])
 
     def test_removing_editor_preserves_network_denial(self):
         self.apply(self.form("legacy", operator="1", networks="192.0.2.10"))

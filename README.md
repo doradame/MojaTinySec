@@ -125,6 +125,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [MojaAgent Inspector](docs/inspector.md) | Optional private case history, questions and scheduled reviews |
 | [VPS services and TLS](docs/fleet.md#vps-services-and-tls) | Opt-in address inventory, controls per ingress port and certificate checks |
 | [Explain a ban](docs/fleet.md#explain-a-ban) | Read one probe’s conditions, local action, vote eligibility and related events in English or Italian. |
+| [Invite someone by email](docs/fleet-invitations.md) | Send an English or Italian one-time link using Resend, track activation and revoke outstanding invitations. Optional Authelia overlay. |
 | [Add an administrator](docs/fleet-sso.md#add-a-user-and-restrict-their-network) | Set allowed IPs and networks per person, provision a login on the SSO host and verify both allowed and denied access. |
 | [Fleet Guard with Authelia and Resend](docs/fleet-sso.md) | Two-factor sign-in, email verification, and [optional console actions](docs/fleet-sso.md#optional-console-actions) |
 | [Temporary HTTP guards](docs/http-guard.md) | Preview and pause one HTTP operation on Caddy, Nginx, or Apache until a UTC expiry |

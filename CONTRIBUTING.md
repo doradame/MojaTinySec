@@ -15,7 +15,7 @@ sh -n tests/firewall-smoke.sh
 
 For traffic changes, run `PYTHONPATH=. python3 tests/benchmark_egress_sync.py` with and without `--context` for the TLS replay. With Playwright and its Chromium browser installed in a development environment, run `PYTHONPATH=. python3 tests/traffic-browser.py` to exercise the bilingual Control Room against loopback fixtures. No production service or external IP lookup is required.
 
-To inspect the guided workflows, set `MTS_BROWSER_PREVIEWS` to an existing private directory for synthetic screenshots. Check the rules-to-evidence path, map masking and network change review in both languages and on a narrow screen. With PyYAML and argon2-cffi installed, run `python3 -I tests/sso-user.py` against temporary files.
+To inspect the guided workflows, set `MTS_BROWSER_PREVIEWS` to an existing private directory for synthetic screenshots. Check the rules-to-evidence path, map masking and network change review in both languages and on a narrow screen. With PyYAML and argon2-cffi installed, run `python3 -I tests/sso-user.py` and `python3 -I tests/fleet-invitations.py` from the checkout. The tests use temporary accounts, Unix sockets and a loopback SMTP TLS fixture. OpenSSL is required. Never send test mail to real recipients.
 
 Only inside a disposable Linux guest with nftables, iproute2, util-linux and iputils-ping, run `sudo unshare -n env PYTHONPATH=. python3 -B tests/peer-firewall.py`. The test requires an empty namespace and creates a second one for its peer. It never needs a route to the Internet.
 
@@ -25,7 +25,7 @@ CI also lints and type-checks every change. To run the same checks locally, `pip
 
 ```sh
 python3 -m ruff check .
-python3 -m mypy mojatinysec.py mojatinysec_common.py mojatinysec_coordinator.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py mojatinysec_watchdog.py mojatinysec_mcp.py mojatinysec_shadow.py mojatinysec_response.py mojatinysec_pulse.py mojatinysec_console.py mojatinysec_guide.py mojatinysec_access.py mojatinysec_services.py mojatinysec_inspector.py mojatinysec_integrations.py mojatinysec_ipinfo.py
+python3 -m mypy mojatinysec.py mojatinysec_common.py mojatinysec_coordinator.py mojatinysec_fleet.py mojatinysec_http.py mojatinysec_engine.py mojatinysec_files.py mojatinysec_watchdog.py mojatinysec_mcp.py mojatinysec_shadow.py mojatinysec_response.py mojatinysec_pulse.py mojatinysec_console.py mojatinysec_guide.py mojatinysec_access.py mojatinysec_invites.py mojatinysec_services.py mojatinysec_inspector.py mojatinysec_integrations.py mojatinysec_ipinfo.py
 python3 -m coverage run -m unittest discover -s tests && python3 -m coverage report --include='mojatinysec*'
 ```
 

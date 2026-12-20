@@ -12,6 +12,8 @@ Fleet Guard trusts the private Authelia gateway to authenticate administrators a
 
 Treat profile history, rule summaries and filtered URLs as private operational data. Hiding map addresses changes presentation only. Authorized browsers still receive the original addresses.
 
+The optional [invitation service](docs/fleet-invitations.md#security-and-recovery) adds an unauthenticated password setup endpoint on the login hostname. Treat its worker, accounts directory, private sockets, mail provider and invited mailbox as part of the authentication boundary. A valid invitation can provision one new account. It cannot change an existing password. Disable link tracking and keep activation URLs and request bodies out of logs. Protect the current identity file on downgrade. The coordinator receives neither the token nor the password.
+
 ## Optional traffic visibility and manual blocks
 
 Treat endpoint history, process basenames, deployment labels and reasons as private operational data. Grant map access per probe. Search filters narrow the display after data reaches the authorized browser. A suspended viewer may retain a previously delivered page or export. Protect the private coordinator listener even when the authenticated gateway is public.

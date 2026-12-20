@@ -1,0 +1,69 @@
+# Overlay for fleet.sso.compose.yml only. See docs/fleet-invitations.md before enabling.
+services:
+  gateway:
+    volumes:
+      - ./examples/fleet-sso/activate.conf:/etc/caddy/activate.conf:ro
+      - type: bind
+        source: ${FLEET_INVITE_DIR:?Set FLEET_INVITE_DIR}/public
+        target: /public
+        read_only: true
+        bind: {create_host_path: false}
+  coordinator:
+    environment:
+      FLEET_ACCESS_ADMINS: "${FLEET_ACCESS_ADMINS:?Set named access administrators}"
+      FLEET_DASHBOARD_OPERATORS: "${FLEET_DASHBOARD_OPERATORS:?Set named Fleet operators}"
+      FLEET_INVITE_SOCKET: /control/invite.sock
+    volumes:
+      - type: bind
+        source: ${FLEET_INVITE_DIR:?Set FLEET_INVITE_DIR}/control
+        target: /control
+        read_only: true
+        bind: {create_host_path: false}
+  authelia:
+    environment:
+      FLEET_INVITE_USERS: "1"
+    volumes:
+      - type: bind
+        source: ${FLEET_INVITE_DIR:?Set FLEET_INVITE_DIR}/accounts
+        target: /accounts
+        read_only: true
+        bind: {create_host_path: false}
+
+  invitations:
+    build:
+      context: .
+      dockerfile: examples/fleet-sso/Invitations.Dockerfile
+    user: "10003:10003"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    init: true
+    pids_limit: 24
+    mem_limit: 192m
+    environment:
+      FLEET_MAIL_FROM: "${FLEET_MAIL_FROM:?Set FLEET_MAIL_FROM}"
+      FLEET_PUBLIC_URL: "https://${FLEET_FQDN:?Set FLEET_FQDN}:${FLEET_HTTPS_PORT:-8443}"
+      FLEET_LOGIN_URL: "https://${FLEET_AUTH_FQDN:?Set FLEET_AUTH_FQDN}:${FLEET_HTTPS_PORT:-8443}"
+    volumes:
+      - type: bind
+        source: ${FLEET_AUTH_SECRET_DIR:?Set FLEET_AUTH_SECRET_DIR}/resend-key
+        target: /run/resend-key
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FLEET_INVITE_DIR:?Set FLEET_INVITE_DIR}/accounts
+        target: /accounts
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FLEET_INVITE_DIR:?Set FLEET_INVITE_DIR}/state
+        target: /state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FLEET_INVITE_DIR:?Set FLEET_INVITE_DIR}/public
+        target: /public
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FLEET_INVITE_DIR:?Set FLEET_INVITE_DIR}/control
+        target: /control
+        bind: {create_host_path: false}

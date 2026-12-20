@@ -33,7 +33,7 @@ def build_version():
     if PROFILE != "standalone":
         modules.append("fleet")
     if PROFILE == "coordinator":
-        modules.extend(("coordinator", "console", "inspector", "shadow", "mcp", "integrations", "ipinfo", "access", "guide"))
+        modules.extend(("coordinator", "console", "inspector", "shadow", "mcp", "integrations", "ipinfo", "access", "guide", "invites"))
     build = hashlib.sha256()
     for path in [entry if entry.is_file() else ROOT / "mojatinysec", *(ROOT / f"mojatinysec_{m}.py" for m in modules)]:
         build.update(hashlib.sha256(path.read_bytes()).digest())

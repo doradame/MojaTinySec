@@ -14,6 +14,7 @@
 !mojatinysec_console.py
 !mojatinysec_guide.py
 !mojatinysec_access.py
+!mojatinysec_invites.py
 !mojatinysec_services.py
 !mojatinysec_inspector.py
 !mojatinysec_egress/
@@ -23,6 +24,10 @@
 !examples/fleet-sso/
 !examples/fleet-sso/Caddy.Dockerfile
 !examples/fleet-sso/Authelia.Dockerfile
+!examples/fleet-sso/Invitations.Dockerfile
+!examples/fleet-sso/add-user.py
+!examples/fleet-sso/invitations.py
+!examples/fleet-sso/fleet_mail.py
 !examples/fleet-sso/su-exec.LICENSE
 !examples/fleet-sso/portal/
 !examples/fleet-sso/portal/*.svg

@@ -25,10 +25,10 @@ class Users(yaml.SafeLoader):
         return result
 
 
-def add_user(path, username, email, password):
+def add_user(path, username, email, password, *, validate_only=False):
     if (not re.fullmatch(r"[A-Za-z0-9_.@+:-]{1,128}", username)
             or len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
-            or not email.isprintable() or not 15 <= len(password) <= 1024):
+            or not email.isprintable() or not validate_only and not 15 <= len(password) <= 1024):
         raise ValueError("Check the username, mailbox and password length (15 to 1024 characters)")
     folder = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -53,6 +53,8 @@ def add_user(path, username, email, password):
         mapping = yaml.compose(raw, Loader=yaml.SafeLoader).value[0][1]
         if not users or mapping.flow_style:
             raise ValueError("Use the documented block-style database with an existing administrator")
+        if validate_only:
+            return
         entry = {"displayname": username, "email": email, "groups": ["fleet-admins"],
                  "password": PasswordHasher().hash(password)}
         updated = raw.rstrip("\n") + "\n" + " " * mapping.start_mark.column + json.dumps(username) + ": " + json.dumps(entry) + "\n"
