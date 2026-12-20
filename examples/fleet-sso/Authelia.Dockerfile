@@ -10,7 +10,7 @@ ADD --checksum=sha256:77d51500f5845a21fd15074e9530cfb296597e263bd95575f53d49e68e
 
 FROM pnpm-${BUILDARCH} AS pnpm-package
 
-FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS source
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS source
 
 ENV GOTOOLCHAIN=local
 WORKDIR /src/authelia
@@ -45,13 +45,13 @@ RUN version_package=github.com/authelia/authelia/v4/internal/utils \
     && mkdir -p internal/server/public_html/api \
     && cp -r api/. internal/server/public_html/api/ \
     && go mod edit -dropreplace=golang.org/x/net \
-    && go get ./cmd/authelia golang.org/x/net@v0.62.0 github.com/klauspost/compress@v1.20.2 \
+    && go get ./cmd/authelia golang.org/x/net@v0.64.0 github.com/klauspost/compress@v1.20.2 \
     && CGO_ENABLED=1 CGO_CPPFLAGS='-D_FORTIFY_SOURCE=2 -fstack-protector-strong' CGO_LDFLAGS='-Wl,-z,relro,-z,now' \
         go build -mod=readonly -trimpath -buildmode=pie \
         -ldflags "-linkmode=external -s -w $version_flags" \
         -o /out/authelia ./cmd/authelia \
     && go mod verify \
-    && go version -m /out/authelia | grep -Eq '^[[:space:]]+dep[[:space:]]+golang\.org/x/net[[:space:]]+v0\.62\.0[[:space:]]+h1:' \
+    && go version -m /out/authelia | grep -Eq '^[[:space:]]+dep[[:space:]]+golang\.org/x/net[[:space:]]+v0\.64\.0[[:space:]]+h1:' \
     && go version -m /out/authelia | grep -Eq '^[[:space:]]+dep[[:space:]]+github\.com/klauspost/compress[[:space:]]+v1\.20\.2[[:space:]]+h1:'
 
 FROM authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54 AS upstream
@@ -59,11 +59,15 @@ FROM authelia/authelia:4.39.28@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385
 # Keep the Ubuntu package inventory available for the runtime image scan.
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
-RUN apt-get update \
+# Authelia runs its own entrypoint. Drop the unused supervisor shipped in the base.
+RUN rm -f /usr/bin/pebble \
+    && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         libc-bin=2.43-2ubuntu2.8 \
         libc-gconv-modules-extra=2.43-2ubuntu2.8 \
         libc6=2.43-2ubuntu2.8 \
+        login.defs=1:4.17.4-2ubuntu3.2 \
+        passwd=1:4.17.4-2ubuntu3.2 \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata wget \
     && rm -rf /var/lib/apt/lists/*
 

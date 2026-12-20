@@ -15,7 +15,7 @@ import time
 import unittest
 from email import policy
 from email.parser import BytesParser
-from http.client import HTTPConnection
+from http.client import HTTPResponse
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -119,18 +119,21 @@ class InviteTests(unittest.TestCase):
         code = self.send()
 
         def request(post=True, origin=LOGIN, password=None):
-            client = HTTPConnection("localhost", timeout=4)
-            client.sock = socket.socket(socket.AF_UNIX)
-            client.sock.settimeout(4)
-            client.sock.connect(path)
-            body = urlencode({"code": code, "password": password or self.password, "confirm": self.password}) if post else None
-            client.request("POST" if post else "GET", "/fleet-activate/it", body=body,
-                           headers={"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"})
-            response = client.getresponse()
-            self.assertEqual(response.getheader("Cache-Control"), "no-store")
-            self.assertIn("frame-ancestors 'none'", response.getheader("Content-Security-Policy"))
-            content = response.read().decode()
-            client.close()
+            # The worker may reject the Origin as soon as the headers arrive.
+            # Send this small fixture in one write so the body cannot race that close.
+            body = urlencode({"code": code, "password": password or self.password, "confirm": self.password}) if post else ""
+            message = (f'{"POST" if post else "GET"} /fleet-activate/it HTTP/1.1\r\n'
+                       f"Host: localhost\r\nOrigin: {origin}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                       f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}")
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(4)
+                client.connect(path)
+                client.sendall(message.encode("ascii"))
+                with HTTPResponse(client) as response:
+                    response.begin()
+                    self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                    self.assertIn("frame-ancestors 'none'", response.getheader("Content-Security-Policy"))
+                    content = response.read().decode()
             self.assertNotIn(self.password, content)
             self.assertNotIn(code, content)
             return response.status
