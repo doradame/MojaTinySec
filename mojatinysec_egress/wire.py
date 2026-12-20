@@ -38,7 +38,7 @@ def number(n, lo, hi):
 
 def validate(batch, now):
     fields = {"v", "window", "start", "end", "part", "parts", "quality", "rows"}
-    if (not isinstance(batch, dict) or set(batch) not in (fields, fields | {"incoming"}, fields | {"incoming", "sources"})
+    if (not isinstance(batch, dict) or set(batch) - {"names"} not in (fields, fields | {"incoming"}, fields | {"incoming", "sources"})
             or not number(batch["v"], 1, 2) or not isinstance(batch["window"], str) or not ID.fullmatch(batch["window"])
             or not number(batch["end"], now - MAX_AGE, now + 30)
             or not number(batch["start"], batch["end"]-120, batch["end"])
@@ -94,6 +94,10 @@ def validate(batch, now):
                 or tuple(r[:7]) in keys):
             raise ValueError("invalid egress observation")
         keys.add(tuple(r[:7]))
+    if "names" in batch:
+        from . import names
+
+        names.check(batch)
     return batch
 
 
@@ -233,5 +237,30 @@ def split(rows, start, end, quality):
 
 def legacy(batch):
     # Extended instances already distinguish executables, even across a downgrade.
-    return {k: v for k, v in batch.items() if k not in ("incoming", "sources")} | {
+    return {k: v for k, v in batch.items() if k not in ("incoming", "sources", "names")} | {
         "v": 1, "rows": [r[:10] for r in batch["rows"]]}
+
+
+def negotiated(path, batch, capabilities, enabled):
+    """Persist the chosen projection before sending. Only the head item is in flight."""
+    folder = Path(os.getenv("MTS_EGRESS_PROJECTION", str(ACK_DIR))) if os.getenv("MTS_EGRESS_ACK") == "1" else path.parent
+    marker = folder / ".projection"
+    modern = "flow-context-v2" in capabilities
+    peers = modern and "flow-endpoints-v1" in capabilities
+    mask = int(modern) + 2*int(peers) + 4*int(modern and enabled)
+    key = digest(batch)
+    try:
+        previous = json.loads(read_file(marker, 128, owners=(os.geteuid(),)))
+        if not isinstance(previous, list) or len(previous) != 2:
+            raise ValueError("invalid Egress projection")
+        if previous[0] == key:
+            if not number(previous[1], 0, 7) or previous[1] & mask != previous[1]:
+                raise ValueError("in-flight Egress capability unavailable")
+            mask = previous[1]
+    except FileNotFoundError:
+        previous = None
+    if previous != [key, mask]:
+        atomic(folder, marker.name, encode([key, mask]), shared=False)
+    if not mask & 1:
+        return legacy(batch)
+    return {k: v for k, v in batch.items() if (k != "sources" or mask & 2) and (k != "names" or mask & 4)}

@@ -7,7 +7,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
-from . import baseline, trends, wire
+from . import baseline, nominal, trends, wire
 from .enrich import Dataset
 
 RETENTION = 35*86400
@@ -53,6 +53,8 @@ PRAGMA user_version=1;
 
 
 class Store:
+    flow_names = True
+
     def __init__(self, path, emit, data=None):
         self.path, self.emit = path, emit
         self.integrations = None
@@ -67,7 +69,7 @@ class Store:
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 raise ValueError("unsupported Egress database revision")
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA+baseline.SCHEMA+trends.SCHEMA)
+            db.executescript(SCHEMA+baseline.SCHEMA+trends.SCHEMA+nominal.SCHEMA)
         path.chmod(0o600)
 
     @contextmanager
@@ -98,6 +100,7 @@ class Store:
         receipt = wire.digest(batch)
         wid, part = batch["window"], batch["part"]
         alerts = []
+        changes = {"review": 0, "alert": 0, "investigate": 0}
         with self.db() as db:
             end = time.monotonic() + 0.08
             db.set_progress_handler(lambda: int(time.monotonic() > end), 2000)
@@ -139,11 +142,21 @@ class Store:
                 db.execute("""INSERT INTO incoming VALUES(?,?,?,?)
                               ON CONFLICT DO UPDATE SET count=count+excluded.count""",
                            (probe, batch["end"]//3600*3600, code, count))
-            revision, rules = baseline.active(db, probe)
+            by_row = {}
+            for entry in batch.get("names", []):
+                by_row.setdefault(entry[0], []).append(entry)
+            policy_cache, policies = {}, {}
+
+            def policy(first, last):
+                if (first, last) not in policy_cache:
+                    policy_cache[first, last] = nominal.at(db, probe, first, last, policies)
+                return policy_cache[first, last]
+
             plan = baseline.study(db, probe)
             private = plan["private"] if plan else []
             networks = self.integrations.current(now) if self.integrations else None
-            for row in batch["rows"]:
+            for index, row in enumerate(batch["rows"]):
+                revision, rules = policy(row[7], row[8])
                 item = dict(zip(("workload", "instance", "method", "protocol", "ip", "port", "zone", "first", "last", "count"), row[:10], strict=True))
                 if len(row) == 11:
                     changed = db.execute("""INSERT INTO executables VALUES(?,?,?,?)
@@ -162,10 +175,16 @@ class Store:
                         item["dataset"] = f'IPinfo-{networks.built}'+("+"+item["dataset"] if item["dataset"] != "-" else "")
                 item.update(probe=probe, revision=revision, bucket=item["first"]//3600*3600,
                             conformance=baseline.classify(item, rules, private))
+                if revision < 0:
+                    item["conformance"] = "review"
+                for entry in by_row.get(index, ()):
+                    status = nominal.record(db, item, entry, private, policy)
+                    if status in changes:
+                        changes[status] += entry[3]
                 trends.record(db, item)
                 alerts.extend(self.record(db, item))
             if self.prune_at <= now:
-                for table, field, age in (("traffic_counts", "end", 7200),
+                for table, field, age in (("connections", "bucket", RETENTION+3600), ("traffic_counts", "end", 7200),
                                           ("receipts", "received", wire.MAX_AGE+120), ("windows", "end", RETENTION),
                                           ("executables", "seen", RETENTION+7200), ("incoming", "bucket", RETENTION+3600),
                                           ("ingress_peers", "bucket", 7*86400+3600),
@@ -173,6 +192,8 @@ class Store:
                     db.execute(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {field}<? LIMIT 512)",
                                (now-age,))
                 self.prune_at = now+5
+        if any(changes.values()):
+            self.emit("fleet_egress_name_review", probe=probe, **changes)
         if alerts:
             self.emit("fleet_egress_alert", probe=probe, first_alert=alerts[0]["alert"],
                       revision=revision, opened=len(alerts), kinds=sorted({a["kind"] for a in alerts}))

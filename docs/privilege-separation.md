@@ -24,6 +24,21 @@ Apply the read ACL or the dedicated group to any GeoIP, reputation, HTTP guard r
 
 For enrolled probes, make the dedicated account the owner of the actual Fleet credentials file and any Fleet signing key, with mode `0600` or stricter. Preserve the existing enrollment and key contents. For a verifier migrating from the single-service profile, transfer its `quorum-*.json` replay state from `/var/lib/mojatinysec` to `/var/lib/mojatinysec-engine` while the service is stopped. Keep the new directory private and assign the copied files to `mojatinysec-engine`. GeoIP or reputation files that the privileged service also reads need to be accessible to both identities.
 
+## Check both sides of an isolated probe
+
+On versions that list `--firewall-only` in the help for both commands, check the installed configuration as root. The firewall reads the configuration and feed files. In enforcement mode, its doctor also asks nftables to validate the transaction without applying it. Neither command opens the worker's credentials or access logs.
+
+```sh
+sudo mojatinysec check --firewall-only
+sudo mojatinysec doctor --firewall-only
+```
+
+These checks report `scope=firewall`. After the firewall service starts, run `sudo -u mojatinysec-engine mojatinysec engine --check` to validate the active policy, log access and Fleet credentials through the worker's own identity. This reports `scope=engine` and skips kernel validation. The worker gets its active policy through the service socket. When checking a candidate file with `-c`, the worker continues to see the running policy until the candidate enters a trial or the service loads it.
+
+Ordinary `check` and `doctor` still validate Fleet credentials for the calling identity. They can reject an engine-owned secret when run as root. Leave its ownership and permissions intact. On older builds check the installed help and use the checks supported by that build. Record any unverified part separately.
+
+The firewall rechecks queued bans against current exemptions. The worker reports skipped targets under `pending_ban_exempt` separately from `pending_ban_expired`. A skipped target never enters confirmed ban history. The firewall tolerates up to five seconds of clock adjustment and caps the installed lifetime at the configured rule duration.
+
 ## Enable and verify
 
 The drop-in starts the worker alongside the firewall service. Keep existing deployment overrides in mind when installing it.

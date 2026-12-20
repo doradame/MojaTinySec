@@ -91,7 +91,7 @@ def classify(entry, rules, private):
         return "private_only"
     if entry["key"] in rules:
         return rules[entry["key"]]["action"]
-    if any(v["workload"] == entry["workload"] and v["method"] == entry["method"] for v in rules.values()):
+    if any("sni" not in v and v["workload"] == entry["workload"] and v["method"] == entry["method"] for v in rules.values()):
         return "review"
     return "no_baseline"
 

@@ -93,6 +93,34 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(report["state"], "unknown")
         self.assertEqual(report["missing"], [])
 
+    def test_ipv4_wildcard_requires_both_families_to_prove_absence(self):
+        concrete = watch.endpoint("host", "tcp", 9443, "192.0.2.10")
+        for bind in ("0.0.0.0", "0.0.0.0%ens3"):
+            target = watch.endpoint("host", "tcp", 443, bind)
+            for status in ("partial", "unavailable", "disabled"):
+                health = dict(self.health, host_ipv6=status)
+                report = watch.compare({target}, set(), health, 1000)
+                self.assertEqual((report["state"], report["missing"]), ("unknown", []))
+                self.assertEqual(watch.compare({target, concrete}, set(), health, 1000)["missing"], [concrete.report()])
+                self.assertEqual(watch.reconcile({}, True, {target}, set(), health)[0], {})
+                for finding in ("missing", "unexpected"):
+                    active = {(finding, target): (True, False)}
+                    desired = {target} if finding == "missing" else set()
+                    self.assertEqual(watch.reconcile(active, True, desired, set(), health)[:2], (active, []))
+            self.assertEqual(watch.compare({target}, set(), self.health, 1000)["missing"], [target.report()])
+
+    def test_missing_wildcard_becomes_uncertain_in_snapshot(self):
+        target = watch.endpoint("host", "tcp", 443, "0.0.0.0")
+        snapshot = self.directory / "snapshot.json"
+        for tick in (10, 40, 70):
+            health = dict(self.health, host_ipv6="unavailable" if tick == 70 else "complete")
+            report = watch.compare({target}, set(), health, 1000+tick)
+            with patch.object(watch.time, "monotonic_ns", return_value=tick*watch.SECOND_NS):
+                watch.record(self.state, {target}, set(), report, snapshot=snapshot)
+        summary = watch.read_summary(snapshot)
+        self.assertEqual(summary["confirmed"], 1)
+        self.assertFalse(summary["findings"][0]["current"])
+
     def test_private_explicit_desired_state(self):
         target = watch.endpoint("host", "tcp", 443, "2001:db8::1")
         self.desired.write_text(json.dumps({"endpoints": [dict(target.report(), bind="2001:0db8::0001")]}))

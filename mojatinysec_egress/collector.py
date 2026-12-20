@@ -51,7 +51,7 @@ def attrs(packet):
     return values
 
 
-def events(data):
+def events(data, generations=None):
     while data:
         size, kind, flags = struct.unpack_from("=IHH", data)
         if size < 20 or size > len(data):
@@ -72,7 +72,11 @@ def events(data):
         src, dest = (str(ipaddress.ip_address(ips[i])) for i in (idx, idx+1))
         sport, port = (struct.unpack("!H", ports[k])[0] for k in (2, 3))
         if port:
-            yield proto, src, sport, dest, port
+            key = (proto, src, sport, dest, port)
+            if generations is not None:
+                zone_id = int.from_bytes(top.get(18, orig.get(3, b"")), "big")
+                generations[key] = zone_id, int.from_bytes(top.get(12, b""), "big")
+            yield key
 
 
 class Incoming:
@@ -129,6 +133,7 @@ class Window:
         self.start, self.corporate, self.limit = start, corporate, limit
         self.rows, self.quality = {}, Counter()
         self.unique = 0
+        self.details = None
 
     def observe(self, key, owner, first, last, count, executable=""):
         proto, _, _, dest, port = key
@@ -140,7 +145,7 @@ class Window:
         if k in self.rows:
             row = self.rows[k]
             row[0], row[1], row[2] = min(row[0], first), max(row[1], last), row[2]+count
-            return
+            return k
         self.unique += 1
         if len(self.rows) >= self.limit:
             # Reservoir sampling over incoming unmatched keys, independent of flow count.
@@ -152,9 +157,13 @@ class Window:
         self.rows[k] = [first, last, count]
         if executable and owner != UNKNOWN:
             self.rows[k].append(executable)
+        return k
 
     def batches(self, end):
-        return wire.split([[*k, *v] for k, v in self.rows.items()], self.start, end, self.quality)
+        batches = wire.split([[*k, *v] for k, v in self.rows.items()], self.start, end, self.quality)
+        if self.details:
+            self.details.attach(batches)
+        return batches
 
 
 def subscribe():
@@ -176,14 +185,15 @@ def subscribe():
     return sock
 
 
-def receive(sock, owners, pending, quality, now, short=False, incoming=None):
+def receive(sock, owners, pending, quality, now, short=False, incoming=None, join=None):
     try:
         data, _, flags, sender = sock.recvmsg(65536)
         stamp = time.monotonic_ns() if short else None
         if sender[0] != 0 or flags & socket.MSG_TRUNC:
             quality["lost"] += 1
             return
-        for key in events(data):
+        generations = {} if join else None
+        for key in events(data, generations):
             if key is None:
                 quality["ambiguous"] += 1
             else:
@@ -194,6 +204,16 @@ def receive(sock, owners, pending, quality, now, short=False, incoming=None):
                 if key not in pending and len(pending) >= 1024:
                     quality["excluded"] += 1
                     continue
+                if join:
+                    zone_id, generation = generations[key]
+                    if zone_id or key in pending or key in join.openings:
+                        if key in join.reused or len(join.reused) < 4096:
+                            join.reused[key] = stamp/1e9
+                        else:
+                            join.drops += 1
+                            join.uncertain_until = stamp/1e9+10
+                    if generation and key in pending:
+                        join.counters["tuple_reuse"] += 1
                 row = pending.setdefault(key, [now, now, 0, stamp])
                 row[1], row[2] = now, row[2]+1
     except (ValueError, KeyError, struct.error):
@@ -244,16 +264,29 @@ class ShortFlows:
             self.stats.clear()
 
 
-def flush(pending, owners, window, short=None, process_names=False):
+def flush(pending, owners, window, short=None, process_names=False, join=None):
+    if join:
+        join.drain(owners)
+        join.finish(time.monotonic())
+        if join.drops:
+            window.quality["partial"] += 1
+            join.counters["lost"] += join.drops
+            join.drops = 0
     if pending:
         resolved, partial = owners.resolve(pending)
         window.quality["partial"] += int(partial)
-        names = {}
-        if process_names and not partial:
+        names, checked, contexts = {}, {}, {}
+        if join:
+            from .names import USERS, Details
+
+            window.details = window.details or Details()
+        if (process_names or join) and not partial:
             candidates = {key for key, owner in resolved.items() if owner != UNKNOWN and pending[key][2] == 1}
             if candidates:
                 workloads = {resolved[key] for key in candidates}
                 checked, incomplete = owners.proc_owners(candidates, budget=0.45, names=names, workloads=workloads)
+                if join and not incomplete:
+                    contexts = owners.context
                 # A partial scan may have missed another owner of a shared socket.
                 names = {key: name for key, name in names.items()
                          if not incomplete and key in checked and checked[key][0] == resolved[key][0]
@@ -262,7 +295,19 @@ def flush(pending, owners, window, short=None, process_names=False):
             # Closed flows can get a workload, never a later socket's executable.
             short.supplement(pending, owners, resolved)
         for key, times in pending.items():
-            window.observe(key, resolved.get(key, UNKNOWN), *times[:3], names.get(key, ""))
+            owner = resolved.get(key, UNKNOWN)
+            if join and (key in join.reused or times[3]/1e9 <= join.uncertain_until):
+                owner = UNKNOWN
+            user = join and owner[2] in USERS
+            if user and (checked.get(key) != owner or key not in contexts):
+                owner = ("-", owner[1], owner[2])
+                names.pop(key, None)
+            executable = names.get(key, "") if process_names and owner != UNKNOWN else ""
+            row = window.observe(key, UNKNOWN if user else owner, *times[:3], executable)
+            if join:
+                join.add(window, row, key, owner, executable, contexts.get(key, ("", "")) if user else ("", ""),
+                         times, key[1] in owners.namespaces[owners.host][1],
+                         owners.holders.get(key) if executable else None)
         pending.clear()
 
 
@@ -292,7 +337,15 @@ def run():
         sock = stack.enter_context(subscribe())
         if short.read:
             print(json.dumps({"event": "egress_short_attached"}), flush=True)
-        owners = Owners(aliases)
+        users = join = delayed = None
+        if "user_sessions" in settings or "flow_names" in settings:
+            from .correlate import Correlator
+            from .sessions import Sessions
+
+            join = Correlator(settings)
+            if "user_sessions" in settings:
+                users = Sessions(settings["user_sessions"])
+        owners = Owners(aliases, sessions=users)
         if not owners.addresses:
             raise RuntimeError("no local address inventory")
         pending = {}
@@ -303,13 +356,13 @@ def run():
         while True:
             if select.select([sock], [], [], max(0, tick + 1 - time.monotonic()))[0]:
                 for _ in range(64):
-                    if not receive(sock, owners, pending, window.quality, int(time.time()), short.read is not None, incoming):
+                    if not receive(sock, owners, pending, window.quality, int(time.time()), short.read is not None or join is not None, incoming, join):
                         break
             current = time.monotonic()
             if current - tick < 1:
                 continue
             tick = current
-            flush(pending, owners, window, short, settings.get("process_names", False))
+            flush(pending, owners, window, short, settings.get("process_names", False), join)
             if current - refresh >= 10:
                 owners.refresh()
                 refresh = current
@@ -318,14 +371,38 @@ def run():
             if owners.partial:
                 window.quality["partial"] += 1
             current = time.monotonic()
-            if current - start >= 60:
-                now = int(time.time())
-                if abs((now - window.start) - (current - start)) > 2 or now-window.start > 120:
-                    raise RuntimeError("Egress clock discontinuity")
-                short.report(window)
-                batches = window.batches(now)
-                if incoming:
-                    incoming.attach(batches[0])
+            if delayed or current - start >= 60:
+                if delayed:
+                    if current < delayed[2]:
+                        continue
+                    ready, now, _, attached = delayed
+                    delayed = None
+                else:
+                    now = int(time.time())
+                    if abs((now - window.start) - (current - start)) > 2 or now-window.start > 120:
+                        raise RuntimeError("Egress clock discontinuity")
+                    short.report(window)
+                    ready, attached = window, incoming
+                    window = Window(now, corporate)
+                    start = current
+                    if incoming:
+                        incoming = Incoming(attached.reader, corporate, attached.errors, endpoints=attached.peers is not None)
+                    if join:
+                        print(json.dumps({"event": "egress_name_coverage", **join.counters}), flush=True)
+                        join.counters = dict.fromkeys(join.counters, 0)
+                        delayed = ready, now, current+5, attached
+                        continue
+                batches = ready.batches(now)
+                if attached:
+                    attached.attach(batches[0])
+                for batch in batches:
+                    # Optional evidence must never invalidate a base part.
+                    if "names" in batch:
+                        try:
+                            wire.validate(batch, now)
+                        except (ValueError, TypeError):
+                            batch.pop("names")
+                            print('{"event":"egress_name_detail_omitted"}', flush=True)
                 try:
                     removed = wire.publish(wire.OUTBOX, batches, now)
                 except (OSError, ValueError):
@@ -333,20 +410,16 @@ def run():
                         print('{"event":"egress_incomplete","issues":["queue"]}', flush=True)
                         warn_at = current+900
                     last_issue = ("queue",)
-                    window = Window(now, corporate)
-                    start = current
                     continue
-                issues = tuple(k for k in ("lost", "excluded", "partial") if window.quality[k])
+                issues = tuple(k for k in ("lost", "excluded", "partial") if ready.quality[k])
                 if removed:
                     issues += ("evicted",)
-                if not any(window.quality[k] for k in wire.ACTIVITY):
+                if not any(ready.quality[k] for k in wire.ACTIVITY):
                     issues += ("no_events",)
                 if issues and (issues != last_issue or current >= warn_at):
                     print(json.dumps({"event": "egress_incomplete", "issues": issues, **batches[0]["quality"]}), flush=True)
                     warn_at = current+900
                 last_issue = issues
-                window = Window(now, corporate)
-                start = current
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ from mojatinysec_console import Actions, esc, page
 from mojatinysec_coordinator import database
 from mojatinysec_fleet import ADMIN_IDENTITY, NAME, hash_token
 
-from . import baseline, blocks, evidence, maturity, routes, trends, wire
+from . import baseline, blocks, evidence, maturity, nominal, routes, trends, wire
 from . import context as correlation
 from .baseline import note, require
 
@@ -75,6 +75,8 @@ class Desk:
         with self.store.db(write=False) as db:
             db.executescript(SCHEMA+blocks.SCHEMA)
         self.block_admins = set(os.getenv("FLEET_BLOCK_ADMINS", "").split(",")) & self.operators
+        self.name_viewers = set(os.getenv("FLEET_NAME_VIEWERS", "").split(",")) - {""}
+        self.name_inspector = set(os.getenv("FLEET_NAME_INSPECTOR", "").split(",")) - {""}
         self.resolver = routes.Resolver()
         self.stop = Event()
         self.thread = None
@@ -120,6 +122,9 @@ class Desk:
         with database(self.server.path) as db:
             retired = {row[0] for row in db.execute("SELECT probe FROM retired_probes")}
         return set(self.readers.get(user, [])) - retired
+
+    def can_names(self, actor, probe):
+        return bool(self.server.dashboard_auth == "authelia" and probe and actor in self.name_viewers and probe in self.authorized(actor))
 
     def check(self, actor, probe):
         require(self.can_write(actor, probe))
@@ -200,11 +205,14 @@ class Desk:
                 schedule(db, key, probe, actor, "plan", now, until, fields["lang"], new, base, "", {}, now, until)
             elif action == "cycle":
                 maturity.record(db, baseline.study(db, probe), actor, now, args)
-            elif action in ("analyze", "changes"):
+            elif action in ("analyze", "changes", "analyze_names"):
                 study = baseline.study(db, probe)
                 require(study and study["end"] <= now)
                 first, last = study["start"], study["end"]
                 selected = {}
+                if action == "analyze_names":
+                    require(self.enabled and self.can_names(actor, probe) and probe in self.name_inspector)
+                    selected = {"profile": "names"}
                 if action == "changes":
                     first, last = max(last, now-int(context["days"])*86400), now
                     selected = evidence.filters(context)
@@ -225,14 +233,20 @@ class Desk:
                 baseline.publish(db, probe, actor, now, base, args.get("reason"), [], "", restore=int(args.get("revision", -1)))
             elif action == "decide":
                 review, _, ref = target.partition("/")
-                row = db.execute("""SELECT result,start,end FROM reviews WHERE id=? AND probe=? AND plan=? AND base=?
+                row = db.execute("""SELECT result,start,end,actor,filters FROM reviews WHERE id=? AND probe=? AND plan=? AND base=?
                                 AND status='done' AND mode='plan'""", (review, probe, plan, base)).fetchone()
                 require(row)
                 matches = [p for page in json.loads(row[0]) for p in page["items"] if p["evidence"] == ref]
                 require(len(matches) == 1)
-                baseline.publish(db, probe, actor, now, base, args.get("reason"),
-                                 [{"proposal": matches[0], "action": args.get("decision")}], plan,
-                                 interval=(row["start"], row["end"]))
+                if json.loads(row["filters"]).get("profile") == "names":
+                    require(row["actor"] == actor and self.can_names(actor, probe))
+                    coverage = self.store.coverage(db, probe, row["start"], row["end"])
+                    nominal.decide(db, probe, actor, now, base, args.get("reason"), plan, row["start"], row["end"],
+                                   matches[0], args.get("decision"), coverage)
+                else:
+                    baseline.publish(db, probe, actor, now, base, args.get("reason"),
+                                     [{"proposal": matches[0], "action": args.get("decision")}], plan,
+                                     interval=(row["start"], row["end"]))
             else:
                 raise ValueError("unknown action")
         if action in ("confirm_block", "unblock"):
@@ -281,11 +295,17 @@ class Desk:
         probe, actor, key = row["probe"], row["actor"], row["id"]
         snapshot, job, offset, result = row["snapshot"], row["job"], row["offset"], json.loads(row["result"])
         status = "pending"
+        selected = json.loads(row["filters"])
+        extended = selected.get("profile") == "names"
+        if extended:
+            require(self.can_names(actor, probe) and probe in self.name_inspector)
         if not snapshot:
             with self.store.db(write=False) as db:
                 db.execute("BEGIN")
-                doc = evidence.snapshot(self.store, db, probe, row["start"], row["end"],
-                                        json.loads(row["filters"]), now, row["mode"])
+                if extended:
+                    doc = nominal.snapshot(self.store, db, probe, actor, row["start"], row["end"], now)
+                else:
+                    doc = evidence.snapshot(self.store, db, probe, row["start"], row["end"], selected, now, row["mode"])
             require(doc["base"] == row["base"] and doc["plan"] == row["plan"])
             snapshot = evidence.publish(self.directory, doc)
             # Persist the immutable digest before attempting the idempotent API call.
@@ -302,6 +322,9 @@ class Desk:
                 require(item["snapshot"] == snapshot and item["offset"] == offset and item["base"] == row["base"]
                         and item["plan"] == row["plan"])
                 page = evidence.page(self.directory, {"probe": probe, "snapshot": snapshot, "offset": offset}, now)
+                require(page["v"] == (2 if extended else 1))
+                if extended:
+                    require(item.get("profile") == "inspector/egress-v2" and page["actor_ref"] == wire.digest(actor)[:24])
                 observed = {r["key"]: r for r in page["records"]}
                 require(item["examined"] == list(observed) and item["next"] == page["next"]
                         and item["coverage"] == page["coverage"] and item["truncated"] == page["truncated"])
@@ -312,6 +335,8 @@ class Desk:
                                 and p["plan"] == row["plan"] and p["observed"] == observed[p["evidence"]]
                                 and p["choice"] in ("ask", "expected", "alert", "investigate")
                                 and p["confidence"] in ("limited", "supported") and isinstance(p["reason"], str))
+                        if extended:
+                            nominal.validate_proposal(page, p)
                 else:
                     require(item["evidence"] in observed and item["observed"] == observed[item["evidence"]]
                             and isinstance(item["check"], str))

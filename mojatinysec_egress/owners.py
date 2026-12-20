@@ -20,9 +20,14 @@ CONTAINER = re.compile(r"(?:docker-|/docker/)([0-9a-f]{64})(?:\.scope)?(?:/|$)")
 def config(settings):
     if not isinstance(settings, dict):
         raise ValueError("invalid Egress settings")
+    if "user_sessions" in settings or "flow_names" in settings:
+        from . import names, sessions
+
+        names.options(settings)
+        sessions.settings(settings.get("user_sessions", {}))
     aliases = settings.get("containers", {})
     nets = settings.get("corporate", [])
-    if (set(settings) - {"containers", "corporate", "process_names", "incoming_countries", "incoming_endpoints"}
+    if (set(settings) - {"user_sessions", "flow_names", "containers", "corporate", "process_names", "incoming_countries", "incoming_endpoints"}
             or any(type(settings.get(k, False)) is not bool for k in ("process_names", "incoming_countries", "incoming_endpoints"))
             or settings.get("incoming_endpoints") and not settings.get("incoming_countries")
             or not isinstance(nets, list) or len(nets) > 64
@@ -102,7 +107,11 @@ def socket_rows(net, candidates, deadline):
 
 
 class Owners:
-    def __init__(self, aliases, proc=Path("/proc")):
+    sessions = None
+
+    def __init__(self, aliases, proc=Path("/proc"), sessions=None):
+        self.sessions = sessions
+        self.context = {}
         self.aliases, self.proc = aliases, proc
         self.host = (proc / "self/ns/net").stat().st_ino
         self.namespaces = {}
@@ -142,6 +151,12 @@ class Owners:
         self.partial = False
         self.namespaces = {}
         try:
+            if self.sessions:
+                try:
+                    self.sessions.refresh()
+                except (OSError, ValueError):
+                    self.sessions.labels.clear()
+                    self.partial = True
             self.namespaces[self.host] = (self.proc / "self", local(self.proc / "self/net"))
             for pid in self.container_pids(deadline):
                 try:
@@ -169,7 +184,8 @@ class Owners:
         deadline = time.monotonic() + budget
         try:
             host_keys = {k for k in keys if k[1] in self.namespaces[self.host][1]}
-            matches = diagnostics.resolve(host_keys, self.aliases, deadline)
+            matches = diagnostics.resolve(host_keys, self.aliases, deadline,
+                                          self.sessions.labels if self.sessions else None)
             candidates = defaultdict(set)
             for cid, (pid, ips) in self.namespaces.items():
                 if cid == self.host:
@@ -199,9 +215,12 @@ class Owners:
         units.update(f"docker-{cid}.scope" for cid, alias in self.aliases.items() if alias in containers)
         root = Path("/sys/fs/cgroup/system.slice")
         remaining = 1024
-        for unit in sorted(units):
+        paths = [root / unit for unit in sorted(units)]
+        if self.sessions:
+            paths.extend(self.sessions.paths[k] for k in labels if k in self.sessions.paths)
+        for group in paths:
             try:
-                with (root / unit / "cgroup.procs").open() as stream:
+                with (group / "cgroup.procs").open() as stream:
                     for line in stream:
                         if remaining <= 0 or time.monotonic() > deadline:
                             raise TimeoutError
@@ -215,6 +234,10 @@ class Owners:
         deadline = time.monotonic() + budget
         matches = defaultdict(set)
         socket_ids = {}
+        holders = defaultdict(set)
+        contexts = {}
+        self.context = {}
+        self.holders = {}
         executables = defaultdict(set)
         try:
             for namespace, (pid, ips) in self.namespaces.items():
@@ -240,12 +263,14 @@ class Owners:
             labels = defaultdict(set)
             partial = False
             candidates = self.pids(deadline) if workloads is None else self.workload_pids(workloads, deadline)
+            descriptors = 32768
             for pid in candidates:
                 try:
                     before = process(pid)
                     with os.scandir(pid / "fd") as files:
                         for i, fd in enumerate(files):
-                            if i >= 8192 or (i % 64 == 0 and time.monotonic() > deadline):
+                            descriptors -= 1
+                            if descriptors < 0 or i >= 8192 or (i % 64 == 0 and time.monotonic() > deadline):
                                 raise TimeoutError
                             try:
                                 target = os.readlink(fd.path)
@@ -255,6 +280,11 @@ class Owners:
                             if not target.startswith("socket:[") or inode not in socket_ids:
                                 continue
                             exe = (pid / "exe").stat()
+                            holders[inode].add((pid, before, exe.st_dev, exe.st_ino))
+                            user = None
+                            if self.sessions and before[1].startswith("/user.slice/"):
+                                user, login, mux = self.sessions.verify(pid, before[1], deadline)
+                                contexts[inode] = (login, mux)
                             if names is not None:
                                 path = os.readlink(pid / "exe")
                                 basename = os.path.basename(path)
@@ -263,10 +293,11 @@ class Owners:
                                     basename = ""
                                 executables[inode].add(basename)
                             after = process(pid)
-                            if before != after or after[2] != socket_ids[inode] or os.readlink(fd.path) != target:
+                            if (before != after or after[2] != socket_ids[inode] or os.readlink(fd.path) != target
+                                    or exe != (pid / "exe").stat()):
                                 labels[inode].add(UNKNOWN)
                                 continue
-                            labels[inode].add(identity(after[1], self.aliases, after[0], [exe.st_dev, exe.st_ino], after[2]))
+                            labels[inode].add(user or identity(after[1], self.aliases, after[0], [exe.st_dev, exe.st_ino], after[2]))
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except PermissionError:
@@ -274,7 +305,10 @@ class Owners:
             result = {}
             for key, inodes in matches.items():
                 inode = next(iter(inodes))
-                if len(inodes) == 1 and len(labels[inode]) == 1:
+                if len(inodes) == 1 and len(labels[inode]) == 1 and len(holders[inode]) == 1:
+                    self.holders[key] = next(iter(holders[inode]))
+                    if inode in contexts:
+                        self.context[key] = contexts[inode]
                     result[key] = next(iter(labels[inode]))
                     if names is not None and len(executables[inode]) == 1 and result[key] != UNKNOWN:
                         names[key] = next(iter(executables[inode]))

@@ -12,6 +12,14 @@ from . import baseline, blocks, evidence, maturity, wire
 from .routes import world
 
 IT = {
+    "visible": "Richiesto", "absent": "Senza nome", "outer_only": "Nome esterno incerto",
+    "not_observed": "Non osservato", "malformed": "Non valido", "unsupported": "Non supportato",
+    "not_applicable": "Non applicabile", "disabled": "Disattivato", "redacted": "Oscurato",
+    "ambiguous": "Ambiguo", "matched": "Coerente", "candidate": "Candidato", "expired": "Scaduto",
+    "different": "Discordante", "missing": "Assente", "unverified": "Non verificabile",
+    "user_session": "Sessione utente", "user_service": "Servizio utente", "sni_only": "Solo SNI",
+    "process": "Processo", "tmux_ancestor": "Antenato tmux", "ssh_ancestor": "Antenato sshd",
+    "ssh_session": "Sessione SSH",
     "expected": "Atteso", "ask": "Chiedi conferma", "investigate": "Indaga", "alert": "Segnala",
     "flagged": "Segnalato", "unlisted": "Non in lista", "unknown": "Sconosciuto", "review": "Da valutare",
     "private_only": "Vincolo rete privata", "no_baseline": "Senza profilo", "unattributed": "Non attribuito",
@@ -126,6 +134,8 @@ def render(desk, data, actor, options, now):
 
     write = desk.can_write(actor, probe)
     manage = desk.can_write(actor, probe, block=True)
+    names_allowed = desk.can_names(actor, probe)
+    detail, subjects = "", {}
     scope = {probe} if probe else allowed
     where, params = evidence.selection(scope, start, now, selected)
     geo, geo_params = evidence.selection(scope, start, now, {k: v for k, v in selected.items() if k != "country"})
@@ -155,6 +165,19 @@ def render(desk, data, actor, options, now):
             "SELECT * FROM decisions WHERE probe=? AND plan=?", (probe, plan["id"] if plan else ""))}
         jobs = db.execute("""SELECT * FROM reviews WHERE probe=? AND (mode='plan' OR actor=?)
                           ORDER BY created DESC,rowid DESC LIMIT 20""", (probe, actor)).fetchall()
+        if names_allowed:
+            from .name_panel import render as name_panel
+
+            detail = name_panel(db, probe, where, params, totals[0] or 0, t, tr, offset)
+            for job in jobs:
+                if job["actor"] == actor and json.loads(job["filters"]).get("profile") == "names":
+                    for response in json.loads(job["result"]):
+                        for prop in response.get("items", []):
+                            ref = prop["observed"]["selector"]
+                            match = db.execute("SELECT sni FROM connections WHERE probe=? AND selector=? LIMIT 1",
+                                               (probe, ref)).fetchone()
+                            if match:
+                                subjects[ref] = match[0]
         if manage:
             requested, receipt = blocks.snapshot(db, probe, now, desk.enrollments({probe}).get(probe))
             change_key = blocks.revision(db, probe, requested)
@@ -247,6 +270,7 @@ def render(desk, data, actor, options, now):
                 + t("I confirm all ports and workloads on this probe", "Confermo tutte le porte e i workload di questa sonda")
                 + "</label>", change_key)
         content += '<div id="peer-blocks">' + section(t("Peer blocks", "Blocchi di rete"), controls) + "</div>"
+    content += detail
     records = []
     for row in results[:50]:
         subject = link(row["workload"], probe=row["probe"], evidence=row["key"])
@@ -374,6 +398,10 @@ def render(desk, data, actor, options, now):
                   + "</p>"+form("learn", title, fields)+"</details>")
         if plan and plan["end"] <= now:
             if plan["start"] >= now-35*86400:
+                if names_allowed and probe in desk.name_inspector and desk.enabled:
+                    state += form("analyze_names", t("Review process and name", "Esamina processo e nome"),
+                                  "<p>"+t("Inspector receives opaque name references. Review covers the entire study.",
+                                          "Inspector riceve riferimenti opachi ai nomi. La revisione copre tutto lo studio.")+"</p>")
                 state += form("analyze", t("Reassess remaining entries", "Riesamina le voci rimaste"), "")
             if plan["end"] < now:
                 state += form("changes", t("Review selected changes since learning ended",
@@ -381,7 +409,8 @@ def render(desk, data, actor, options, now):
     if rules:
         state += "<details><summary>"+t("Approved", "Approvate")+"</summary>"+table(
             ["Workload", "IP", t("Port", "Porta"), t("Decision", "Decisione")],
-            [(esc(v["workload"]), esc(v["ip"]) + network(v["ip"], probe), f'{v["protocol"]}/{v["port"]}', tr(v["action"])) for v in rules.values()], empty)+"</details>"
+            [(esc(v["workload"]), (esc(v["ip"]) + network(v["ip"], probe) if "ip" in v else
+              esc(v["process"]+" · "+v["sni"])+" · "+tr(v["dns"]) if names_allowed else "—"), f'{v["protocol"]}/{v["port"]}', tr(v["action"])) for v in rules.values()], empty)+"</details>"
     reason = text("reason", t("Reason", "Motivazione"), 500, True)
     if probe:
         with desk.store.db(write=False) as db:
@@ -414,6 +443,14 @@ def render(desk, data, actor, options, now):
                         text("question", t("Ask about the selected destinations", "Chiedi delle destinazioni selezionate"), 600, True)
                         + text("delay", t("Check in minutes · 0 now", "Verifica fra minuti · 0 subito"), 5, value="0"))
     for job in jobs:
+        extended = json.loads(job["filters"]).get("profile") == "names"
+        if extended and (not names_allowed or actor != job["actor"]):
+            continue
+        if extended:
+            reports += "<h3>"+t("Exact name review · Inspector v2", "Revisione del nome esatto · Inspector v2")+"</h3>"
+            if job["status"] == "incomplete":
+                reports += "<p>"+t("Name analysis unavailable. Check Inspector v2 support.",
+                                    "Analisi per nome non disponibile. Verifica il supporto di Inspector v2.")+"</p>"
         analysis = job["mode"] == "plan"
         title = t("Baseline review", "Revisione baseline") if analysis else esc(job["question"])
         reports += (f'<div class=card><strong>{title}</strong> · {pill(tr(job["status"]))} · '
@@ -444,6 +481,29 @@ def render(desk, data, actor, options, now):
             for prop in response["items"]:
                 key = prop["evidence"]
                 item = prop["observed"]
+                if extended:
+                    ref = item["selector"]
+                    reports += ('<div class=card><strong>'+esc(item["workload"])+" · "+esc(item["process"] or "—")
+                                +" → "+esc(subjects.get(ref) or "—")+"</strong> · "+pill(tr(prop["choice"]))
+                                +f'<p>{item["protocol"]}/{item["port"]} · {tr(prop["reason"])} · {item["days"]}d</p>'
+                                +"<p>"+esc(", ".join(f"{ip} ×{n}" for ip, n in item["counts"].items()))+"</p>"
+                                +"<p>"+t("Applies to this exact process and name on future IPs. Strict requires matching workload DNS. SNI alone omits this check.",
+                                           "Vale per processo e nome esatti anche su IP futuri. Il profilo rigoroso richiede DNS coerente del workload. Solo SNI omette questo controllo.")+"</p>")
+                    choices = ["reject", "defer"]
+                    if item["visible"] and not response["truncated"]:
+                        choices.insert(0, "alert")
+                        if prop["choice"] == "expected":
+                            choices.insert(0, "expected")
+                        if not item["strict"] and not item["mixed"] and not item["conflict"] and item["days"] >= 2:
+                            choices.insert(0, "sni_only")
+                    if ref in rules:
+                        choices = ["remove"]
+                    if write and (decisions.get(ref) in (None, "defer") or ref in rules):
+                        reports += form("decide", t("Record decision", "Registra decisione"),
+                                        select("decision", t("Decision", "Decisione"), [("", "—")]+[(v, tr(v)) for v in choices],
+                                               any_value=False)+reason, job["id"]+"/"+key)
+                    reports += "</div>"
+                    continue
                 reports += (f'<div class=card><strong>{esc(item["workload"])} → {esc(item["ip"])} · '
                             f'{item["protocol"]}/{item["port"]}</strong> · {tr(item["previous"] or "no_baseline")} → '
                             + pill(tr(prop["choice"]))+"<p>"+tr(prop["reason"])+" · "+t("Confidence", "Confidenza")

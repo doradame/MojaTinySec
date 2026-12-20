@@ -11,6 +11,8 @@ Commands default to `/etc/mojatinysec/config.json`. Commands that inspect the fi
 | `mojatinysec check` | Validate configuration and load configured data files. |
 | `mojatinysec update-reputation PROVIDER` | Validate and publish `reportedip`, `spamhaus-drop`, or `crowdsec` to its configured path. |
 | `mojatinysec doctor` | Validate configured feed data, local interfaces, and log access, freshness and rotation. In `enforce`, also validate the nftables transaction without applying it. |
+| `mojatinysec check --firewall-only` | Validate policy and feed data without opening worker-owned Fleet credentials. |
+| `mojatinysec doctor --firewall-only` | Check firewall inputs and interfaces, including nftables in enforcement mode. Also [check the isolated worker](privilege-separation.md#check-both-sides-of-an-isolated-probe) as its own account. |
 | `mojatinysec tls-check HOST` | Verify an endpoint certificate and report the leaf key and the TLS group negotiated by the check. |
 | `mojatinysec ruleset` | Print the generated nftables transaction. No firewall changes. |
 | `mojatinysec status` | Check the loaded policy's rule IDs, live packet counters, and log source health. Use `--json` for scripts or `--full` for the nftables table and set contents. |

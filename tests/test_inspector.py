@@ -147,7 +147,7 @@ class InspectorTests(unittest.TestCase):
             c = HTTPConnection("127.0.0.1", server.server_port, timeout=4)
             try:
                 c.request("GET" if form is None else "POST", path, None if form is None else urlencode(form),
-                          {fleet.ADMIN_PROXY_HEADER: actor, "Origin": origin,
+                          {fleet.EDGE_PEER_HEADER: "192.0.2.1", fleet.ADMIN_PROXY_HEADER: actor, "Origin": origin,
                            "Content-Type": "application/x-www-form-urlencoded"})
                 r = c.getresponse()
                 return r.status, r.read().decode()

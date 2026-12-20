@@ -1,5 +1,8 @@
 # Outbound observation on Linux
 
+See [process, DNS and TLS evidence](flow-names.md) for the optional name sensor, separate consent, mixed versions and rollback.
+
+
 This is a development feature. Test on a disposable host before considering a pilot. The observer subscribes to connection tracking events. It has no enforcement logic, does not submit ban votes and does not run inference. All collection and transmission are opt-in. The collector, coordinator storage and review workflow have separate failure modes.
 
 [Desktop dashboard](images/egress-desktop.png) · [Mobile dashboard](images/egress-mobile.png) · [Versioned contract](egress-contract.md) · [Lab results](pilot-validation.md)

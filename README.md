@@ -119,7 +119,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Signed Fleet pilot](docs/rule-inventory.md#communication-boundaries) | Optional hybrid TLS and signed messages, summary-only operation, key checks and controlled probe key rotation. Start with one disposable identity. |
 | [Experimental rule inventory](docs/rule-inventory.md) | Compare starter, optional and custom rules with the signed per-probe configuration, including rules with no vote. |
 | [Fleet Guard](docs/fleet.md) | Private quarantines, probe enrollment, [English and Italian console](docs/fleet.md#fleet-console), and Wazuh coexistence |
-| [Outbound observation](docs/egress.md) | Optional Linux collector, [short flow attribution](docs/egress.md#attribute-short-flows), local map, learning and human-approved monitoring expectations |
+| [Outbound observation](docs/egress.md) | Optional Linux collector, [process, DNS and TLS evidence](docs/flow-names.md), [short flow attribution](docs/egress.md#attribute-short-flows), local map, learning and human-approved monitoring expectations |
 | [Fleet traffic and Control Room](docs/fleet.md#read-the-control-room) | Read coverage and [process evidence](docs/egress.md#identify-programs-and-traffic-directions). Test [manual network blocks](docs/egress.md#authorize-manual-peer-blocks) separately on one probe. They can enforce even in observe mode. |
 | [Pilot results](docs/pilot-validation.md) | Development builds, lab checks, measured costs and outstanding checks |
 | [Fleet integrations](docs/fleet-integrations.md) | Coordinator-only IPinfo, ReportedIP, Graylog and optional MojaAgent controls |

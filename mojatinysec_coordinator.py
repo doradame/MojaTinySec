@@ -20,6 +20,7 @@ from contextlib import closing, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import BoundedSemaphore, Lock, local
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import mojatinysec_http as http_guard
@@ -1151,6 +1152,10 @@ class Handler(BaseHTTPRequestHandler):
 
                     hashes.append(script_hash())
                     scripts = "; connect-src 'self'"
+                if self.server.desk and '<section id="flow-names"' in body:
+                    from mojatinysec_egress.name_panel import HASH
+
+                    hashes.append(HASH)
                 if hashes:
                     scripts += "; script-src " + " ".join(f"'sha256-{value}'" for value in hashes)
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
@@ -1412,23 +1417,37 @@ class Handler(BaseHTTPRequestHandler):
                     raise Denied("Fleet signature required or invalid") from error
                 self.server.authenticated()
                 poll = self.server.desk and isinstance(payload, dict) and set(payload) == {"peer_blocks"}
-                db.execute("SAVEPOINT operation")
-                try:
-                    if node_token is None:
-                        probe = redeem(self.server.path, payload["invite"], payload["token"], now, connection=db)
-                        answer = {"probe": probe}
-                    elif poll:
-                        from mojatinysec_egress import blocks
+                if poll:
+                    from mojatinysec_egress import blocks
 
-                        joined = db.execute("SELECT joined FROM probes WHERE name=?", (sender,)).fetchone()[0]
-                        answer = blocks.sync(self.server.egress, sender, payload["peer_blocks"], now, hash_token(digest), joined)
-                    else:
-                        probe, leases, created = sync(self.server.path, node_token, payload, now, optional_reply=extensions,
-                                                      signed=bool(proof), connection=db, voters=self.server.voters)
-                except (ValueError, KeyError, RecursionError):
-                    db.execute("ROLLBACK TO operation")
-                    db.commit()  # A signed, rejected request still consumes its nonce.
-                    raise
+                    joined = db.execute("SELECT joined FROM probes WHERE name=?", (sender,)).fetchone()[0]
+                    db.commit()  # Consume the nonce and release Fleet's writer before waiting for Egress.
+
+                    @contextmanager
+                    def poll_db():
+                        # Check under the Egress writer so a delayed poll cannot replace a newer enrollment.
+                        with self.server.egress.db() as outbound:
+                            if not db.execute("SELECT 1 FROM probes WHERE name=? AND token=? AND joined=? AND revoked=0",
+                                              (sender, digest, joined)).fetchone():
+                                raise Denied("probe enrollment changed")
+                            yield outbound
+
+                    # Keep the existing store.db() interface for independently upgraded Egress packages.
+                    answer = blocks.sync(SimpleNamespace(db=poll_db), sender, payload["peer_blocks"], now,
+                                         hash_token(digest), joined)
+                else:
+                    db.execute("SAVEPOINT operation")
+                    try:
+                        if node_token is None:
+                            probe = redeem(self.server.path, payload["invite"], payload["token"], now, connection=db)
+                            answer = {"probe": probe}
+                        else:
+                            probe, leases, created = sync(self.server.path, node_token, payload, now, optional_reply=extensions,
+                                                          signed=bool(proof), connection=db, voters=self.server.voters)
+                    except (ValueError, KeyError, RecursionError):
+                        db.execute("ROLLBACK TO operation")
+                        db.commit()  # A signed, rejected request still consumes its nonce.
+                        raise
             if node_token is None:
                 self.server.emit("fleet_join", probe=probe)
             elif not poll:
@@ -1441,6 +1460,8 @@ class Handler(BaseHTTPRequestHandler):
                     evidence = entry["evidence"]
                     self.server.emit("fleet_quarantine", **entry, witness_count=len(evidence),
                                      witnesses=",".join(item["probe"] for item in evidence))
+                if self.server.egress and hasattr(self.server.egress, "flow_names"):
+                    extensions["egress_features"] = ["flow-names-v1"]
                 if self.server.egress and "egress" in payload:
                     accepted = self.server.egress.accept(probe, payload["egress"], now)
                     if accepted:

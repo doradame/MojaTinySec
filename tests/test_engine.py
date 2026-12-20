@@ -29,6 +29,69 @@ class EngineTests(unittest.TestCase):
     def local_dispatch(self):
         return sec.FirewallRuntime(sec.Config(raw=self.config), Mock(), None)
 
+    def test_firewall_only_cli_keeps_worker_inputs_private(self):
+        self.config["fleet"] = {"credentials": str(self.root / "node.json")}
+        path = self.root / "config.json"
+        path.write_text(json.dumps(self.config))
+
+        def run(*args):
+            with patch("sys.argv", ["mojatinysec", "-c", str(path), *args]):
+                return sec.main()
+
+        with (patch.object(sec, "Audit") as audit, patch.object(sec, "local_addresses", return_value=set()),
+              patch.object(sec, "checked_credentials", side_effect=ValueError("private engine credentials")) as read,
+              patch.object(sec.Follower, "open", side_effect=AssertionError("opened a worker input")),
+              patch.object(sec, "nft") as nft):
+            for command in ("check", "doctor"):
+                self.assertEqual(run(command, "--firewall-only"), 0)
+                self.assertEqual(audit.return_value.emit.call_args.kwargs["scope"], "firewall")
+            read.assert_not_called()
+            nft.assert_called_once()
+            self.assertEqual(nft.call_args.args, ("-c", "-f", "-"))
+            nft.side_effect = OSError("kernel rejected the transaction")
+            self.assertEqual(run("doctor", "--firewall-only"), 1)
+            self.assertEqual(run("check"), 1)
+            read.assert_called_once()
+            with patch.object(sec.Follower, "open", side_effect=PermissionError()):
+                self.assertEqual(run("doctor"), 1)
+                self.assertEqual(read.call_count, 2)
+
+    def test_new_local_peer_does_not_block_queue_or_enter_history(self):
+        self.config["fleet"] = {"credentials": str(self.root / "node.json"), "report_local_bans": True}
+        firewall = self.local_dispatch()
+        client = Mock()
+        client.request.side_effect = lambda action, **fields: firewall.engine_command({"action": action, **fields})
+        worker = sec.RemoteRuntime(client.request("policy"), client)
+        worker.fleet_probe = Mock()
+        source, rule = worker.config.sources[0], worker.config.rules[0]
+        for ip in ("8.8.8.8", "9.9.9.9"):
+            record = {"ts": 1000, "ip": ip, "peer_ip": ip, "host": "web.example",
+                      "method": "GET", "path": "/health-test", "status": 404}
+            event = sec.parse_line(source, json.dumps(record).encode())
+            worker.pending[False, event.client] = (source, event, rule, 1060)
+            worker.pending_count[4] += 1
+        firewall.local_peers = {sec.address("8.8.8.8")}
+        with patch.object(sec.time, "time", return_value=1000), patch.object(sec, "nft") as nft, patch.object(worker.audit, "emit"):
+            worker.apply_pending()
+        self.assertFalse(worker.pending)
+        self.assertFalse(worker.retry_bans)
+        self.assertEqual(worker.counts["edge", "pending_ban_exempt"], 1)
+        self.assertNotIn(("direct", sec.address("8.8.8.8")), worker.recent)
+        self.assertNotIn("8.8.8.8", nft.call_args.kwargs["script"])
+        self.assertIn("9.9.9.9", nft.call_args.kwargs["script"])
+        worker.fleet_probe.local_ban.assert_called_once_with(sec.address("9.9.9.9"), "edge", "probe", 1000)
+
+    def test_ban_clock_skew_never_extends_the_configured_duration(self):
+        firewall = self.local_dispatch()
+        row = ["2001:4860::1", "edge", "probe", 1060.25]
+        with patch.object(sec.time, "time", return_value=1000), patch.object(firewall, "install_bans") as install:
+            self.assertEqual(firewall.install_engine_bans([row]), ["2001:4860::"])
+            install.assert_called_once_with([(False, sec.address("2001:4860::"), 1060)], 1000)
+            for expiry in (1065.1, float("inf"), float("nan"), True):
+                with self.assertRaises(ValueError):
+                    firewall.install_engine_bans([row, [*row[:3], expiry]])
+            self.assertEqual(install.call_count, 1)
+
     def test_socket_wait_monitors_engine_and_operator_connections(self):
         runtime = self.local_dispatch()
         runtime.engine_socket = Mock()
@@ -128,8 +191,10 @@ class EngineTests(unittest.TestCase):
         message = {"action": "bans", "generation": runtime.engine_generation}
         expiry = time.time() + 30
         with patch.object(sec, "nft") as nft:
-            with self.assertRaisesRegex(ValueError, "exempt"):
-                runtime.engine_command(dict(message, rows=[["192.0.2.12", "edge", "probe", expiry]]))
+            budget = runtime.ban_budget
+            reply = runtime.engine_command(dict(message, rows=[["192.0.2.12", "edge", "probe", expiry]]))
+            self.assertEqual(reply, {"applied_bans": [], "exempt_bans": ["192.0.2.12"]})
+            self.assertEqual(runtime.ban_budget, budget)
             with self.assertRaisesRegex(ValueError, "configured direct source"):
                 runtime.engine_command(dict(message, rows=[["192.0.2.10", "edge", "probe", expiry + 3600]]))
             with self.assertRaisesRegex(ValueError, "policy changed"):

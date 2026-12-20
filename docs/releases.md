@@ -105,6 +105,8 @@ Record the printed tag and commit. For a first native installation, perform veri
 
 ## Sign a release
 
+Before tagging `v0.3.0`, update the development version in `mojatinysec_common.py` to the stable version `0.3.0` and verify the CLI and Fleet identities from the exact candidate commit. Keep the RC fingerprint during development.
+
 Maintainers can create a signed annotated tag after verifying the checks for its commit. Use a dedicated release signing key whose public key has already been shared with operators, then publish the tag and commit ID. An example signing command follows.
 
 ```sh

@@ -28,14 +28,15 @@ cd "$(dirname "$0")/.."
 dest="$root/usr/local/sbin/mojatinysec_egress"
 units="$root/etc/systemd/system"
 install -d -m 0755 "$dest"
-install -m 0644 mojatinysec_egress/__init__.py mojatinysec_egress/wire.py "$dest/"
+install -m 0644 mojatinysec_egress/__init__.py mojatinysec_egress/wire.py mojatinysec_egress/names.py "$dest/"
 if [ "$profile" = coordinator ] || [ "$profile" = both ]; then
     install -m 0644 mojatinysec_egress/*.py mojatinysec_egress/world.json mojatinysec_egress/traffic.js mojatinysec_egress/traffic.css "$dest/"
 fi
 if [ "$profile" != coordinator ]; then
-    install -m 0644 mojatinysec_egress/collector.py mojatinysec_egress/owners.py mojatinysec_egress/diagnostics.py "$dest/"
+    install -m 0644 mojatinysec_egress/collector.py mojatinysec_egress/sensor.py mojatinysec_egress/correlate.py mojatinysec_egress/sessions.py mojatinysec_egress/owners.py mojatinysec_egress/diagnostics.py "$dest/"
     install -m 0644 mojatinysec_egress/blocks.py "$dest/"
     install -d -m 0755 "$units"
+    install -m 0644 examples/egress/mojatinysec-names.service examples/egress/mojatinysec-names.socket "$units/"
     install -m 0644 examples/egress/mojatinysec-peer-blocks.service examples/egress/mojatinysec-peer-blocks.timer "$units/"
     if [ -n "$short" ]; then
         install -m 0644 mojatinysec_egress/short.py "$dest/"
@@ -66,6 +67,8 @@ if [ "$profile" != coordinator ]; then
             if [ ! -f "$drop" ]; then continue; fi
             if cmp -s "$drop" "examples/systemd/isolated-$service.conf" ||
                 { [ "$service" = engine ] && sed '/^RuntimeDirectoryPreserve=restart$/d' examples/systemd/isolated-engine.conf | cmp -s "$drop" -; } ||
+                { [ "$service" = engine ] && sed '/^StateDirectory=/d;/^Environment=MTS_EGRESS_PROJECTION=/d' examples/systemd/isolated-engine.conf | cmp -s "$drop" -; } ||
+                { [ "$service" = engine ] && sed '/^RuntimeDirectoryPreserve=restart$/d;/^StateDirectory=/d;/^Environment=MTS_EGRESS_PROJECTION=/d' examples/systemd/isolated-engine.conf | cmp -s "$drop" -; } ||
                 { [ "$service" = engine ] && cmp -s "$drop" examples/systemd/mojatinysec-egress-queue.conf; } ||
                 { [ "$service" = egress ] && [ "$(cat "$drop")" = "$(printf '[Service]\nGroup=mojatinysec-engine\nStateDirectoryMode=0770')" ]; }; then
                 rm "$drop"

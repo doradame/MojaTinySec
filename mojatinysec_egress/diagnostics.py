@@ -75,7 +75,7 @@ def sockets(family, proto, deadline):
     raise TimeoutError
 
 
-def resolve(keys, aliases, deadline):
+def resolve(keys, aliases, deadline, extra=None):
     matches = defaultdict(set)
     for proto, ipv6 in {(key[0], ":" in key[1]) for key in keys}:
         for key, cg in sockets(socket.AF_INET6 if ipv6 else socket.AF_INET, proto, deadline):
@@ -84,4 +84,6 @@ def resolve(keys, aliases, deadline):
     if not matches:
         return {}
     labels = dict(groups(aliases))
+    if extra:
+        labels.update(extra)
     return {key: labels[cg] for key, ids in matches.items() if len(ids) == 1 and (cg := next(iter(ids))) in labels}

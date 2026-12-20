@@ -1,0 +1,12 @@
+{
+  "process_names": true,
+  "user_sessions": {},
+  "flow_names": {
+    "dns": true,
+    "tls": true,
+    "ports": [443],
+    "ttl": 300,
+    "exclude": ["private.example"],
+    "send": false
+  }
+}

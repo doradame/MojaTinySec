@@ -267,6 +267,32 @@ class EgressDeskTests(unittest.TestCase):
         self.assertEqual(set(data["addresses"]), {"8.8.8.8", "192.0.2.1"})
         self.assertNotIn("9.9.9.9", page)
 
+    def test_peer_poll_releases_fleet_writer_and_rechecks_enrollment(self):
+        from mojatinysec_egress import blocks
+
+        sync = blocks.sync
+        released = []
+
+        def revoke_during_poll(store, probe, receipt, now, identity, joined):
+            with hub.database(self.state) as other:
+                other.execute("PRAGMA busy_timeout=0")
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("UPDATE probes SET revoked=? WHERE name='demo'", (self.now,))
+            released.append(True)
+            return sync(store, probe, receipt, now, identity, joined)
+
+        client = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+        self.addCleanup(client.close)
+        headers = {fleet.EDGE_PEER_HEADER: "192.0.2.1", "Authorization": "Bearer " + self.credential,
+                   "Content-Type": "application/json"}
+        with patch.object(blocks, "sync", side_effect=revoke_during_poll):
+            client.request("POST", "/v1/sync", json.dumps({"peer_blocks": ""}), headers)
+            self.assertEqual(client.getresponse().status, 403)
+        self.assertEqual(released, [True])
+        with self.store.db(write=False) as db:
+            self.assertIsNone(blocks.epoch(db, "demo"))
+            self.assertIsNone(db.execute("SELECT 1 FROM peer_receipts WHERE probe='demo'").fetchone())
+
     def test_scoped_peer_blocks_sync_retry_expiry_and_release(self):
         from mojatinysec_egress import blocks
 
@@ -491,3 +517,31 @@ class EgressDeskTests(unittest.TestCase):
         self.assertEqual(self.fetch(form=restore)[0], 303)
         with self.store.db(write=False) as db:
             self.assertEqual(baseline.active(db, "demo"), (2, {}))
+
+    @unittest.skipUnless(os.getenv("MOJAAGENT_DIR"), "requires a MojaAgent checkout")
+    def test_name_profile_round_trip(self):
+        from test_flow_names import NAME, SIX, batch, study
+
+        self.agent()
+        self.desk.name_viewers = {"alice"}
+        self.desk.name_inspector = {"demo"}
+        study(self.store, self.now-30)
+        self.assertNotIn(NAME, self.fetch(actor="bob")[1])
+        self.assertIn(NAME, self.fetch()[1])
+        self.assertEqual(self.fetch(form=self.form(self.fetch()[1], "analyze_names"))[0], 303)
+        result = self.wait_result("plan")
+        self.assertEqual(result["profile"], "inspector/egress-v2")
+        self.assertNotIn(NAME, json.dumps(result))
+        self.assertEqual(result["items"][0]["choice"], "expected")
+        form = dict(self.form(self.fetch()[1], "decide"), decision="expected", reason="Verified dependency")
+        self.assertEqual(self.fetch(form=form)[0], 303)
+        b = batch(int(time.time())+5, SIX)
+        for _ in range(2):
+            self.assertEqual(self.store.accept("demo", b, int(time.time())), wire.digest(b))
+        self.assertNotIn(NAME, self.fetch(actor="bob")[1])
+        with self.store.db() as db:
+            self.assertEqual(dict(db.execute("SELECT status,sum(count) FROM connections WHERE revision=1 GROUP BY status")),
+                             {"expected": 2, "review": 2, "unverified": 2})
+        if os.getenv("MTS_NAME_SCREEN"):
+            time.sleep(1.1)
+            Path(os.environ["MTS_NAME_SCREEN"]).write_text(self.fetch(self.url.replace("days=7", "days=1"))[1])

@@ -50,6 +50,11 @@ class Endpoint:
     def source(self):
         return "docker" if self.kind == "docker" else f"host_ipv{ipaddress.ip_address(self.bind.split('%', 1)[0]).version}"
 
+    def can_prove_absence(self, health):
+        # A v6only:0 listener in the IPv6 dump also produces an IPv4 wildcard.
+        dual = self.kind == "host" and self.bind.partition("%")[0] == "0.0.0.0"
+        return health.get(self.source) == "complete" and (not dual or health.get("host_ipv6") == "complete")
+
     def report(self):
         fields = asdict(self)
         if not self.target_port:
@@ -118,9 +123,9 @@ def revision(desired):
 def compare(desired, observed, health, observed_at):
     # Partial inventories still identify listeners positively. Only a complete inventory can prove absence.
     unexpected = observed - desired
-    missing = {item for item in desired - observed if health[item.source] == "complete"}
+    missing = {item for item in desired - observed if item.can_prove_absence(health)}
     incomplete = any(state not in ("complete", "disabled") for state in health.values())
-    incomplete |= any(health[item.source] == "disabled" for item in desired)
+    incomplete |= any(not item.can_prove_absence(health) for item in desired - observed)
     state = "drift" if unexpected or missing else "unknown" if incomplete else "matches"
     return {"observed_at": observed_at, "desired_revision": revision(desired), "state": state,
             "sources": health, "external_reachability": "unknown",
@@ -194,7 +199,7 @@ def load_tracks(path, revision_id):
 
 def reconcile(previous, recent, desired, observed, health):
     candidates = {("unexpected", item) for item in observed - desired}
-    candidates.update(("missing", item) for item in desired - observed if health[item.source] == "complete")
+    candidates.update(("missing", item) for item in desired - observed if item.can_prove_absence(health))
     tracks, events = {}, []
     saturated = False
     # Retain previously announced findings before admitting new keys.
@@ -203,7 +208,7 @@ def reconcile(previous, recent, desired, observed, health):
         active, pending = previous.get(key, (False, False))
         if key in candidates:
             found = True
-        elif (label == "missing" and item in observed) or health[item.source] == "complete":
+        elif (label == "missing" and item in observed) or item.can_prove_absence(health):
             found = False
         else:
             found = None
@@ -268,7 +273,7 @@ def record(path, desired, observed, report, *, snapshot=None):
             def current(label, item):
                 if label == "unexpected":
                     return item in observed
-                return item not in observed and report["sources"][item.source] == "complete"
+                return item not in observed and item.can_prove_absence(report["sources"])
 
             def priority(key):
                 label, item = key

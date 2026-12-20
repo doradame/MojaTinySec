@@ -64,7 +64,9 @@ def add_user(path, username, email, password, *, validate_only=False):
             try:
                 tmp.write(updated.encode())
                 tmp.flush()
-                os.fchown(tmp.fileno(), info.st_uid, info.st_gid)
+                # A non-root owner may not belong to the old group. The replacement is private (0600).
+                if os.geteuid() == 0:
+                    os.fchown(tmp.fileno(), info.st_uid, info.st_gid)
                 os.fsync(tmp.fileno())
                 current = path.lstat()
                 if not os.path.samestat(current, info) or current.st_ctime_ns != info.st_ctime_ns:

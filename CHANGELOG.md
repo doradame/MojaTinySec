@@ -5,6 +5,9 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## Unreleased
 
 ### Fixed
+- Check isolated firewall inputs separately from worker credentials and continue a ban batch when an address becomes exempt.
+- Require complete dual-stack evidence for missing IPv4 host wildcards. Release the Fleet writer before peer firewall sync and recheck enrollment.
+- Preserve private Authelia updates when the invitation worker cannot reuse the previous file group.
 - Preserve IPv6 neighbor discovery during country filtering, handle interface-bound and dual-stack listeners, and isolate noisy log sources.
 - Require the isolated engine to validate trials before confirmation. Deliver consecutive unbans without resetting detection history.
 - Bound feed and signed HTTP transfers, preserve votes across clock errors and support authenticated optional-report retries.

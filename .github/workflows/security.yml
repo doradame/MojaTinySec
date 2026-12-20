@@ -74,10 +74,17 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping procps curl clang libbpf-dev linux-libc-dev
+          sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping procps curl clang libbpf-dev linux-libc-dev libpcap0.8t64
       - name: Compile the optional short flow observer without attaching it
         run: |
           clang -target bpf -O2 -g -Wall -Werror -I/usr/include/"$(gcc -dumpmachine)" -c examples/egress/short.bpf.c -o "$RUNNER_TEMP/short.bpf.o"
+      - name: Check optional name capture inside a private network namespace
+        run: |
+          systemd-analyze verify examples/egress/mojatinysec-names.{service,socket}
+          sudo unshare -n sh -ec '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --inh-caps=+net_raw --ambient-caps=+net_raw --bounding-set=-all,+net_raw --no-new-privs env PYTHONPATH=. python3 -B tests/names-loopback.py
+          ' sh "$(id -u)" "$(id -g)"
       - run: sudo ./tests/firewall-smoke.sh
       - run: sudo unshare -n env PYTHONPATH=. python3 -B tests/peer-firewall.py
 

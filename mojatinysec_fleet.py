@@ -593,6 +593,7 @@ class Probe:
         self.pulse = self.pulse_ack = None
         self.report_services = report_services
         self.report_egress = report_egress
+        self.flow_names = False
         self.egress_warn_at = 0
         self.services_ack = None
         self.services_warn_at = 0
@@ -826,6 +827,8 @@ class Probe:
                 from mojatinysec_egress import wire
 
                 outbox, batch = wire.read(int(time.time()))
+                if batch and "names" in batch:
+                    batch = wire.negotiated(outbox, batch, self.coordinator["capabilities"], self.flow_names)
                 if batch and batch["v"] == 2 and FLOW_CONTEXT not in self.coordinator["capabilities"]:
                     batch = wire.legacy(batch)
                 elif batch and "sources" in batch and FLOW_ENDPOINTS not in self.coordinator["capabilities"]:
@@ -916,6 +919,7 @@ class Probe:
         if exposure_receipt and response.get("watchdog_ack") == exposure_receipt:
             self.watchdog_ack = exposure_receipt
         signatures_confirmed = bool(signatures and response.get("vote_signatures_ack") == signal_receipt(signatures))
+        self.flow_names = response.get("egress_features") == ["flow-names-v1"]
         coordinator = peer_identity(response["coordinator"]) if "coordinator" in response else None
         reports_ack = (coordinator is not None and coordinator["protocol"] == PROTOCOL
                        and SIGNAL_ACK in coordinator["capabilities"])

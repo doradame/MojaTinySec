@@ -147,7 +147,7 @@ def page(folder, args, now):
     finally:
         os.close(fd)
     require(isinstance(data, dict) and digest(data) == key and data.get("probe") == args["probe"]
-            and data.get("v") == 1 and number(data.get("exported_at"), now-TTL, now+30))
+            and number(data.get("v"), 1, 2) and number(data.get("exported_at"), now-TTL, now+30))
     rows = data.pop("records")
     require(isinstance(rows, list) and offset <= len(rows) <= 128)
     return {**data, "snapshot": key, "offset": offset, "records": rows[offset:offset+8],

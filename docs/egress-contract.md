@@ -57,3 +57,26 @@ The observation, proposal and approval stages can be reused for a different doma
 ## Local delivery
 
 The isolated worker records confirmed batch names in `/run/mojatinysec-egress-ack/received`. The observer matches a bounded list against existing queue entries and removes matches on publish. Missing or invalid receipts leave the normal retry and retention limits in force. A compromised worker can suppress its own reporting. It has no write access to the producer directory. Classic single-user delivery still removes a confirmed file directly. Neither profile changes the v1 wire protocol.
+
+## Optional connection names on the 0.3.0 RC
+
+| Participants | Outcome |
+| --- | --- |
+| Legacy probe, upgraded Fleet | Unchanged IP history. No inferred historical names. |
+| New probe, legacy Fleet | The projection omits names. User scopes contribute to the unknown base row. Existing v1 and v2 capability checks still apply. |
+| Both upgraded | The authenticated sync reply carries `egress_features: ["flow-names-v1"]` separately from the capped protocol 1 identity. With local consent a version 2 part may include `names`. |
+| Older Inspector | Existing IP review remains available. A requested v2 name review stays incomplete. |
+| Both review peers upgraded | Explicit operator request, existing read-only tool, actor-bound v2 snapshot, 1,800 seconds, 128 groups, eight per page. |
+
+The optional array contains up to 64 disjoint details within one existing part. Each entry uses the following order.
+
+```text
+row index, first, last, count, method, alias, process, login hint, multiplexer hint,
+TLS state, SNI, DNS state, DNS scope, matching query, candidate count, minimum TTL left
+```
+
+Indices are local to the part. Each row count equals its detail counts plus an unclassified residual. Base records retain their historical key and byte limits. The sender chooses sparse details after the base split. Source tuples, UIDs, session IDs, PIDs and packet contents are excluded. The frozen projection marker contains a digest and a capability mask. If a capability disappears during delivery, the sender defers that part until the capability returns or the queue expires it. The isolated engine uses a separate persistent state directory. A receiver commits the authenticated receipt and details in one transaction. Duplicate delivery returns the same digest. A different digest for a received part is rejected.
+
+The new SQLite table and indexes are additive and created idempotently. The evidence digest combines the legacy key, zone and stable detail fields through the candidate count. The selector digest covers `name-v1`, probe, workload, method, process, protocol, port and exact SNI. One policy value per selector records the DNS requirement and action. Revision lookup uses the observation timestamps. A range crossing a revision gets the ambiguous marker -1. Historical names are never reconstructed.
+
+Inspector v2 groups all IP counts and references before pagination. Its record key covers the profile, probe and canonical grouped record excluding the key itself. Names stay in Fleet. Model output can only select numbered choices and fixed reasons. Fleet checks snapshot contents, actor, scope, revision and fresh evidence before recording the human decision. See [the operating guide](flow-names.md) for privacy, deployment and rollback.

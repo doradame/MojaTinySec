@@ -1,0 +1,11 @@
+[Unit]
+Description=Local root-only MojaTinySec metadata stream
+
+[Socket]
+ListenSequentialPacket=/run/mojatinysec-names.sock
+SocketMode=0600
+Backlog=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

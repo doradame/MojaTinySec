@@ -3682,7 +3682,7 @@ class Runtime:
                     batch.append((trial, target, expiry))
         for group, rows in batches.items():
             try:
-                installed = self.install_bans(rows, now)
+                installed, exempt = self.install_bans(rows, now)
             except (OSError, subprocess.SubprocessError) as error:
                 self.retry_bans[group] = monotonic + FIREWALL_CHECK
                 self.batch_sizes[group] = max(1, len(rows) // 2)
@@ -3702,7 +3702,8 @@ class Runtime:
             for trial, target, expiry in rows:
                 source, event, rule, _ = self.pop_pending((trial, target))
                 if installed is not None and str(target) not in installed:
-                    self.counts[(source.name, "pending_ban_expired")] += 1
+                    reason = "pending_ban_exempt" if str(target) in exempt else "pending_ban_expired"
+                    self.counts[(source.name, reason)] += 1
                     continue
                 emit_decision(self.audit, "ban", source, event, rule, ingress=source.ingress,
                               expires_at=expiry, trial=trial)
@@ -3721,7 +3722,7 @@ class Runtime:
                 self.store.save(rows)
             except sqlite3.Error as error:
                 self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
-        return {str(target) for _, target, _ in rows}
+        return {str(target) for _, target, _ in rows}, set()
 
     def pop_pending(self, key):
         self.pending_count[key[1].version] -= 1
@@ -3994,7 +3995,9 @@ class FirewallRuntime(Runtime):
                 raise ValueError("refresh pending unbans before submitting decisions")
             if not self.enforce:
                 raise ValueError("local enforcement is disabled")
-            return {"applied_bans": self.install_engine_bans(request.get("rows"))}
+            exempt = []
+            applied = self.install_engine_bans(request.get("rows"), exempt=exempt)
+            return {"applied_bans": applied, **({"exempt_bans": exempt} if exempt else {})}
         if action == "fleet":
             settings(request, "action generation leases reportedip")
             if not self.config.fleet_kernel:
@@ -4012,17 +4015,9 @@ class FirewallRuntime(Runtime):
             return self.fleet_watchdog_action(request.get("request"))
         raise ValueError("unknown policy engine operation")
 
-    def install_engine_bans(self, raw):
+    def install_engine_bans(self, raw, *, exempt=None):
         if not isinstance(raw, list) or not 1 <= len(raw) <= BAN_BATCH:
             raise ValueError("invalid policy engine ban batch")
-        # Charge a minimum per transaction to bound small, expensive nft batches too.
-        clock = time.monotonic()
-        self.ban_budget = min(4096, self.ban_budget + max(0, clock - self.ban_budget_at) * 4096 / 60)
-        self.ban_budget_at = clock
-        cost = max(32, len(raw))
-        if self.ban_budget < cost:
-            raise ValueError("policy engine local ban budget exhausted")
-        self.ban_budget -= cost
         now = time.time()
         sources = {source.name: source for source in self.config.sources if source.ingress == "direct"}
         rules = {rule.name: rule for rule in self.config.rules}
@@ -4034,15 +4029,26 @@ class FirewallRuntime(Runtime):
             if (not all(isinstance(value, str) for value in (client, source, rule)) or source not in sources
                     or rule not in rules or rules[rule].sources and source not in rules[rule].sources
                     or len(client) > 45
-                    or type(expiry) not in (int, float) or not 0 < expiry <= now + rules[rule].duration):
+                    or type(expiry) not in (int, float) or not 0 < expiry <= now + rules[rule].duration + 5):
                 raise ValueError("ban must match a configured direct source and rule duration")
             ip = address(client)
             if (self.policy.allowed(ip) or ip in self.local_peers
                     or not sources[source].allow_private_clients and any(ip in prefix for prefix in PRIVATE_RANGES)):
-                raise ValueError("ban target is exempt from direct enforcement")
+                if exempt is not None:
+                    exempt.append(str(ban_target(ip)))
+                continue
             if expiry > now:
-                rows[ban_target(ip)] = expiry
+                # Allow small clock corrections without granting additional lifetime.
+                rows[ban_target(ip)] = min(expiry, now + rules[rule].duration)
         if rows:
+            # Bound actual nft work, including failed writes. Empty batches need no kernel budget.
+            clock = time.monotonic()
+            self.ban_budget = min(4096, self.ban_budget + max(0, clock - self.ban_budget_at) * 4096 / 60)
+            self.ban_budget_at = clock
+            cost = max(32, len(rows))
+            if self.ban_budget < cost:
+                raise ValueError("policy engine local ban budget exhausted")
+            self.ban_budget -= cost
             try:
                 self.install_bans([(bool(self.trial), ip, expiry) for ip, expiry in rows.items()], now)
             except subprocess.SubprocessError as error:
@@ -4131,7 +4137,8 @@ class RemoteRuntime(Runtime):
         fields = {} if self.unban_cursor is None else {"unban_cursor": self.unban_cursor}
         reply = self.firewall.request("bans", generation=self.generation, rows=messages, **fields)
         # Older firewall workers acknowledged the operation without listing the installed targets.
-        return set(reply["applied_bans"]) if "applied_bans" in reply else None
+        installed = set(reply["applied_bans"]) if "applied_bans" in reply else None
+        return installed, set(reply.get("exempt_bans", ()))
 
     def install_fleet(self, snapshot, now):
         self.firewall.request("fleet", generation=self.generation, leases=snapshot[0], reportedip=snapshot[1])
@@ -4607,7 +4614,8 @@ def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
         except (OSError, subprocess.SubprocessError) as error:
             audit.emit("firewall_check_failed", 3, detail=error_text(error))
             errors += 1
-    audit.emit("doctor", level=3 if errors else 6, errors=errors, mode=config.mode)
+    scope = "firewall" if not inspect_sources else "engine" if not inspect_kernel else "full"
+    audit.emit("doctor", level=3 if errors else 6, errors=errors, mode=config.mode, scope=scope)
     return int(bool(errors))
 
 
@@ -5901,7 +5909,7 @@ def main():
     audit_test_argument(commands)
     peer = commands.add_parser("peer-blocks", help="reconcile the separately authorized Fleet peer firewall")
     peer.add_argument("--check", action="store_true", help="check the uplink, Fleet DNS and local exemptions without applying rules")
-    commands.add_parser("check", help="validate configuration and local data")
+    check_cmd = commands.add_parser("check", help="validate configuration and local data")
     feed_check = commands.add_parser("check-feed", help="validate a proposed replacement for one configured feed")
     feed_check.add_argument("provider", choices=("geo", "local-csv", "reportedip", "spamhaus-drop", "crowdsec"))
     feed_check.add_argument("candidate", type=Path)
@@ -5909,7 +5917,10 @@ def main():
     feed_check.add_argument("--report", action="store_true", help="show the change and local allowlist overlap as JSON")
     feed_check.add_argument("--port-policy", help="check the GeoIP database for a named port policy")
     feed_check.add_argument("--dbip-target", type=Path, help=argparse.SUPPRESS)
-    commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
+    doctor_cmd = commands.add_parser("doctor", help="validate log access, interfaces and nftables without applying rules")
+    for command in (check_cmd, doctor_cmd):
+        command.add_argument("--firewall-only", action="store_true",
+                             help="isolated firewall inputs only. Run engine --check as the worker for logs and Fleet keys")
     services_cmd = commands.add_parser("services", help="inspect VPS bindings, protection and selected TLS endpoints")
     services_cmd.add_argument("--tls", nargs=2, action="append", default=[], metavar=("HOST", "PORT"))
     services_cmd.add_argument("--ca-file", type=Path)
@@ -6221,9 +6232,9 @@ def main():
                       file=sys.stderr, flush=True)
             data = Data(config)
             if config.mode == "enforce":
-                print("Doctor: checking log access and freshness, interfaces, and nftables.",
-                      file=sys.stderr, flush=True)
-            return doctor(config, data, audit)
+                checks = "interfaces and nftables" if args.firewall_only else "log access and freshness, interfaces and nftables"
+                print(f"Doctor is checking {checks}.", file=sys.stderr, flush=True)
+            return doctor(config, data, audit, inspect_sources=not args.firewall_only)
         elif args.command == "run":
             audit = Audit(config.graylog, component="firewall" if args.engine_user else "instance")
             if args.engine_user:
@@ -6242,14 +6253,15 @@ def main():
                 Runtime(config, audit).run()
         else:
             data = Data(config)
-            if config.fleet_credentials and args.command == "check":
+            if args.command == "check" and not args.firewall_only and config.fleet_credentials:
                 checked_credentials(config)
                 if config.fleet_quorum is not None:
                     probe_module().QuorumProof(config.fleet_quorum)
             if args.command == "ruleset":
                 print(data.ruleset(config), end="")
             else:
-                audit.emit("config_ok", mode=config.mode, sources=len(config.sources),
+                audit.emit("config_ok", mode=config.mode, scope="firewall" if args.firewall_only else "full",
+                           sources=len(config.sources),
                            rules=len(config.rules), geo_ranges=data.geo_range_count,
                            **data.feed_counts())
     except (EOFError, KeyboardInterrupt):
