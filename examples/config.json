@@ -11,7 +11,9 @@
       "name": "git-config-probe",
       "paths": ["/.git/config"],
       "statuses": [400, 403, 404],
-      "ban_seconds": 3600
+      "hits": 3,
+      "window_seconds": 60,
+      "ban_seconds": 900
     },
     {
       "name": "login-failures",
@@ -20,6 +22,36 @@
       "statuses": [401],
       "hits": 5,
       "window_seconds": 60,
+      "ban_seconds": 900
+    },
+    {
+      "name": "backup-artifact-survey",
+      "paths": ["/backup.sql", "/database.sql", "/backup.zip", "/site.tar.gz", "/config.php.bak"],
+      "methods": ["GET", "HEAD"],
+      "statuses": [403, 404],
+      "hits": 3,
+      "distinct_paths": true,
+      "window_seconds": 90,
+      "ban_seconds": 900
+    },
+    {
+      "name": "deployment-config-survey",
+      "paths": ["/docker-compose.yml", "/compose.yaml", "/.docker/config.json", "/.kube/config"],
+      "methods": ["GET", "HEAD"],
+      "statuses": [403, 404],
+      "hits": 2,
+      "distinct_paths": true,
+      "window_seconds": 90,
+      "ban_seconds": 900
+    },
+    {
+      "name": "developer-credentials-survey",
+      "paths": ["/.aws/credentials", "/.npmrc", "/.netrc", "/.git-credentials", "/.pypirc"],
+      "methods": ["GET", "HEAD"],
+      "statuses": [403, 404],
+      "hits": 2,
+      "distinct_paths": true,
+      "window_seconds": 90,
       "ban_seconds": 900
     }
   ]
