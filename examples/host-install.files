@@ -44,5 +44,5 @@ coordinator 0644 mojatinysec_ipinfo.py /usr/local/sbin/mojatinysec_ipinfo.py
 coordinator 0644 mojatinysec_integrations.py /usr/local/sbin/mojatinysec_integrations.py
 probe 0644 mojatinysec_pq.py /usr/local/sbin/mojatinysec_pq.py
 probe 0644 mojatinysec_rules.py /usr/local/sbin/mojatinysec_rules.py
-coordinator 0644 examples/config.json /usr/local/share/mojatinysec/starter-rules.json
-coordinator 0644 examples/fleet-probe-rules.json /usr/local/share/mojatinysec/fleet-probe-rules.json
+coordinator 0644 examples/config.json /usr/local/sbin/mojatinysec-starter-rules.json
+coordinator 0644 examples/fleet-probe-rules.json /usr/local/sbin/mojatinysec-fleet-probe-rules.json

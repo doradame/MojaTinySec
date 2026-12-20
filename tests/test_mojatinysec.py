@@ -90,6 +90,23 @@ class MojaTinySecTests(unittest.TestCase):
                  "path": "/.git/config", "method": "GET", "host": "edge.example", "status": 404}
         return json.dumps(event | fields).encode() + b"\n"
 
+    def test_first_signal_is_aggregated_and_does_not_change_threshold(self):
+        rule = {"name": "sample", "paths": ["/.git/config"], "log_first": True, "hits": 3}
+        config = self.config(rules=[rule])
+        source = config.sources[0]
+        policy = mojatinysec.Policy(config)
+        audit = Mock()
+        event = mojatinysec.parse_line(source, self.line())
+        self.assertIsNone(policy.match(source, event))
+        self.assertIsNone(policy.match(source, event))
+        policy.flush_signals(audit)
+        policy.flush_signals(audit)
+        audit.emit.assert_called_once_with("rule_first_match", 6, source="edge", rule="sample", count=1)
+        self.assertEqual(policy.match(source, event).name, "sample")
+        for invalid in ({"hits": 1}, {"log_first": "false"}):
+            with self.assertRaises(ValueError):
+                self.config(rules=[rule | invalid])
+
     def test_proxy_spoofing_and_encoded_paths(self):
         config = self.config(allow=["198.51.100.0/24"])
         source = config.sources[0]

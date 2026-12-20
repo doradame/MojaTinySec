@@ -96,6 +96,7 @@ Use the new fields after upgrading the host components that read the configurati
 | `statuses` | HTTP status codes to match, such as `401` or `403`. |
 | `event` | Exact application event name, such as `login_failed`. |
 | `hits` | Matches needed to trigger the rule. Default 1, range 1–100. |
+| `log_first` | Optional boolean for rules with at least two hits. Aggregate the first match in each tracking window by source and rule into local `rule_first_match` audit counts. No address or path is included. This signal never votes or bans. Default `false`. |
 | `distinct_paths` | Count different normalized paths toward `hits`. Default `false`. When `true`, configure exact `paths`, omit `prefixes`, and set `hits` between 2 and the number of unique paths. |
 | `window_seconds` | Rolling window when a rule requires multiple hits. Default 60, range 1–3600. |
 | `ban_seconds` | Lifetime of a temporary ban. Default 900, range 1–604800. |

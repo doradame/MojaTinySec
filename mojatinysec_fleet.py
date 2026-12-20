@@ -257,6 +257,15 @@ def hub_url(value):
     return value.rstrip("/")
 
 
+def is_signed(secret):
+    # Legacy credentials are plain strings. Keep the optional provider lazy.
+    if type(secret) is str or secret is None:
+        return False
+    from mojatinysec_pq import Credential
+
+    return isinstance(secret, Credential)
+
+
 def credential(secret, raw):
     secret = token(secret)
     if "pq" in raw:
@@ -456,7 +465,7 @@ def request(url, path, payload, secret=None):
     # A separate process bounds DNS and the complete HTTPS exchange without replacing urllib's TLS or proxy handling.
     if path not in ("/v1/join", "/v1/sync"):
         raise ValueError("unrecognized Fleet Guard request path")
-    if hasattr(secret, "exchange"):
+    if is_signed(secret):
         return secret.exchange(hub_url(url), path, payload, PROBE_REQUEST_TIMEOUT, MAX_RESPONSE)
     command = [sys.executable, "-I", "-S", "-c", HTTPS_REQUEST_WORKER]
     request_data = [PROBE_REQUEST_TIMEOUT, MAX_RESPONSE, hub_url(url) + path, payload, secret]
@@ -595,6 +604,7 @@ class Probe:
         self.watchdog_receipt = None
         self.inventory = inventory
         self.inventory_ack = None
+        self.details_ack = None
         self.quorum_proof = quorum_proof
         self.budget = budget if budget is not None else SnapshotBudget(limits or {})
         self.rejection_at = {}
@@ -735,23 +745,33 @@ class Probe:
         book = None
         report = self.inventory
         info_digest = None
+        details = None
         if self.coordinator and self.coordinator["protocol"] == PROTOCOL and time.monotonic() >= self.retry_extensions_at:
             capabilities = self.coordinator["capabilities"]
             if report is not None and PROBE_INFO in capabilities:
                 inventory = report.copy()
                 summary = inventory.pop("rulebook", None)
-                signed = RULE_DETAILS in capabilities and hasattr(self.secret, "exchange")
+                signed = RULE_DETAILS in capabilities and is_signed(self.secret)
                 if signed or RULEBOOK in capabilities:
                     book = summary
-                info = {"identity": identity(egress=self.report_egress), "inventory": inventory}
-                if signed and hasattr(report, "delta"):
+                info = {"identity": identity(egress=self.report_egress, signed=signed), "inventory": inventory}
+                if signed:
+                    from mojatinysec_rules import Inventory
+
+                    details = isinstance(report, Inventory)
+                    if details != self.details_ack:
+                        self.inventory_ack = self.details_ack = None
                     # Hash exactly what the manager persisted, including the optional summary.
                     full = dict(info, inventory=dict(inventory, rulebook=book)) if book is not None else info
                     info_digest = signal_receipt(full)
-                if info_digest and self.inventory_ack == info_digest:
+                # A change in sharing preference requires a fresh confirmation even
+                # when the summary is identical. Never skip a pending withdrawal.
+                if info_digest and self.inventory_ack == info_digest and self.details_ack == details:
                     extensions["info_ref"] = info_digest
                 else:
                     extensions["probe_info"] = info
+                    if details is False:
+                        extensions["clear_rules"] = True
             if guards is not None and HTTP_GUARDS in capabilities:
                 extensions["http_guards"] = guards
             if self.watchdog_actions and WATCHDOG_ACTIONS in capabilities:
@@ -795,10 +815,7 @@ class Probe:
             if (inventory and signal_receipt(inventory) != self.services_ack
                     and len(json.dumps(base | extensions | {"services": inventory}, separators=(",", ":")).encode()) <= MAX_REQUEST):
                 extensions["services"] = inventory
-        if ("probe_info" in extensions and RULE_DETAILS in self.coordinator["capabilities"]
-                and hasattr(self.secret, "exchange") and not hasattr(report, "delta")):
-            extensions["clear_rules"] = True
-        if info_digest:
+        if details:
             delta = report.delta(time.monotonic())
             if delta and len(json.dumps(base | extensions | {"rule_delta": delta}, separators=(",", ":"))) <= MAX_REQUEST:
                 extensions["rule_delta"] = delta
@@ -845,6 +862,10 @@ class Probe:
             raise ValueError("invalid Fleet Guard sync response")
         if info_digest:
             self.inventory_ack = info_digest if response.get("info_ack") == info_digest else None
+            self.details_ack = details if self.inventory_ack else None
+        for field in ("services", "pulse"):
+            if field in extensions and field + "_error" in response:
+                self.warn_snapshot_rejected(field, ValueError("manager rejected optional sample"))
         if "rule_delta" in extensions and "rule_error" in response:
             report.remote = None
             report.refresh = time.monotonic() + 60
@@ -931,7 +952,7 @@ class Probe:
         elapsed = 0
         while not self.stopping.wait(SYNC_INTERVAL):
             elapsed += SYNC_INTERVAL
-            if (not idle or elapsed >= self.signed_idle_seconds or not hasattr(self.secret, "exchange")
+            if (not idle or elapsed >= self.signed_idle_seconds or not is_signed(self.secret)
                     or not self.coordinator or self.coordinator["protocol"] != PROTOCOL
                     or self.applied or not self.watchdog_action.empty() or self.watchdog_receipt is not receipt):
                 return

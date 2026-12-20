@@ -178,7 +178,7 @@ def receive(db, probe, delta, now):
     return acknowledgement(current, {} if current == target else doc)
 
 
-def reports(db, allowed, now):
+def reports(db, allowed, now, *, only_rule=""):
     results = {}
     for probe in sorted(allowed):
         row = db.execute("SELECT sampled,revision,target,body FROM rule_inventory JOIN probes ON probe=name "
@@ -189,6 +189,9 @@ def reports(db, allowed, now):
             doc = json.loads(body) if status == "ready" else None
             if doc and signal_receipt(doc) != current:
                 status, doc = "invalid", None
+            if only_rule and doc:
+                # Bound cross-probe comparisons to one row. Preserve original order.
+                doc = {"@": doc["@"], **({only_rule: doc[only_rule]} if only_rule in doc else {})}
             results[probe] = (status, stamp, doc)
     return results
 
@@ -197,14 +200,22 @@ def reports(db, allowed, now):
 def catalogue():
     root = Path(__file__).resolve().parent
     example = root / "examples"
-    if (example / "config.json").is_file():
+    # Keep public data with the module. The signed RC.2 verifier already
+    # permits this directory. The private release receipts stay inaccessible.
+    starter = root / "mojatinysec-starter-rules.json"
+    other = root / "mojatinysec-fleet-probe-rules.json"
+    if not starter.is_file() and (root / "mojatinysec.py").is_file():
         starter = example / "config.json"
-    else:
-        example = Path("/usr/local/share/mojatinysec")
-        starter = example / "starter-rules.json"
+        other = example / "fleet-probe-rules.json"
     initial = json.loads(starter.read_text())["rules"]
-    optional = json.loads((example / "fleet-probe-rules.json").read_text())
+    optional = json.loads(other.read_text())
     defaults = {"paths": [], "prefixes": [], "methods": [], "statuses": [], "event": None, "hits": 1,
                     "window_seconds": 60, "ban_seconds": 900, "distinct_paths": False}
-    return {r["name"]: (r in initial, {k: sorted(v) if isinstance(v, list) else v
-                                      for k, v in (defaults | r).items() if k in FIELDS}) for r in initial + optional}
+    catalog = {}
+    for r in initial + optional:
+        key = name(r["name"])
+        require(key not in catalog)
+        row = {k: sorted(v) if isinstance(v, list) else v for k, v in (defaults | r).items() if k in FIELDS}
+        validate(key, dict(row, sources=[], vote=False))
+        catalog[key] = (r in initial, row)
+    return catalog

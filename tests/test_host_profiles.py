@@ -74,6 +74,22 @@ class HostProfiles(unittest.TestCase):
         self.assertIn("--dashboard-auth", self.cli("fleet", "serve", "--help"))
         self.assertIn("config_ok", self.cli("check"))
 
+    def test_catalog_is_separate_from_private_release_receipt(self):
+        import mojatinysec_rules as rules
+
+        _, selected, _ = self.plan(ROOT, "coordinator", inspect_host=False)
+        catalog = HELPER["INSTALLED_COMMAND"].parent
+        self.assertNotEqual(catalog, HELPER["RELEASE_RECORD"].parent)
+        self.assertIn(f"install -d -m 0755 {catalog}", (ROOT / "install.sh").read_text())
+        for filename in ("mojatinysec-starter-rules.json", "mojatinysec-fleet-probe-rules.json"):
+            mode, src = selected[str(catalog / filename)]
+            self.assertEqual(mode, "0644")
+            shutil.copyfile(ROOT / src, self.root / filename)
+        rules.catalogue.cache_clear()
+        self.addCleanup(rules.catalogue.cache_clear)
+        with patch.object(rules, "__file__", str(self.root / "installed.py")):
+            self.assertIn("git-config-probe", rules.catalogue())
+
     def test_upgrade_preserves_legacy_and_cannot_drop_components(self):
         with patch.object(os.path, "lexists", return_value=False):
             self.assertEqual(self.plan(ROOT)[0], "standalone")

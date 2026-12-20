@@ -116,6 +116,7 @@ For visitors behind a CDN or an external proxy, apply visitor-level enforcement 
 | [Proxy and application logs](docs/logging.md) | Apache HTTP Server, Caddy, Nginx, Docker volumes, and JSON Lines |
 | [Operations](docs/operations.md) | Commands, trial workflow, Graylog, rollback, and troubleshooting |
 | [Install with an agent](docs/agent-install.md) | Guided setup with Codex, Claude Code, or Antigravity |
+| [Signed Fleet pilot](docs/rule-inventory.md#communication-boundaries) | Optional hybrid TLS and signed messages, summary-only operation, key checks and controlled probe key rotation. Start with one disposable identity. |
 | [Experimental rule inventory](docs/rule-inventory.md) | Compare starter, optional and custom rules with the signed per-probe configuration, including rules with no vote. |
 | [Fleet Guard](docs/fleet.md) | Private quarantines, probe enrollment, [English and Italian console](docs/fleet.md#fleet-console), and Wazuh coexistence |
 | [Outbound observation](docs/egress.md) | Optional Linux collector, [short flow attribution](docs/egress.md#attribute-short-flows), local map, learning and human-approved monitoring expectations |

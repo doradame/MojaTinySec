@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import time
 from functools import lru_cache
@@ -19,6 +20,7 @@ HEADER = "X-MojaTinySec-PQ"
 SKEW = 60
 GROUP = "X25519MLKEM768"
 SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS pq_status (probe TEXT PRIMARY KEY, verified INTEGER NOT NULL, sharing INTEGER)",
     "CREATE TABLE IF NOT EXISTS pq_peers (probe TEXT PRIMARY KEY, public_key BLOB NOT NULL UNIQUE)",
     "CREATE TABLE IF NOT EXISTS pq_receipts (probe TEXT, nonce TEXT, stamp INTEGER NOT NULL, PRIMARY KEY(probe,nonce))",
     "CREATE INDEX IF NOT EXISTS pq_stamps ON pq_receipts(stamp)",
@@ -49,18 +51,47 @@ def generate(path):
             save_public(base64.b64encode(key.public_key().public_bytes_raw()).decode())
 
 
-def pin(state, probe, path):
+def fingerprint(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def key_status(state, probe):
+    """Only public identifiers leave the service account."""
+    from mojatinysec_coordinator import database
+    from mojatinysec_fleet import name
+
+    manager = private(state.with_name("fleet-pq.key")).public_key().public_bytes_raw()
+    with database(state) as db:
+        row = db.execute("SELECT public_key FROM pq_peers WHERE probe=?", (name(probe),)).fetchone()
+    return {"manager_sha256": fingerprint(manager), "probe_sha256": fingerprint(row[0]) if row else None}
+
+
+def pin(state, probe, path, *, replace=None, expected=None):
     from mojatinysec_coordinator import database, ensure_history
     from mojatinysec_fleet import name
 
     key = public(path).public_bytes_raw()
+    if expected is not None and expected != fingerprint(key):
+        raise ValueError("candidate key does not match the confirmed fingerprint")
     manager = private(state.with_name("fleet-pq.key"))
     if manager.public_key().public_bytes_raw() == key:
         raise ValueError("the manager and probe must have distinct keys")
     with database(state) as db:
         db.execute("BEGIN IMMEDIATE")
         ensure_history(db)
-        db.execute("INSERT INTO pq_peers VALUES (?,?)", (name(probe), key))
+        current = db.execute("SELECT public_key FROM pq_peers WHERE probe=?", (name(probe),)).fetchone()
+        if replace is None:
+            if current and current[0] == key:
+                return
+            if current:
+                raise ValueError("an existing pin requires explicit rotation")
+            db.execute("INSERT INTO pq_peers VALUES (?,?)", (probe, key))
+        else:
+            if not current or replace != fingerprint(current[0]) or key == current[0] or expected is None:
+                raise ValueError("rotation requires the current fingerprint and a different confirmed key")
+            db.execute("UPDATE pq_peers SET public_key=? WHERE probe=?", (key, probe))
+            db.execute("DELETE FROM pq_status WHERE probe=?", (probe,))
+            db.execute("DELETE FROM rule_inventory WHERE probe=?", (probe,))
 
 
 def sign(key, direction, context, content):
@@ -108,13 +139,11 @@ class SignedReplyError(ValueError):
     """No authenticated success response. Do not retry with weaker settings."""
 
 
-class Credential(str):
+class Credential:
     """Keep signing material out of serialized credentials, HTTP headers and command lines."""
 
-    def __new__(cls, token, profile):
-        return super().__new__(cls, token)
-
     def __init__(self, token, profile):
+        self.token = token
         if not isinstance(profile, str) or not Path(profile).is_absolute():
             raise ValueError("expected absolute PQ profile path")
         config = json.loads(read_secret(profile))
@@ -124,16 +153,18 @@ class Credential(str):
         require_backend()
         self.signer = private(config["private_key"])
         self.manager = public(config["manager_public_key"])
+        if self.signer.public_key().public_bytes_raw() == self.manager.public_bytes_raw():
+            raise ValueError("the manager and probe must have distinct keys")
 
     def exchange(self, origin, path, payload, timeout, limit, *, ca=None):
         body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("ascii")
         stamp = str(int(time.time()))
         nonce = secrets.token_hex(24)
-        context = binding(origin, path, hashlib.sha256(self.encode("ascii")).hexdigest(), stamp, nonce)
+        context = binding(origin, path, fingerprint(self.token.encode("ascii")), stamp, nonce)
         signature = sign(self.signer, b"request", context, body)
         headers = f"Content-Type: application/json\nExpect:\n{HEADER}: {stamp}.{nonce}.{signature}\n"
         if path == "/v1/sync":
-            headers += f"Authorization: Bearer {self}\n"
+            headers += f"Authorization: Bearer {self.token}\n"
         try:
             raw = transport(origin + path, headers.encode("ascii"), body, timeout, limit, ca)
         except subprocess.TimeoutExpired:
@@ -181,16 +212,46 @@ def transport(url, headers, body, timeout, limit, ca):
     return result.stdout
 
 
-if __name__ == "__main__":
+def preflight(profile):
+    """Validate the actual interpreter, TLS backend and key files without contacting Fleet."""
+    client = Credential(None, str(profile))
+    return {"manager_sha256": fingerprint(client.manager.public_bytes_raw()),
+            "probe_sha256": fingerprint(client.signer.public_key().public_bytes_raw()),
+            "required_group": GROUP}
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("generate").add_argument("key", type=Path)
-    require = commands.add_parser("require")
-    require.add_argument("state", type=Path)
-    require.add_argument("probe")
-    require.add_argument("public_key", type=Path)
+    commands.add_parser("check").add_argument("profile", type=Path)
+    commands.add_parser("fingerprint").add_argument("public_key", type=Path)
+    for action in ("status", "require", "rotate"):
+        command = commands.add_parser(action)
+        command.add_argument("state", type=Path)
+        command.add_argument("probe")
+        if action != "status":
+            command.add_argument("public_key", type=Path)
+            command.add_argument("--expected", required=action == "rotate", help="confirmed new SHA-256 fingerprint")
+        if action == "rotate":
+            command.add_argument("--current", required=True, help="confirmed current SHA-256 fingerprint")
     args = parser.parse_args()
-    if args.action == "generate":
-        generate(args.key)
-    else:
-        pin(args.state, args.probe, args.public_key)
+    try:
+        if args.action == "generate":
+            generate(args.key)
+        elif args.action == "check":
+            print(json.dumps(preflight(args.profile)))
+        elif args.action == "fingerprint":
+            print(fingerprint(public(args.public_key).public_bytes_raw()))
+        else:
+            if args.action != "status":
+                pin(args.state, args.probe, args.public_key, replace=getattr(args, "current", None), expected=args.expected)
+            print(json.dumps(key_status(args.state, args.probe)))
+    except sqlite3.IntegrityError:
+        parser.error("this key is already assigned to another identity")
+    except (OSError, sqlite3.Error, ValueError, RecursionError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

@@ -289,10 +289,10 @@ def policy(config, rules):
 
 
 def update(core, state, config):
-    from mojatinysec_fleet import RequestRejected, credentials, request
+    from mojatinysec_fleet import RequestRejected, credentials, is_signed, request
 
     url, secret = credentials(Path(config["credentials"]))
-    identity = wire.digest(["peer-cache", config["probe"], url, secret])
+    identity = wire.digest(["peer-cache", config["probe"], url, secret.token if is_signed(secret) else secret])
     cache = state / "applied"
     saved = {}
     if cache.exists():
@@ -318,7 +318,7 @@ def update(core, state, config):
         reply = request(url, "/v1/sync", {"peer_blocks": wire.digest(previous) if confirmed else ""}, secret)
     except (OSError, RequestRejected) as exc:
         # In signed mode only a fresh verified response can reinstall a missing table.
-        if hasattr(secret, "exchange"):
+        if is_signed(secret):
             raise
         # A transport outage or server failure is different from denied access.
         if (unexpired and observed is None and (isinstance(exc, OSError) or exc.status >= 500)

@@ -104,6 +104,7 @@ HISTORY_SCHEMA = (
 
 def ensure_history(db):
     db.execute(rules.SCHEMA)
+    db.execute("CREATE TABLE IF NOT EXISTS rule_readers (username TEXT, probe TEXT, PRIMARY KEY(username,probe))")
     for statement in pq.SCHEMA:
         db.execute(statement)
     db.execute("CREATE TABLE IF NOT EXISTS service_reports (probe TEXT PRIMARY KEY, sampled INTEGER NOT NULL, "
@@ -290,6 +291,8 @@ def revoke(path, probe, now=None):
         ensure_history(db)
         db.execute("DELETE FROM invites WHERE name=?", (probe,))
         db.execute("DELETE FROM rule_inventory WHERE probe=?", (probe,))
+        db.execute("DELETE FROM rule_readers WHERE probe=?", (probe,))
+        db.execute("DELETE FROM pq_status WHERE probe=?", (probe,))
         db.execute("DELETE FROM http_guard_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM probe_info_reports WHERE probe=?", (probe,))
         db.execute("DELETE FROM pulse_reports WHERE probe=?", (probe,))
@@ -445,13 +448,26 @@ def sync(path, node_token, payload, now, *, optional_reply=None, signed=False):
         authorized_probe(db, digest)
         events, guards, info = validated_sync(payload, now)
         snapshot = watchdog.validate_summary(payload["watchdog"]) if "watchdog" in payload else None
-        sample = pulse.validate(payload["pulse"], now) if "pulse" in payload else None
+        try:
+            sample = pulse.validate(payload["pulse"], now) if "pulse" in payload else None
+        except ValueError:
+            if not signed or optional_reply is None:
+                raise
+            sample = None
+            optional_reply["pulse_error"] = "invalid"
+        report = None
         if "services" in payload:
             import mojatinysec_services as services
 
-            report = services.validate(payload["services"], now)
-            if report["sampled"] < now - services.TTL:
-                raise ValueError("stale service inventory")
+            try:
+                report = services.validate(payload["services"], now)
+                if report["sampled"] < now - services.TTL:
+                    raise ValueError("stale service inventory")
+            except ValueError:
+                if not signed or optional_reply is None:
+                    raise
+                report = None
+                optional_reply["services_error"] = "invalid"
         if snapshot is not None and snapshot["observed_at"] > now + 30:
             raise ValueError("exposure observation is ahead of coordinator clock")
         reports = payload.get("local_bans", [])
@@ -488,7 +504,12 @@ def sync(path, node_token, payload, now, *, optional_reply=None, signed=False):
                 # Validation precedes the inventory write. Keep core sync available.
                 optional_reply["rule_error"] = "invalid"
         db.execute("DELETE FROM rule_inventory WHERE sampled<?", (now - 86400,))
-        if "services" in payload:
+        if signed:
+            sharing = 0 if "clear_rules" in payload else 1 if "rule_delta" in payload else None
+            db.execute("INSERT INTO pq_status VALUES (?,?,?) ON CONFLICT(probe) DO UPDATE SET "
+                       "verified=excluded.verified,sharing=COALESCE(excluded.sharing,pq_status.sharing)",
+                       (probe, now, sharing))
+        if report is not None:
             db.execute("INSERT INTO service_reports VALUES (?,?,?) ON CONFLICT(probe) DO UPDATE SET "
                        "sampled=excluded.sampled,summary=excluded.summary WHERE excluded.sampled > service_reports.sampled",
                        (probe, report["sampled"], services.encode(report).decode()))
@@ -1111,17 +1132,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, export(data, now), headers=(("Content-Disposition", 'attachment; filename="fleet.json"'),))
                 return
             view = options.get("view", "all")
-            if manager:
-                scope = manager.scope(actor)
-            elif self.server.dashboard_auth == "basic" or actions and actions.allowed(actor):
+            if view in ("nodes", "rules"):
+                with database(self.server.path) as db:
+                    data["channels"] = {r[0]: (r[1], r[2]) for r in db.execute(
+                        "SELECT name,verified,sharing FROM probes JOIN pq_peers ON name=pq_peers.probe "
+                        "LEFT JOIN pq_status ON name=pq_status.probe WHERE revoked=0")}
+            if view != "rules":
+                scope = set()
+            elif manager:
+                scope = manager.rule_scope(actor)
+            elif self.server.dashboard_auth == "basic":
                 scope = set(data["names"])
             else:
                 scope = set()
             data["rule_scope"] = scope
             # Keep the existing summary accessible. Only load authorized full definitions.
-            if view == "rules" and scope and (not options.get("probe") or options["probe"] in scope):
+            if view == "rules" and options.get("probe") in scope:
                 with database(self.server.path) as db:
-                    data["rule_reports"] = rules.reports(db, scope & {r["name"] for r in data["probes"]}, now)
+                    data["rule_reports"] = rules.reports(db, {options["probe"]}, now)
+            elif scope and options.get("rule") and not options.get("probe"):
+                with database(self.server.path) as db:
+                    data["rule_reports"] = rules.reports(db, scope, now, only_rule=options["rule"])
             if view == "inspector" and not self.server.inspector:
                 self.respond(404, {"error": "not found"})
                 return
@@ -1314,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
                           **self.server.reportedip(payload["feed_version"]), **extensions}
                 if "local_bans" in payload:
                     answer["local_bans_ack"] = signal_receipt(payload["local_bans"])
-                if "pulse" in payload:
+                if "pulse" in payload and "pulse_error" not in extensions:
                     answer["pulse_ack"] = signal_receipt(payload["pulse"])
                 if "watchdog" in payload:
                     answer["watchdog_ack"] = signal_receipt(payload["watchdog"])

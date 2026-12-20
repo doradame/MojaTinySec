@@ -2,7 +2,7 @@ name: Probe footprint
 
 on:
   push:
-    branches: [main]
+    branches: [main, rc/0.3.0]
     tags: ["v*"]
   pull_request:
 

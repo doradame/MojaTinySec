@@ -134,6 +134,7 @@ class InventoryTests(unittest.TestCase):
             self.assertNotIn("/internal", json.dumps(body))
             acknowledged = fleet.signal_receipt(body["probe_info"])
             probe.inventory_ack = acknowledged
+            probe.details_ack = True
             send.return_value = {"coordinator": manager, "info_ack": acknowledged}
             probe.exchange(BASE, None)
             self.assertEqual(send.call_args.args[2]["info_ref"], acknowledged)
@@ -155,9 +156,9 @@ class InventoryTests(unittest.TestCase):
         from mojatinysec_egress import blocks, wire
 
         url = "https://hub.example.org"
-        secret = str.__new__(pq.Credential, self.secret)
+        secret = Mock(spec=pq.Credential, token=self.secret)
         cfg = {"credentials": "/unused", "probe": "pilot"}
-        cache = {"identity": wire.digest(["peer-cache", "pilot", url, secret]),
+        cache = {"identity": wire.digest(["peer-cache", "pilot", url, self.secret]),
                  "rules": [["fixture", "out", "demo", self.now + 300]]}
         (self.state.parent / "applied").touch()
         core = Mock()
@@ -223,9 +224,17 @@ class InventoryTests(unittest.TestCase):
             data["rule_reports"] = rules.reports(db, {"pilot"}, self.now)
         for lang, words in (("en", ("Customized", "Local only", "Outside catalog")),
                             ("it", ("Personalizzata", "Solo locale", "Fuori catalogo"))):
+            data["filters"].update(probe="pilot", rule="")
             html = hub.dashboard(data, self.now, view="rules", lang=lang)
-            for word in (*words, "3 → 4", "/&lt;demo&gt;", "denied"):
+            for word in words:
                 self.assertIn(word, html)
+            self.assertNotIn("/&lt;demo&gt;", html)
+            data["filters"]["rule"] = starter["name"]
+            self.assertIn("3 → 4", hub.dashboard(data, self.now, view="rules", lang=lang))
+            data["filters"]["rule"] = "local"
+            html = hub.dashboard(data, self.now, view="rules", lang=lang)
+            self.assertIn("/&lt;demo&gt;", html)
+            self.assertIn("denied", html)
             self.assertNotIn("<demo>", html)
         self.assertNotIn("demo", json.dumps(console.export(data, self.now)))
         data["rule_scope"] = {"unrelated"}
@@ -371,6 +380,82 @@ class SignedLoopback(unittest.TestCase):
 
         with patch.object(pq, "transport", corrupt), self.assertRaises(ValueError):
             probe.exchange(BASE, None)
+
+    def test_withdrawal_survives_lost_reply_and_both_modes_use_references(self):
+        self.join()
+        obj = report(synthetic(24))
+        probe = fleet.Probe(self.url, self.client, "observe", False, None, Mock(), inventory=obj)
+        original = pq.transport
+        requests = []
+
+        def send(url, headers, body, timeout, limit, ca):
+            requests.append(json.loads(body))
+            return original(url, headers, body, timeout, limit, self.ca)
+
+        with patch.object(pq, "transport", send):
+            for _ in range(4):
+                probe.exchange(BASE, None)
+            self.assertIn(fleet.RULE_DETAILS, requests[1]["probe_info"]["identity"]["capabilities"])
+            self.assertIn("info_ref", requests[-1])
+            probe.inventory = dict(obj)
+            with patch.object(pq, "transport", side_effect=TimeoutError()), self.assertRaises(TimeoutError):
+                probe.exchange(BASE, None)
+            probe.exchange(BASE, None)
+            self.assertTrue(requests[-1]["clear_rules"])
+            self.assertNotIn("rule_delta", requests[-1])
+            probe.exchange(BASE, None)
+            self.assertIn("info_ref", requests[-1])
+            self.assertNotIn("probe_info", requests[-1])
+            with hub.database(self.state) as db:
+                self.assertFalse(rules.reports(db, {"pilot"}, self.now))
+                self.assertEqual(db.execute("SELECT sharing FROM pq_status").fetchone()[0], 0)
+            probe.inventory = report(synthetic(24))
+            probe.exchange(BASE, None)
+            self.assertIn("rule_delta", requests[-1])
+
+    def test_expired_service_report_does_not_interrupt_signed_sync(self):
+        from test_services import ServiceReports
+
+        import mojatinysec_services as services
+
+        self.join()
+        fixture = ServiceReports()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        sample = dict(fixture.report(), sampled=int(time.time()) - services.TTL - 1)
+        expired = {"sampled": 1, "metrics": {}, "active": [], "unknown": list(hub.pulse.LIMITS)}
+        response = self.client.exchange(self.url, "/v1/sync", dict(BASE, services=sample, pulse=expired),
+                                        4, fleet.MAX_RESPONSE, ca=self.ca)
+        self.assertIn("services_error", response)
+        self.assertNotIn("services_ack", response)
+        self.assertIn("pulse_error", response)
+        self.assertNotIn("pulse_ack", response)
+        self.assertEqual(response["signal_ack"], fleet.signal_receipt([]))
+        self.assertEqual(hub.dashboard_data(self.state, self.now)["services"], [])
+
+    def test_rotation_confirms_both_keys_and_never_opens_legacy_sync(self):
+        self.join()
+        previous = pq.key_status(self.state, "pilot")
+        self.assertEqual(previous["probe_sha256"], pq.preflight(self.profile)["probe_sha256"])
+        self.assertNotIn(self.token, repr(self.client))
+        with self.assertRaises(TypeError):
+            json.dumps(self.client)
+        new = self.state.parent / "replacement"
+        pq.generate(new)
+        pub = new.with_suffix(".pub")
+        candidate = pq.fingerprint(pq.public(pub).public_bytes_raw())
+        old = previous["probe_sha256"]
+        for kwargs in ({}, {"replace": old, "expected": old}, {"replace": candidate, "expected": candidate}):
+            with self.assertRaises(ValueError):
+                pq.pin(self.state, "pilot", pub, **kwargs)
+        self.assertEqual(pq.key_status(self.state, "pilot"), previous)
+        pq.pin(self.state, "pilot", pub, expected=candidate, replace=old)
+        pq.pin(self.state, "pilot", pub, expected=candidate)
+        with self.assertRaises(pq.SignedReplyError):
+            self.client.exchange(self.url, "/v1/sync", BASE, 4, fleet.MAX_RESPONSE, ca=self.ca)
+        self.profile.write_text(json.dumps(dict(json.loads(self.profile.read_text()), private_key=str(new))))
+        replacement = pq.Credential(self.token, str(self.profile))
+        self.assertIn("server_time", replacement.exchange(self.url, "/v1/sync", BASE, 4, fleet.MAX_RESPONSE, ca=self.ca))
 
     def test_wrong_identity_expired_changed_or_missing_signature(self):
         self.join()

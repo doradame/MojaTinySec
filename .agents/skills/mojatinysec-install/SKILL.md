@@ -1,7 +1,7 @@
 ---
 name: mojatinysec-install
 license: MIT
-description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Fleet Control Room, process names, inbound traffic coverage, per-probe access, ban rule explanations, map privacy, SSO user provisioning, bilingual email invitations, preferred language and per-user IP restrictions, manual peer blocks, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including IPinfo, dashboard auto-refresh, remembered sessions, Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
+description: Install, upgrade, configure, or diagnose MojaTinySec on Debian or Ubuntu. Use for Watchdog exposure and coverage, VPS service inventory, TLS reviews, Fleet Control Room, process names, inbound traffic coverage, signed Fleet channels, ML-DSA-65 probe key rotation, per-probe access, ban rule explanations, map privacy, SSO user provisioning, bilingual email invitations, preferred language and per-user IP restrictions, manual peer blocks, Egress Watchdog mapping and learning, MojaAgent Inspector, Promemoria, proxy logs, enforcement trials, reputation feeds, temporary HTTP guards, Graylog forwarding, Pulse resource alerts, and Fleet Guard coordinators or probes, including IPinfo, dashboard auto-refresh, remembered sessions, Authelia, Resend and optional LiteLLM or Together AI tests for Inspector.
 ---
 
 # Install MojaTinySec
@@ -76,6 +76,8 @@ Check `mojatinysec --profile` on the installed host when supported. This describ
 - For a temporary request guard on Caddy, Nginx, or Apache, verify the intended virtual host, proxy check and reload commands, exact operation, and UTC expiry. Review matching log counts before activation. Use the same operator for guard changes that share a proxy configuration, and let an active validation or restoration finish before editing the proxy directly. Test the selected operation and an unaffected operation on the first proxy. [HTTP guard guide](../../../docs/http-guard.md)
 
 ## Fleet Guard
+
+- For “canale firmato”, “ruota chiave”, “regole complete”, hybrid TLS or differences across probes, follow [Signed Fleet and rule visibility](references/signed-fleet.md). Updating a host keeps the original channel and sharing preference unless explicitly changed.
 
 - For “invita un utente”, “lingua per utente”, “resend an invitation” or invitation deployment, use [Fleet email invitations](references/fleet-coordinator.md#invite-a-person-by-email). Distinguish a person from a probe before acting. Never paste activation links or passwords into chat.
 - For “aggiungi un utente”, “limita gli accessi”, “nascondi gli IP” or “perché ha bannato”, follow the [guided console workflows](references/fleet-coordinator.md#guide-an-operator-through-the-console). Explain the next step, who performs it and the expected result in the operator’s language. Keep SSO credentials off chat.

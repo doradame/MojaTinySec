@@ -47,7 +47,7 @@ Use the operator's language. Give the shortest route to their goal and explain w
 
 ### Explain a decision
 
-1. Open **Probes → Ban rules** or **Sonde → Regole di ban**. Verify the exact probe, report time and shared capabilities. If only names appear, check `ban-rules-v1` on both sides and allow another sync. Partial or absent reports cannot prove a rule is disabled. See [the limits](../../../../docs/fleet.md#explain-a-ban).
+1. Open **Probes → Ban rules** or **Sonde → Regole di ban**. Verify the exact probe, report time and shared capabilities. For complete definitions follow [Signed Fleet and rule visibility](signed-fleet.md). If only names appear, check `ban-rules-v1` or the signed `rule-delta-v2` on both sides and allow another sync. Partial or absent reports cannot prove a rule is disabled. See [the limits](../../../../docs/fleet.md#explain-a-ban).
 2. Expand one rule. Translate its sources, conditions, event or distinct-path count, window, local duration and standard ports into one example. Check direct versus proxied ingress, IPv6 /64 grouping and exemptions. Keep paths and private configuration local.
 3. Distinguish local enforcement, voting and shared enforcement. Check trial status, voting pause, eligible witnesses, quorum and expiry. Choose **Investigate events / Indaga sugli eventi**. Compare evidence with the probe journal at the event time. The latest policy may differ from the historical one. Verify actual coverage in **VPS & TLS / VPS e TLS**, **Health & exposure / Salute ed esposizione**, `doctor` and `status`.
 4. For a live presentation use [map display controls](traffic.md#choose-the-smallest-change). For an actual block request identify local, Fleet, geo-only or manual scope first. Reviewing evidence requires no changes.

@@ -113,6 +113,8 @@ def describe(record, lang):
     else:
         roles.append("Qualsiasi rete dopo SSO" if it else "Any network after SSO")
     levels = labels(lang)
+    if record.get("definitions"):
+        roles.append(("Definizioni regole · " if it else "Rule definitions · ") + ", ".join(record["definitions"]))
     if record["all"] != "none":
         roles.append(("Tutte le sonde, anche future" if it else "All current and future probes") + " · " + levels[record["all"]])
     elif not record["probes"]:
@@ -192,6 +194,16 @@ class Access(Actions):
         with database(self.server.path) as db:
             return set(self.names(db))
 
+    def rule_scope(self, actor):
+        if actor not in self.records or self.suspended(actor):
+            return set()
+        with database(self.server.path) as db:
+            return set(self.rule_grants(db, actor))
+
+    @staticmethod
+    def rule_grants(db, user):
+        return [r[0] for r in db.execute("SELECT probe FROM rule_readers WHERE username=? ORDER BY probe", (user,))]
+
     def level(self, actor, probe):
         record = self.records.get(actor)
         if not record or not probe or self.suspended(actor):
@@ -211,8 +223,10 @@ class Access(Actions):
             names = self.names(db)
             revision = self.revision(db)
             log = db.execute("SELECT * FROM fleet_access_log ORDER BY revision DESC LIMIT 20").fetchall()
-            records = self.records
-        user = "" if options.get("new") else options.get("user", actor)
+            records = dict(self.records)
+            user = "" if options.get("new") else options.get("user", actor)
+            if user in records:
+                records[user] = dict(records[user], definitions=self.rule_grants(db, user))
         require(not user or user in records)
         lang = options["lang"]
         base = {"stage": "review", "subject": user, "revision": revision, "lang": lang, "expires": str(now+900)}
@@ -221,7 +235,7 @@ class Access(Actions):
 
     def submit(self, server, actor, body, now, peer=None):
         require(actor in self.operators)
-        pairs = parse_qsl(body, strict_parsing=True, keep_blank_values=True, max_num_fields=MAX_PROBES+16, errors="strict")
+        pairs = parse_qsl(body, strict_parsing=True, keep_blank_values=True, max_num_fields=2*MAX_PROBES+16, errors="strict")
         values = dict(pairs)
         require(len(values) == len(pairs))
         sig = values.pop("sig")
@@ -241,7 +255,8 @@ class Access(Actions):
             expected = self.token(actor, base if stage == "review" else values, names)
             require(sig.isascii() and hmac.compare_digest(sig, expected) and base["revision"] == self.revision(db))
             fields = {"p"+str(i) for i in range(len(names))}
-            allowed = set(base) | fields | {"operator", "integration", "suspended", "all", "networks", "locale"}
+            grants = {f"d{i}": n for i, n in enumerate(names)}
+            allowed = set(base) | fields | set(grants) | {"operator", "integration", "suspended", "all", "networks", "locale"}
             if not target:
                 target = values["username"]
                 allowed.add("username")
@@ -253,6 +268,8 @@ class Access(Actions):
             else:
                 require(target in self.records)
             require(values.keys() <= allowed and fields <= values.keys())
+            require(all(values[k] == "1" for k in grants if k in values))
+            definitions = [n for k, n in grants.items() if k in values]
             require(all(values.get(k, "1") == "1" for k in ("operator", "integration", "suspended")))
             require(values["all"] in LEVELS and all(values[k] in LEVELS for k in fields))
             probes = {n: values[f"p{i}"] for i, n in enumerate(names) if values[f"p{i}"] != "none"}
@@ -288,10 +305,13 @@ class Access(Actions):
                 record["networks"] = entries
                 values["networks"] = ", ".join(entries)
             validate(record)
+            # Keep the pre-existing profile format readable by older coordinators.
+            before = dict(previous, definitions=self.rule_grants(db, target)) if previous else None
+            after = dict(record, definitions=definitions)
             if stage == "review":
                 values.update(stage="apply", expires=str(now+180))
                 values["sig"] = self.token(actor, values, names)
-                return confirmation(lang, target, previous, record, values, reduced, bool(previous and self.invite_socket))
+                return confirmation(lang, target, before, after, values, reduced, bool(previous and self.invite_socket))
             if previous and self.invite_socket and invites.eligible(self, target):
                 try:
                     invites.control(self.invite_socket, "invalidate", user=target)
@@ -301,13 +321,16 @@ class Access(Actions):
                                            "Ripristina il servizio inviti prima di modificare il profilo.") from None
                     server.emit("fleet_invitation_invalidation_failed", username=target)
             db.execute("INSERT OR REPLACE INTO fleet_access VALUES (?,?)", (target, json.dumps(record)))
+            db.execute("DELETE FROM rule_readers WHERE username=?", (target,))
+            db.executemany("INSERT INTO rule_readers VALUES (?,?)", [(target, n) for n in definitions])
             db.execute("INSERT INTO fleet_access_log(stamp,actor,username,previous,policy) VALUES (?,?,?,?,?)",
-                       (now, actor, target, json.dumps(previous), json.dumps(record)))
+                       (now, actor, target, json.dumps(before), json.dumps(after)))
             db.execute("DELETE FROM fleet_access_log WHERE revision <= (SELECT MAX(revision)-500 FROM fleet_access_log)")
             db.commit()
             self.records = {**self.records, target: record}
         server.emit("fleet_access_changed", actor=actor, username=target, suspended=record["suspended"],
-                    operator=record["operator"], integration=record["integration"], future=record["all"], networks=len(entries))
+                    operator=record["operator"], integration=record["integration"], future=record["all"],
+                    networks=len(entries), rule_grants=len(definitions))
         return address(lang, target) + "#access-saved"
 
 
@@ -351,6 +374,9 @@ def editor(lang, actor, records, user, names, base, log, admins, server, peer):
         return f'<label class="acl-row"><span>{esc(title)}</span><select name="{key}">{items}</select></label>'
 
     record = records.get(user, {})
+    grants = "".join(f'<label class="acl-check"><input type="checkbox" name="d{i}" value="1"'
+                     f'{" checked" if n in record.get("definitions", []) else ""}><span>{esc(n)}</span></label>'
+                     for i, n in enumerate(names))
     levels = record.get("probes", {})
     shared = record.get("all", "none")
 
@@ -461,9 +487,13 @@ def editor(lang, actor, records, user, names, base, log, admins, server, peer):
     <p>{t("Fleet checks the gateway’s connection source on every request after SSO. A VPN or another proxy may share one address across users. Verify the IP above before saving.",
           "Fleet verifica a ogni richiesta la provenienza vista dal gateway dopo SSO. Una VPN o un proxy possono condividere un solo IP tra più utenti. Controlla l’indirizzo qui sopra prima di salvare.")} {acceptance}</p></details>
     <h3>{t("Fleet roles","Ruoli Fleet")}</h3>
-    <p>{t("The general dashboard, including ban rules, is shared by admitted users. Probe permissions below apply to outbound data and the map.",
-          "La dashboard generale, incluse le regole di ban, è visibile agli utenti ammessi. I permessi per sonda riguardano Uscite e la mappa.")} {acceptance}</p>
+    <p>{t("Admitted users see rule summaries. Detailed definitions and outbound data have separate permissions.",
+          "Gli utenti ammessi vedono i riepiloghi. Definizioni complete e dati in uscita hanno permessi indipendenti.")} {acceptance}</p>
     <div class="acl-roles">{roles}</div>
+    <h3>{t("Read rule definitions", "Leggi definizioni delle regole")}</h3>
+    <p>{t("Select only the probes this person may inspect. Signed reports can include private application paths and event names. New probes start unchecked.",
+          "Seleziona solo le sonde che questa persona può esaminare. I rapporti firmati possono rivelare percorsi interni e nomi di eventi. Le nuove sonde restano escluse.")}</p>
+    <div class="acl-roles">{grants or t("No active probes", "Nessuna sonda attiva")}</div>
     <h3>{t("Map and outbound","Mappa e uscite")}</h3>
     <p>{help_text if server.desk else t("Outbound unavailable","Uscite non disponibili")}</p>
     <div class="acl-scope">{scope}<div>{rows}</div></div>

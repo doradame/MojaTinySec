@@ -83,6 +83,51 @@ class AccessTests(unittest.TestCase):
         approved = self.review(form)
         self.assertEqual(self.request(data=approved)[0], 303)
 
+    def test_definitions_have_independent_reviewed_grants_and_no_export(self):
+        from test_pq_rules import report, synthetic
+
+        import mojatinysec_rules as rules
+
+        obj = report(synthetic(2))
+        now = int(time.time())
+        with hub.database(self.path) as db:
+            obj.accept(rules.receive(db, "beta", obj.delta(now), now), now)
+            rules.receive(db, "beta", obj.delta(now), now)
+        url = "/?view=rules&probe=beta&rule=lab-0"
+        self.apply(self.form(username="reviewer", p1="read"))
+        self.assertNotIn("/internal/0", self.request(url, actor="reviewer")[1])
+        self.assertNotIn("/internal/0", self.request(url, actor="legacy")[1])
+        approved = self.review(self.form("reviewer", d1="1"))
+        self.assertEqual(self.request(data=dict(approved, d0="1"))[0], 403)
+        self.assertEqual(self.request(data=approved)[0], 303)
+        self.assertFalse(self.server.access.scope("reviewer"))
+        page = self.request(url, actor="reviewer")[1]
+        self.assertIn("/internal/0", page)
+        self.assertNotIn("/internal/1", page)
+        for view in (url + "&export=json", "/?view=rules&probe=beta", "/?view=rules&rule=lab-0"):
+            self.assertNotIn("/internal/", self.request(view, actor="reviewer")[1])
+        self.assertIn("1/1", self.request("/?view=rules&rule=lab-0", actor="reviewer")[1])
+        self.apply(self.form("reviewer"))
+        self.assertNotIn("/internal/0", self.request(url, actor="reviewer")[1])
+        self.apply(self.form("reviewer", d1="1"))
+        hub.revoke(self.path, "beta")
+        self.enroll("beta")
+        self.assertFalse(self.server.access.rule_scope("reviewer"))
+
+    def test_rules_without_egress_and_unreadable_catalog(self):
+        self.server.shutdown()
+        self.server.server_close()
+        with patch.dict(os.environ, FLEET_EGRESS="0"):
+            self.start()
+            self.assertIn("Leggi definizioni", self.request()[1])
+            self.apply(self.form("owner", d0="1"))
+            self.assertEqual(self.server.access.rule_scope("owner"), {"alpha"})
+            with patch("mojatinysec_rules.catalogue", side_effect=PermissionError()):
+                status, page = self.request("/?view=rules&lang=it&probe=alpha")
+            self.assertEqual(status, 200)
+            self.assertIn("Catalogo non disponibile", page)
+            self.assertIn("Regole di ban", page)
+
     def test_only_access_admin_and_confirmation_bound_to_exact_grants(self):
         self.assertEqual(self.request(actor="legacy")[0], 404)
         self.assertNotIn("view=access", self.request("/", actor="legacy")[1])

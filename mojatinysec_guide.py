@@ -142,6 +142,21 @@ def guide(view, t, views, link):
     <p>{start}</p><p>{detail}</p><div class="guide-links">{links}</div></div></details>"""
 
 
+def channel_status(data, name, now, t):
+    if "channels" not in data:
+        return ""
+    if name not in data["channels"]:
+        return "<small>" + t("Standard HTTPS", "HTTPS standard") + "</small>"
+    verified, sharing = data["channels"][name]
+    if not verified:
+        return "<small>" + pill(t("Awaiting signed sync", "In attesa di firma"), "warn") + "</small>"
+    label = t("Last verified request", "Ultima richiesta verificata")
+    state = "ok" if fresh(verified, now, ONLINE_AGE) else "warn"
+    details = {0: t("Summary only", "Solo riepilogo"), 1: t("Details enabled", "Dettagli abilitati"),
+               None: t("Sharing unknown", "Condivisione ignota")}[sharing]
+    return f'<small>{pill("ML-DSA-65", state)} · {details}<br>{label} · {clock(verified)} UTC</small>'
+
+
 def rule_view(data, now, t, link):
     selected, wanted = data["filters"]["probe"], data["filters"]["rule"]
     title = t("Ban rules", "Regole di ban")
@@ -155,17 +170,18 @@ def rule_view(data, now, t, link):
         state = (pill(t("Last report", "Ultimo rapporto"), "ok") if current else
                  pill(t("Stale or missing", "Dati scaduti o assenti"), "warn"))
         stamp = clock(row["seen"])
+        channel = channel_status(data, name, now, t)
         if not selected:
             counts = (t("No inventory", "Inventario assente") if not inv else
                       f'{inv["local_rule_count"]} {t("local", "locali")} · {inv["vote_rule_count"]} {t("vote rules", "regole di voto")}')
             mode = esc(inv["policy_mode"]) if inv else "—"
             parts.append(f"""<a class="rule-pick" href="{link(view='rules', probe=name, rule='', ip='')}">
-                <strong>{esc(name)}</strong>{state}<span>{counts}</span><small>{mode} · {stamp} UTC</small>
+                <strong>{esc(name)}</strong>{state}<span>{counts}</span><small>{mode} · {stamp} UTC</small>{channel}
                 <span class="term">{t("Inspect rules", "Esamina regole")} →</span></a>""")
             continue
         out = f"""<section class="book"><div class="bar"><h2>{esc(name)} · {title}</h2>
         <a class="term" href="{link(view='rules', probe='', rule='', ip='')}">{t("All probes", "Tutte le sonde")} →</a></div>
-        <p>{state} · {stamp} UTC</p>"""
+        <p>{state} · {stamp} UTC</p>{channel}"""
         if not inv:
             return out + "<p>" + t("No monitoring inventory. Check the probe version and next sync.",
                                      "Inventario assente. Controlla la versione della sonda e il prossimo contatto.") + "</p></section>"
@@ -231,6 +247,9 @@ def rule_view(data, now, t, link):
             <small>{vote}</small></summary>"""
             if details:
                 out += conditions(details, inv, t, bool(details["direct"] and local == "enforce" and book["port_count"]), voting)
+            if name in data.get("rule_scope", ()) and name in data.get("rule_reports", {}) and not wanted:
+                out += f'<a class="term" href="{link(view="rules", probe=name, rule=key, ip="")}">' + t(
+                    "Compare definition", "Confronta definizione") + " →</a> · "
             out += f'<a class="term" href="{link(view="events", probe=name, rule=key, ip="")}">{t("Investigate events", "Indaga sugli eventi")} →</a></details>'
         missing = inv["local_rule_count"] - len(inv["local_rules"])
         if missing:

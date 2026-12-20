@@ -266,6 +266,7 @@ class Rule:
     window: int
     duration: int
     distinct_paths: bool = False
+    log_first: bool = False
 
 
 @dataclass(frozen=True)
@@ -393,7 +394,7 @@ class Config:
             raise ValueError("a rotation fallback file cannot also be a configured log source")
         self.rules = []
         for item in items(config.get("rules", [])):
-            rule = settings(item, "name sources paths prefixes methods statuses event hits window_seconds ban_seconds distinct_paths")
+            rule = settings(item, "name sources paths prefixes methods statuses event hits window_seconds ban_seconds distinct_paths log_first")
             name = strings([rule["name"]], IDENTIFIER)[0]
             sources = strings(rule.get("sources", []), IDENTIFIER)
             if set(sources) - names:
@@ -409,6 +410,9 @@ class Config:
                 raise ValueError(f"rule {name} needs paths, prefixes, statuses or event")
             hits = integer(rule.get("hits", 1), 1, 100)
             distinct_paths = rule.get("distinct_paths", False)
+            log_first = rule.get("log_first", False)
+            if type(log_first) is not bool or log_first and hits < 2:
+                raise ValueError(f"log_first requires a boolean and a multi-hit rule in {name}")
             paths = tuple(map(normalized_path, paths))
             if type(distinct_paths) is not bool:
                 raise ValueError(f"distinct_paths must be boolean in rule {name}")
@@ -418,7 +422,7 @@ class Config:
                                    tuple(map(normalized_path, prefixes)), methods, statuses, event,
                                    hits,
                                    integer(rule.get("window_seconds", 60), 1, 3600),
-                                   integer(rule.get("ban_seconds", 900), 1, 604800), distinct_paths))
+                                   integer(rule.get("ban_seconds", 900), 1, 604800), distinct_paths, log_first))
         if len({rule.name for rule in self.rules}) != len(self.rules):
             raise ValueError("rule names must be unique")
         self.geo_policy = GeoPolicy.parse(config.get("geo", {}))
@@ -1750,6 +1754,12 @@ class Policy:
         self.allow = config.allow
         self.history = OrderedDict()
         self.saturated = 0
+        self.first_matches = Counter()
+
+    def flush_signals(self, audit):
+        for (source, rule), count in self.first_matches.items():
+            audit.emit("rule_first_match", 6, source=source, rule=rule, count=count)
+        self.first_matches.clear()
 
     def allowed(self, ip):
         if ip.is_unspecified or ip.is_multicast or ip.is_loopback or ip.is_link_local:
@@ -1784,6 +1794,8 @@ class Policy:
             stamps = self.history.setdefault(key, {} if rule.distinct_paths else [])
             self.history.move_to_end(key)
             if rule.distinct_paths:
+                if rule.log_first and (not stamps or max(stamps.values()) <= event.stamp - rule.window):
+                    self.first_matches[(source.name, rule.name)] += 1
                 if self.count_distinct_paths(rule, stamps, event):
                     del self.history[key]
                     return rule
@@ -1793,6 +1805,8 @@ class Policy:
             if event.stamp <= cutoff:
                 continue
             del stamps[:bisect_right(stamps, cutoff)]
+            if rule.log_first and not stamps:
+                self.first_matches[(source.name, rule.name)] += 1
             insort(stamps, event.stamp)
             if len(stamps) >= rule.hits:
                 del self.history[key]
@@ -2794,9 +2808,9 @@ class Trial:
 
 def checked_credentials(config):
     url, secret = probe_module().credentials(config.fleet_credentials)
-    if config.fleet_signed_idle_seconds > common.SYNC_INTERVAL and not hasattr(secret, "exchange"):
+    if config.fleet_signed_idle_seconds > common.SYNC_INTERVAL and not probe_module().is_signed(secret):
         raise ValueError("fleet.signed_idle_seconds above 5 requires signed Fleet credentials")
-    if config.fleet_report_rules and not hasattr(secret, "exchange"):
+    if config.fleet_report_rules and not probe_module().is_signed(secret):
         raise ValueError("fleet.report_rules requires a signed PQ profile in the Fleet credentials file")
     return url, secret
 
@@ -3722,6 +3736,7 @@ class Runtime:
                     self.check_firewall()
                     firewall_at = start + FIREWALL_CHECK
                 if start >= refresh_at:
+                    self.policy.flush_signals(self.audit)
                     self.refresh()
                     for (source, event), count in self.counts.items():
                         self.audit.emit(event, 4, source=source, count=count)
@@ -4100,6 +4115,7 @@ class RemoteRuntime(Runtime):
                     policy_at = start + 1
                     self.poll_policy()
                 if start >= refresh_at:
+                    self.policy.flush_signals(self.audit)
                     self.refresh()
                     for (source, event), count in self.counts.items():
                         self.audit.emit(event, 4, source=source, count=count)

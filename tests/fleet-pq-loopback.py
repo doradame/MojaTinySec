@@ -53,6 +53,7 @@ def run(root):
     persist_config off
 }}
 {url} {{
+    bind 127.0.0.1
     tls {ca} {key}
     @probe {{
         method POST

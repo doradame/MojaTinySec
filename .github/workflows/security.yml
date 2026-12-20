@@ -2,7 +2,7 @@ name: Security checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, rc/0.3.0]
   pull_request:
 
 permissions:
@@ -144,6 +144,20 @@ jobs:
           for service in coordinator gateway authelia invitations; do
             docker save "$COMPOSE_PROJECT_NAME-$service" -o "artifacts/$service.tar"
           done
+      - name: Exercise signed sync with the deployed Caddy and coordinator in an offline namespace
+        run: |
+          docker build --pull=false -t mts-channel-test - <<EOF
+          FROM $COMPOSE_PROJECT_NAME-gateway AS edge
+          FROM $COMPOSE_PROJECT_NAME-coordinator
+          USER root
+          RUN apt-get update && apt-get install -y --no-install-recommends curl openssl
+          COPY --from=edge /usr/bin/caddy /usr/local/bin/caddy
+          ENV PYTHONPATH=/opt/mojatinysec LAB_CADDY=/usr/local/bin/caddy HOME=/tmp
+          USER 10001:10001
+          ENTRYPOINT ["python3", "/tmp/fleet-pq-loopback.py"]
+          EOF
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/tests/fleet-pq-loopback.py,target=/tmp/fleet-pq-loopback.py,readonly" mts-channel-test
       - name: Generate SBOMs and scan for fixable high and critical vulnerabilities
         run: |
           for service in coordinator gateway authelia invitations; do

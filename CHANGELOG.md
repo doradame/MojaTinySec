@@ -5,6 +5,9 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## Unreleased
 
 ### Fixed
+- Keep the native rule catalog readable by the coordinator while preserving private installation receipts. Show the summary if the catalog is unavailable.
+- Separate permission to read detailed rules from outbound access. Load paths only for the selected probe and rule.
+- Keep signed heartbeats running when optional service or Pulse samples expire. Reuse acknowledged summaries even with detailed reporting disabled.
 - Ensure the firewall smoke test waits for the current daemon before checking per-port behavior after a policy change.
 - Restore the branded Authelia frontend build and make the local invitation test deterministic when the server rejects an origin before reading the form.
 - Allow a revoked name to enroll with a new credential. Bind manual peer rules and previews to enrollment and repair missing firewall tables on sync.
@@ -18,8 +21,8 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
-- [Experimental signed rule inventory](docs/rule-inventory.md) adds opt-in hybrid TLS and ML-DSA-65 application signatures. Authorized readers can compare full definitions below the existing Ban rules summaries. Detailed reporting stays off by default.
-- New starter policies cover backup artifacts, deployment configuration and developer credential files in observe mode. The Git example now requires three matching events in one minute and sets a 15-minute ban. Existing policies are unchanged.
+- [Experimental signed rule inventory](docs/rule-inventory.md) adds opt-in hybrid TLS and ML-DSA-65 application signatures. Authorized readers can compare definitions on demand. Fleet shows the last verified request and sharing state separately. The local utility supports fingerprint checks and planned probe key rotation. Detailed reporting stays off by default.
+- New starter policies cover backup artifacts, deployment configuration and developer credential files in observe mode. The Git example logs aggregate first matches and now requires three matching events in one minute and sets a 15-minute ban. Existing policies are unchanged.
 
 - Fleet Guard can [invite a user by email](docs/fleet-invitations.md) through an optional isolated SSO service. A saved language selects English or Italian for the invitation, activation and initial dashboard view. Resending or revoking invalidates the previous link.
 

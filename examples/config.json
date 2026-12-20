@@ -9,6 +9,7 @@
   "rules": [
     {
       "name": "git-config-probe",
+      "log_first": true,
       "paths": ["/.git/config"],
       "statuses": [400, 403, 404],
       "hits": 3,
