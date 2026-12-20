@@ -5,6 +5,8 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## Unreleased
 
 ### Fixed
+- Ensure the firewall smoke test waits for the current daemon before checking per-port behavior after a policy change.
+- Restore the branded Authelia frontend build and make the local invitation test deterministic when the server rejects an origin before reading the form.
 - Allow a revoked name to enroll with a new credential. Bind manual peer rules and previews to enrollment and repair missing firewall tables on sync.
 - Suppress uncertain process names and distinguish quiet, missing and incomplete traffic samples. Refresh the authorized dashboard scope after access changes.
 - Retain isolated Egress receipts across worker restarts. Reject unsafe optional BPF objects while continuing standard observation with partial coverage.
@@ -16,6 +18,8 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 - Show IPv4, IPv6 and Docker coverage separately in Fleet, including historical data and summary limits.
 
 ### Added
+- [Experimental signed rule inventory](docs/rule-inventory.md) adds opt-in hybrid TLS and ML-DSA-65 application signatures. Authorized readers can compare full definitions below the existing Ban rules summaries. Detailed reporting stays off by default.
+- New starter policies cover backup artifacts, deployment configuration and developer credential files in observe mode. The Git example now requires three matching events in one minute and sets a 15-minute ban. Existing policies are unchanged.
 
 - Fleet Guard can [invite a user by email](docs/fleet-invitations.md) through an optional isolated SSO service. A saved language selects English or Italian for the invitation, activation and initial dashboard view. Resending or revoking invalidates the previous link.
 

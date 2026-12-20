@@ -21,6 +21,8 @@ mojatinysec -c ./examples/config.json check
 | `refresh_limits` | Omitted | Optional change budgets for managed feed updates and live reloads. |
 | `rules` | `[]` | Match access-log events and issue temporary bans. |
 | `graylog` | Omitted | Forward audit events to Graylog via GELF UDP or TLS. |
+| `fleet.signed_idle_seconds` | `5` | Allow a quiet signed sync to wait 5, 10 or 15 seconds. Higher values delay remote updates. See the [pilot tradeoffs](rule-inventory.md). |
+| `fleet.report_rules` | `false` | Send effective rule definitions, including local-only rules, through the [signed inventory pilot](rule-inventory.md). |
 | `fleet.report_services` | `false` | Share a separately collected [VPS service inventory and TLS results](fleet.md#vps-services-and-tls) with the coordinator. |
 | `fleet.watchdog_snapshot` | Omitted | Publish a bounded local exposure summary after Fleet capability negotiation. |
 | `watchdog_response` | Omitted | Approve exact optional ingress responses and protect local management ports. See the [Watchdog configuration](watchdog.md#preview-a-response-policy). |

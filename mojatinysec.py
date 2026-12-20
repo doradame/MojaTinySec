@@ -439,7 +439,7 @@ class Config:
         self.min_score = integer(rep.get("min_score", 95), 0, 100)
         self.graylog = graylog_settings(config.get("graylog", {}))
         options = settings(config.get("fleet", {}), "credentials mode rules reportedip http_guards limits quorum_proof "
-                           "report_local_bans watchdog_snapshot report_services report_egress")
+                           "report_local_bans watchdog_snapshot report_services report_egress report_rules signed_idle_seconds")
         if options:
             require_profile("probe")
         self.fleet_credentials = absolute(options["credentials"]) if options else None
@@ -449,6 +449,13 @@ class Config:
         if type(self.fleet_report_local_bans) is not bool:
             raise ValueError("fleet.report_local_bans must be boolean")
         self.fleet_reportedip = options.get("reportedip", False)
+        self.fleet_signed_idle_seconds = integer(options.get("signed_idle_seconds", common.SYNC_INTERVAL),
+                                                 common.SYNC_INTERVAL, 15)
+        if self.fleet_signed_idle_seconds % common.SYNC_INTERVAL:
+            raise ValueError("fleet.signed_idle_seconds must be 5, 10 or 15")
+        self.fleet_report_rules = options.get("report_rules", False)
+        if type(self.fleet_report_rules) is not bool:
+            raise ValueError("fleet.report_rules must be boolean")
         self.fleet_report_services = options.get("report_services", False)
         self.fleet_report_egress = options.get("report_egress", False)
         if type(self.fleet_report_egress) is not bool:
@@ -458,6 +465,10 @@ class Config:
         self.fleet_watchdog_snapshot = absolute(options["watchdog_snapshot"]) if "watchdog_snapshot" in options else None
         limits = settings(options.get("limits", {}), " ".join(common.LIMITS))
         self.fleet_limits = {name: integer(value, *common.LIMITS[name][1:]) for name, value in limits.items()}
+        if self.fleet_report_rules:
+            from mojatinysec_rules import definitions
+
+            definitions(self, False)
         self.fleet_quorum = (settings(options["quorum_proof"], "realm signer trusted_keys minimum_votes max_vote_age")
                              if "quorum_proof" in options else None)
         self.fleet_http_guards = tuple(map(absolute, strings(options.get("http_guards", []))))
@@ -2781,6 +2792,15 @@ class Trial:
     fleet_scope: str | None = None
 
 
+def checked_credentials(config):
+    url, secret = probe_module().credentials(config.fleet_credentials)
+    if config.fleet_signed_idle_seconds > common.SYNC_INTERVAL and not hasattr(secret, "exchange"):
+        raise ValueError("fleet.signed_idle_seconds above 5 requires signed Fleet credentials")
+    if config.fleet_report_rules and not hasattr(secret, "exchange"):
+        raise ValueError("fleet.report_rules requires a signed PQ profile in the Fleet credentials file")
+    return url, secret
+
+
 def fleet_inventory(config, trial=False):
     sources = [{"name": source.name, "format": source.format, "ingress": source.ingress}
                for source in sorted(config.sources, key=lambda source: source.name)]
@@ -2789,11 +2809,16 @@ def fleet_inventory(config, trial=False):
     rules = sorted(rule.name for rule in config.rules if rule.name in config.fleet_rules and direct
                    and (not rule.sources or direct.intersection(rule.sources)))
     limit = common.MAX_INVENTORY
-    return {"policy_mode": config.mode, "trial": bool(trial), "source_count": len(sources), "sources": sources[:limit],
+    summary = {"policy_mode": config.mode, "trial": bool(trial), "source_count": len(sources), "sources": sources[:limit],
             "local_rule_count": len(local_rules), "local_rules": local_rules[:limit],
             "rulebook": probe_module().rulebook(config, local_rules[:limit], sources, trial),
             "vote_rule_count": len(rules), "vote_rules": rules[:limit], "reportedip": config.fleet_reportedip,
             "http_guard_sources": len(config.fleet_http_guards)}
+    if config.fleet_report_rules:
+        from mojatinysec_rules import Inventory
+
+        return Inventory(summary, config, trial)
+    return summary
 
 
 class Runtime:
@@ -3010,7 +3035,7 @@ class Runtime:
         if not self.config.fleet_credentials:
             return
         try:
-            url, secret = probe_module().credentials(self.config.fleet_credentials)
+            url, secret = checked_credentials(self.config)
         except (OSError, ValueError) as error:
             self.audit.emit("fleet_credentials_unavailable", 3, detail=error_text(error))
             return
@@ -3038,6 +3063,7 @@ class Runtime:
                                        watchdog_snapshot=self.config.fleet_watchdog_snapshot,
                                        report_services=self.config.fleet_report_services and not self.trial,
                                        report_egress=self.config.fleet_report_egress and not self.trial,
+                                       signed_idle_seconds=self.config.fleet_signed_idle_seconds,
                                        watchdog_actions=self.watchdog_grant_enabled())
         self.fleet_probe.set_vote_policy(bool(self.trial), self.config.fleet_rules)
         self.fleet_probe.start()
@@ -3213,6 +3239,7 @@ class Runtime:
             self.fleet_probe.http_guards = config.fleet_http_guards
             self.fleet_probe.watchdog_snapshot = config.fleet_watchdog_snapshot
             self.fleet_probe.report_services = config.fleet_report_services and not self.trial
+            self.fleet_probe.signed_idle_seconds = config.fleet_signed_idle_seconds
             self.fleet_probe.report_egress = config.fleet_report_egress and not self.trial
             self.fleet_probe.watchdog_actions = self.watchdog_grant_enabled()
             self.fleet_probe.inventory = fleet_inventory(config, self.trial)
@@ -4405,7 +4432,7 @@ def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
             audit.emit("feed_permissions_unverified", 4, path=str(path), detail=error_text(error))
     if inspect_sources and config.fleet_credentials:
         try:
-            probe_module().credentials(config.fleet_credentials)
+            checked_credentials(config)
             if config.fleet_quorum is not None:
                 probe_module().QuorumProof(config.fleet_quorum)
         except (OSError, ValueError) as error:
@@ -5132,16 +5159,23 @@ def fleet_join(config_path, args):
             node = json.loads(common.read_secret(node_path))
         except FileNotFoundError:
             node = {"url": url, "token": secrets.token_urlsafe(32), "pending": bind}
+            if getattr(args, "pq", None):
+                node["pq"] = str(args.pq)
             atomic_json(node_path, node)
         if not isinstance(node, dict) or node.get("pending") != bind or node.get("url") != url:
             raise ValueError("existing Fleet Guard credentials belong to a different enrollment")
         secret = probe_module().token(node["token"])
-        joined = probe_module().request(url, "/v1/join", {"invite": invitation, "token": secret})
+        if node.get("pq") != (str(args.pq) if getattr(args, "pq", None) else None):
+            raise ValueError("the PQ profile must match the pending enrollment")
+        request = probe_module().request
+        payload = {"invite": invitation, "token": secret}
+        joined = (request(url, "/v1/join", payload, probe_module().credential(invitation, node))
+                  if "pq" in node else request(url, "/v1/join", payload))
         label = probe_module().name(joined["probe"])
         if Config(config_path).raw != config.raw:
             raise ValueError("the policy changed during enrollment; use the same invitation to retry")
         atomic_json(config_path, proposed, mode=0o640)
-        atomic_json(node_path, {"url": url, "token": secret})
+        atomic_json(node_path, {k: node[k] for k in ("url", "token", "pq") if k in node})
     print(f"Joined Fleet Guard as {label} in observation mode. Run doctor and restart MojaTinySec.")
     return 0
 
@@ -5344,6 +5378,7 @@ def fleet_arguments(commands):
     join.add_argument("--rule", action="append", default=[], help="name an existing rule allowed to produce fleet signals")
     join.add_argument("--reportedip", action="store_true", help="consume the coordinator's public ReportedIP snapshot")
     join.add_argument("--invite-file", type=absolute, help="read the invitation from a private file")
+    join.add_argument("--pq", type=absolute, help="require hybrid TLS and pinned ML-DSA-65 for enrollment and sync")
     join.add_argument("--coordinator", help="check the invitation against this HTTPS origin before joining")
     if common.PROFILE != "coordinator":
         actions.add_parser("serve", help="requires --profile coordinator")
@@ -6052,7 +6087,7 @@ def main():
         else:
             data = Data(config)
             if config.fleet_credentials and args.command == "check":
-                probe_module().credentials(config.fleet_credentials)
+                checked_credentials(config)
                 if config.fleet_quorum is not None:
                     probe_module().QuorumProof(config.fleet_quorum)
             if args.command == "ruleset":

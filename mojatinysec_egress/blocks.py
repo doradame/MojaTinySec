@@ -317,6 +317,9 @@ def update(core, state, config):
     try:
         reply = request(url, "/v1/sync", {"peer_blocks": wire.digest(previous) if confirmed else ""}, secret)
     except (OSError, RequestRejected) as exc:
+        # In signed mode only a fresh verified response can reinstall a missing table.
+        if hasattr(secret, "exchange"):
+            raise
         # A transport outage or server failure is different from denied access.
         if (unexpired and observed is None and (isinstance(exc, OSError) or exc.status >= 500)
                 and len(unexpired) <= LIMIT):

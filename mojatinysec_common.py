@@ -32,6 +32,7 @@ def build_version():
     modules = ["common", "engine", "files", "http", "watchdog", "response", "pulse", "services"]
     if PROFILE != "standalone":
         modules.append("fleet")
+        modules.extend(m for m in ("pq", "rules") if (ROOT / f"mojatinysec_{m}.py").is_file())
     if PROFILE == "coordinator":
         modules.extend(("coordinator", "console", "inspector", "shadow", "mcp", "integrations", "ipinfo", "access", "guide", "invites"))
     build = hashlib.sha256()

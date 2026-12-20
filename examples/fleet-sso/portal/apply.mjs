@@ -53,6 +53,6 @@ appendFileSync("src/index.css", "\n" + readFileSync(asset("fleet.css"), "utf8"))
 // Both languages describe the same opt-in lifetime set in authelia.yml.
 const firstFactor = "src/views/LoginPortal/FirstFactor/FirstFactorForm.tsx";
 edit(firstFactor, "const { t: translate } = useTranslation();",
-    "// Fleet Guard session duration.\n    const { t: translate, i18n } = useTranslation();");
+    "// Fleet Guard session duration.\n    const { i18n, t: translate } = useTranslation();");
 edit(firstFactor, '{translate("Remember me")}',
-    '{i18n.language.startsWith("it") ? "Ricordami per 30 giorni" : "Remember me for 30 days"}');
+    '{i18n.language.startsWith("it")\n                                        ? "Ricordami per 30 giorni"\n                                        : "Remember me for 30 days"}');

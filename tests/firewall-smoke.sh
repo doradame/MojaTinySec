@@ -142,6 +142,13 @@ cat > "$scratch/config.json" <<CONFIG
 }
 CONFIG
 
+start_daemon() {
+    # Truncate synchronously. A previous run's startup marker must never satisfy wait_event.
+    : > "$scratch/audit"
+    python3 mojatinysec.py -c "$1" run >> "$scratch/audit" &
+    daemon=$!
+}
+
 wait_event() {
     attempts=0
     until grep -Eq "$1" "$scratch/audit"; do
@@ -178,8 +185,7 @@ done
 request --interface 2001:db8::5 'http://[2001:db8::1]:18082/probe'
 
 python3 mojatinysec.py -c "$scratch/config.json" doctor
-python3 mojatinysec.py -c "$scratch/config.json" run > "$scratch/audit" &
-daemon=$!
+start_daemon "$scratch/config.json"
 wait_event '"event": "started"'
 python3 - "$scratch/config.json" <<'PY'
 import sys
@@ -256,8 +262,7 @@ print("PASS: stopped verifier reported separately from retained firewall rules")
 sed 's/"mode": "deny", "countries": \["FR"\]/"mode": "allow", "countries": ["IT"]/' \
     "$scratch/config.json" > "$scratch/allow.json"
 python3 mojatinysec.py -c "$scratch/allow.json" doctor
-python3 mojatinysec.py -c "$scratch/allow.json" run > "$scratch/audit" &
-daemon=$!
+start_daemon "$scratch/allow.json"
 wait_event '"event": "started"'
 request --interface 192.0.2.2 http://192.0.2.1:18081/probe
 request --interface 2001:db8::2 'http://[2001:db8::1]:18082/probe'
@@ -274,8 +279,7 @@ cat > "$scratch/lock.json" <<'CONFIG'
 {"mode":"enforce","scope":{"interfaces":["edge"],"tcp":[18081],"destinations":["192.0.2.1","2001:db8::1"]},"publish_lock":{"enabled":true}}
 CONFIG
 python3 mojatinysec.py -c "$scratch/lock.json" doctor
-python3 mojatinysec.py -c "$scratch/lock.json" run > "$scratch/audit" &
-daemon=$!
+start_daemon "$scratch/lock.json"
 wait_event '"event": "started"'
 
 nft -f - <<'RULES'
@@ -333,8 +337,7 @@ cat > "$scratch/ports.json" <<CONFIG
 }
 CONFIG
 python3 mojatinysec.py -c "$scratch/ports.json" doctor
-python3 mojatinysec.py -c "$scratch/ports.json" run > "$scratch/audit" &
-daemon=$!
+start_daemon "$scratch/ports.json"
 wait_event '"event": "started"'
 request --interface 192.0.2.2 http://192.0.2.1:18080/probe
 request --interface 192.0.2.4 http://192.0.2.1:18080/probe
@@ -356,7 +359,7 @@ report = json.load(sys.stdin)
 assert any(counter.get("port_policy") == "mail" and counter["action"] == "drop" and counter["packets"]
            for counter in report["counters"]), report
 '
-printf '{"ts":%s,"ip":"192.0.2.2","peer_ip":"192.0.2.2","path":"/port-policy-test","status":200}\n' +    "$(date +%s)" >> "$scratch/access.jsonl"
+printf '{"ts":%s,"ip":"192.0.2.2","peer_ip":"192.0.2.2","path":"/port-policy-test","status":200}\n' "$(date +%s)" >> "$scratch/access.jsonl"
 wait_event '"event": "ban"'
 must_block --interface 192.0.2.2 http://192.0.2.1:18081/probe
 request --interface 192.0.2.2 http://192.0.2.1:18080/probe
@@ -364,8 +367,7 @@ request --interface 192.0.2.2 http://192.0.2.1:18080/probe
 kill "$daemon"
 wait "$daemon"
 daemon=
-python3 mojatinysec.py -c "$scratch/unlocked.json" run > "$scratch/audit" &
-daemon=$!
+start_daemon "$scratch/unlocked.json"
 wait_event '"event": "started"'
 request --interface 192.0.2.5 http://192.0.2.1:18080/probe
 if nft list set inet mojatinysec geo_p1_4 >/dev/null 2>&1; then

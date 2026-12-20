@@ -90,7 +90,9 @@ def probe(work, enabled):
                         writer.write(line * (rate // 20))
                     time.sleep(max(0, start + (step + 1) / 20 - time.monotonic()))
                 if rate:
-                    writer.write(line.replace(b"/index.html", b"/.git/config").replace(b'"status": 200', b'"status": 404'))
+                    threshold = next(r.get("hits", 1) for r in config["rules"] if r["name"] == "git-config-probe")
+                    marker = line.replace(b"/index.html", b"/.git/config").replace(b'"status": 200', b'"status": 404')
+                    writer.write(marker * threshold)
                     wait_for("git-config-probe")
             result["load_pct" if rate else "idle_pct"] = 100 * (ticks() - before) / (time.monotonic() - start)
         status = Path(f"/proc/{task.pid}/status").read_text().splitlines()

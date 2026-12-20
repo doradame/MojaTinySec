@@ -85,6 +85,8 @@ The coordinator stores up to 8,192 events for seven days and displays the newest
 
 ## Versions and monitoring inventory
 
+The experimental [signed rule inventory](rule-inventory.md) adds access-controlled definitions below the **Ban rules** summaries. With hybrid TLS, ML-DSA-65 signatures and explicit reporting enabled, the probe sends changes to the effective definitions. The signed manager advertises `rule-delta-v2` in place of `ban-rules-v1`. It includes summary support and keeps the existing traffic features within the 16-entry capability limit. Legacy peers continue to negotiate summaries independently.
+
 The build suffix reflects the modules installed for that role. A probe and a coordinator from the same commit can have different suffixes. Compare negotiated capabilities before enabling a feature. The dashboard identifies the running coordinator and each reporting probe by MojaTinySec version and build fingerprint. Use `mojatinysec --version` on a host to identify the installed executable. The build suffix comes from the packaged Python files and changes when their contents change. Fleet protocol versions identify the wire format independently of the software build.
 
 Open **Monitoring** on a probe to see the capabilities shared with the coordinator, the active log policy mode, log source names and ingress types, configured local rules, eligible fleet vote rules, and the settings for ReportedIP and HTTP guard reporting. The inventory reflects the probe's configuration. File access and live firewall state can be checked locally with `doctor` and `status`. Each displayed inventory list contains up to 24 entries, with the full totals shown. Absolute log paths and credentials stay on the probe.

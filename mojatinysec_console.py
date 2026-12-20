@@ -126,6 +126,7 @@ IT = {
     "pending": "In attesa", "deadline_elapsed": "Tempo scaduto", "rejected": "Rifiutato", "direct": "diretto",
     "proxied": "tramite proxy", "Fleet quarantines": "Quarantene Fleet", "Rule votes": "Voti delle regole",
     "ReportedIP snapshots": "Istantanee ReportedIP", "Local ban history": "Storico blocchi locali",
+    "Signed rule inventory": "Inventario regole firmato",
     "Exposure watchdog": "Controllo esposizione", "Pulse resource monitoring support": "Monitoraggio Pulse",
     "Signed watchdog response support": "Interventi firmati Watchdog", "HTTP guard reports": "Protezioni HTTP",
     "VPS services and TLS": "Servizi VPS e TLS", "Monitoring inventory": "Inventario monitoraggio", "Signal acknowledgments": "Conferme delle segnalazioni",
@@ -173,6 +174,115 @@ def pill(text, color=""):
 
 def fresh(stamp, now, ttl):
     return -30 <= now - stamp <= ttl
+
+
+def rule_panel(data, t, link, label):
+    from mojatinysec_rules import catalogue
+
+    catalog = catalogue()
+    reports = data.get("rule_reports", {})
+    rows = [r for r in data["probes"] if not r["revoked"] and r["name"] in data["rule_scope"]]
+    selected = data["filters"]["rule"]
+    ready = 0
+    status = []
+    grouped = {key: [] for key in catalog}
+    for node in rows:
+        probe = node["name"]
+        state, stamp, doc = reports.get(probe, ("unreported", None, None))
+        info = (node.get("info") or {}).get("inventory", {})
+        if doc is None:
+            hint = {"pending": t("Receiving changes", "Modifiche in arrivo"),
+                    "stale": t("Report expired", "Rapporto scaduto"),
+                    "invalid": t("Invalid snapshot", "Rapporto non valido")}.get(
+                state, t("Details unavailable", "Dettagli non disponibili"))
+            count = info.get("local_rule_count", "—")
+            hint += f' · {esc(count)} ' + t("reported", "dichiarate")
+        else:
+            ready += 1
+            hint = f'ML-DSA-65 · {len(doc["@"]["order"])} ' + t("rules", "regole")
+            hint += f' · {label(doc["@"]["mode"])}'
+            if doc["@"]["trial"]:
+                hint += " · " + t("Trial", "Prova")
+            for number, key in enumerate(doc["@"]["order"], 1):
+                grouped.setdefault(key, []).append((node, doc["@"], doc[key], number))
+        if stamp:
+            hint += f'<small>{clock(stamp)} UTC</small>'
+        status.append(f'<a href="{link(view="rules", probe=probe, ip="")}"><b>{esc(probe)}</b><small>{hint}</small></a>')
+    title = t("Rule inventory", "Inventario regole")
+    intro = t("Coverage counts only complete, current signed reports. Compare each definition with this manager’s catalog.",
+              "La copertura conta solo i rapporti firmati, completi e recenti. Il confronto usa il catalogo di questo manager.")
+    body = [f'<section class=rule-head><div class=bar><h2>{title}</h2>'
+            + pill(f'{ready}/{len(rows)} '+t("verified probes", "sonde verificate"), "ok" if ready == len(rows) and rows else "warn")
+            + f'</div><p>{intro}</p><div class=rule-status>{"".join(status)}</div></section>']
+    labels = {"hits": t("Hits", "Soglia"), "window_seconds": t("Window (s)", "Finestra (s)"),
+              "ban_seconds": t("Ban (s)", "Blocco (s)"), "statuses": "HTTP", "event": t("Event", "Evento"),
+              "paths": t("Exact paths", "Percorsi esatti"), "prefixes": t("Prefixes", "Prefissi"),
+              "methods": t("Methods", "Metodi"), "distinct_paths": t("Distinct paths", "Percorsi distinti")}
+
+    def value(v):
+        if type(v) is bool:
+            return t("Yes", "Sì") if v else "No"
+        if isinstance(v, list):
+            return " · ".join(esc(x) for x in v) or "—"
+        return esc(v) if v is not None else "—"
+
+    def definition(item, standard):
+        lines = []
+        for field, caption in labels.items():
+            val = value(item[field])
+            if standard and item[field] != standard[field]:
+                val = f'<span class=danger>{value(standard[field])} → {val}</span>'
+            lines.append(f'<div><dt>{caption}</dt><dd>{val}</dd></div>')
+        return '<dl class=rule-def>' + "".join(lines) + "</dl>"
+
+    descriptions = {
+        "git-config-probe": t("Repeated requests for Git configuration", "Richieste ripetute della configurazione Git"),
+        "login-failures": t("Failed sign-ins on the configured route", "Accessi falliti sul percorso configurato"),
+        "backup-artifact-survey": t("Backups and database exports", "Backup ed esportazioni di database"),
+        "deployment-config-survey": t("Deployment configuration", "Configurazioni di distribuzione"),
+        "developer-credentials-survey": t("Developer credential files", "File di credenziali degli strumenti di sviluppo"),
+        "secret-file-survey": t("Environment files", "File delle variabili di ambiente"),
+        "repository-metadata-survey": t("Repository metadata", "Metadati dei repository"),
+        "database-ui-survey": t("Database administration panels", "Pannelli di amministrazione database"),
+        "wordpress-survey": t("WordPress endpoints", "Percorsi di WordPress"),
+        "management-endpoint-survey": t("Administrative diagnostics", "Diagnostica amministrativa"),
+    }
+    for key, entries in grouped.items():
+        if selected and selected != key:
+            continue
+        starter, standard = catalog.get(key, (False, None))
+        origin = (t("Starter", "Di serie") if starter else t("Optional", "Opzionale")) if standard else t("Custom", "Locale")
+        summary = f'<span>{esc(key)}</span> {pill(origin)} · {len(entries)}/{ready}' if ready else f'{esc(key)} {pill(origin)}'
+        if key in descriptions:
+            summary += f'<small>{esc(descriptions[key])}</small>'
+        detail = ""
+        if standard:
+            threshold = f'{standard["hits"]} / {standard["window_seconds"]} s · {standard["ban_seconds"]} s'
+            detail += ('<details><summary>' + t("Catalog · threshold and ban", "Catalogo · soglia e blocco")
+                       + f' · {threshold}</summary>' + definition(standard, None) + "</details>")
+        for node, meta, item, number in entries:
+            changed = standard and any(item[k] != v for k, v in standard.items())
+            match = t("Customized", "Personalizzata") if changed else t("Matches catalog", "Conforme al catalogo")
+            if not standard:
+                match = t("Outside catalog", "Fuori catalogo")
+            vote = t("Local only", "Solo locale")
+            if item["vote"]:
+                vote = (t("Vote enabled", "Voto abilitato") if node["can_vote"] and not meta["trial"]
+                        else t("Vote paused", "Voto sospeso"))
+            sources = item["sources"] or list(meta["sources"])
+            scope = ", ".join(f'{esc(s)} ({label(meta["sources"][s])})' for s in sources)
+            source_label = t("Assigned", "Assegnata") if item["sources"] else t("All sources", "Tutte le sorgenti")
+            probe = node["name"]
+            drill = link(view="events", probe=probe, rule=key, ip="")
+            detail += (f'<details><summary><b>{esc(probe)}</b> · #{number} · {match} · {vote}'
+                       + f' · {item["hits"]} / {item["window_seconds"]} s · {item["ban_seconds"]} s</summary>'
+                       + f'<p>{source_label} · {scope or "—"}</p>' + definition(item, standard)
+                       + f'<a class=term href="{drill}">' + t("Investigate events", "Indaga sugli eventi") + " →</a></details>")
+        opened = " open" if selected else ""
+        body.append(f'<details class=rule-row{opened}><summary>{summary}</summary>{detail}</details>')
+    if selected and selected not in grouped:
+        body.append("<p>" + t("No matching rule", "Nessuna regola corrispondente") + "</p>")
+    return "".join(body)
 
 
 def render(data, now, *, lang="en", view="all", action_form=None, inspector="", case=None, egress="", traffic="", access="", selection=None, info=None):
@@ -374,7 +484,15 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         header += filter_form + credit
     header += guidance
     if view == "rules":
-        return page(lang, header + rule_view(data, now, t, link) + "</main>", auto)
+        body = rule_view(data, now, t, link)
+        if data.get("rule_scope") and (not filters["probe"] or filters["probe"] in data["rule_scope"]):
+            body += f"""<form class="bar rule-filter" method=get>{field("view","rules")}{field("lang",lang)}
+            {field("probe",filters["probe"])}{refresh_field}
+            <label>{t("Signed inventory","Inventario firmato")}<input name=rule maxlength=64 value="{esc(filters["rule"])}"
+            placeholder="{t("Exact rule name","Nome esatto della regola")}"></label>
+            <div class=tools><button>{t("Apply","Filtra")}</button>{button(t("Clear","Azzera"),rule="",ip="")}</div></form>"""
+            body += rule_panel(data, t, link, label)
+        return page(lang, header + body + "</main>", auto)
     if filters["ip"] or filters["rule"]:
         header += "<p>" + t("IP and rule filters apply to event tables only.", "I filtri IP e regola valgono solo per gli eventi.") + "</p>"
 
@@ -409,8 +527,10 @@ def render(data, now, *, lang="en", view="all", action_form=None, inspector="", 
         if action_form and not row["revoked"]:
             actions = action_form("pause" if row["can_vote"] else "resume", name, row["joined"])
         inspect = ""
+        if name in data.get("rule_scope", set()) and not row["revoked"]:
+            inspect = f'<small><a class=term href="{link(view="rules", probe=name, ip="", rule="")}">{t("Rules","Regole")} →</a></small>'
         if name in service_reports:
-            inspect = f'<small><a class=term href="{link(view="services", probe=name)}">VPS · TLS →</a></small>'
+            inspect += f'<small><a class=term href="{link(view="services", probe=name)}">VPS · TLS →</a></small>'
         if inspector and not row["revoked"]:
             inspect += f'<small><a class=term href="{link(view="inspector", probe=name)}">{t("Analyze", "Analizza")} →</a></small>'
         if not row["revoked"]:
@@ -875,6 +995,15 @@ tbody tr:last-child>*{border-bottom:0}tbody tr:hover{background:#213833}
 .term:hover{text-decoration:underline}details[open]{min-width:14rem;white-space:normal;overflow-wrap:anywhere;max-width:30rem}
 details p{margin-top:12px}details b{color:var(--text)}.empty{padding:18px 0 4px}
 .pill{display:inline-block;font-size:12px;border:1px solid currentColor;border-radius:1rem;padding:2px 9px}
+.rule-filter{align-items:flex-end;justify-content:flex-start;gap:14px;flex-wrap:wrap;margin:20px 0}
+.rule-filter label{display:grid;gap:6px;max-width:100%}.rule-filter select,.rule-filter input{min-width:0;max-width:100%}
+.rule-status{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(204px,100%),1fr));gap:9px;margin-top:18px}
+.rule-status a{display:block;overflow-wrap:anywhere;white-space:normal}.rule-status small{display:block;line-height:1.55}
+.rule-row,.rule-row[open],.rule-row details[open]{min-width:0;max-width:none;overflow-wrap:anywhere}
+.rule-row{border:1px solid var(--edge);background:var(--surface);border-radius:11px;padding:14px 18px;margin:9px 0}
+.rule-row details{padding:14px 0 0}.rule-row summary{line-height:1.8}.rule-row summary span:first-child{color:var(--text);font-weight:600}
+.rule-def{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:14px;padding:16px;background:var(--bg);border-radius:10px}
+.rule-def dt{font-size:13px;color:var(--muted)}.rule-def dd{font:500 15px/1.5 ui-monospace,monospace;letter-spacing:normal;margin:5px 0 0;overflow-wrap:anywhere}.rule-def>div{padding:12px;border-radius:10px}
 meter{display:block;width:60px;height:10px;accent-color:var(--mint)}meter.high{accent-color:var(--red)}
 meter::-webkit-meter-optimum-value{background:var(--mint)}meter.high::-webkit-meter-optimum-value{background:var(--red)}
 .page-menu{display:none}
