@@ -53,8 +53,8 @@ TLS_HANDSHAKE_TIMEOUT = 5
 HTTP_DEADLINE = 8
 PROBE_REQUEST_TIMEOUT = 4
 MAX_CONNECTIONS = 16
-MAX_PEER_CONNECTIONS = 8
-MAX_GATEWAY_PEER_CONNECTIONS = 12
+MAX_PEER_CONNECTIONS = 4
+MAX_GATEWAY_PEER_CONNECTIONS = 6
 PEER_REQUEST_RATE = 40
 PEER_REQUEST_BURST = 80
 MAX_PEER_BUDGETS = 2048
@@ -842,6 +842,9 @@ class Probe:
             if len(json.dumps(base | extensions, separators=(",", ":")).encode()) > MAX_REQUEST:
                 del info["inventory"]["rulebook"]
         signatures = extensions.get("vote_signatures")
+        if (self.vote_signature_ack_required and not signatures and self.coordinator
+                and QUORUM_PROOF in self.coordinator["capabilities"]):
+            base = dict(base, signals=[])
         if signatures:
             self.vote_signature_ack_required = True
         try:
@@ -849,7 +852,7 @@ class Probe:
         except RequestRejected as error:
             if error.status != 400 or not extensions or self.stopping.is_set():
                 raise
-            base = self.vote_payload(base)
+            base = dict(base, signals=[]) if signatures else self.vote_payload(base)
             response = request(self.url, "/v1/sync", base, self.secret)
             self.retry_extensions_at = time.monotonic() + 60
             if self.coordinator is None:
@@ -860,6 +863,10 @@ class Probe:
             ban_batch = []
         if not isinstance(response, dict):
             raise ValueError("invalid Fleet Guard sync response")
+        if "server_time" in response:
+            stamp = response["server_time"]
+            if type(stamp) is not int or abs(stamp - int(time.time())) > 30:
+                raise ValueError("out-of-sync Fleet clocks")
         if info_digest:
             self.inventory_ack = info_digest if response.get("info_ack") == info_digest else None
             self.details_ack = details if self.inventory_ack else None
@@ -998,6 +1005,10 @@ class Probe:
                 if self.stopping.is_set():
                     return
                 response, signatures_confirmed, signals = self.exchange(payload, guards)
+                stamp = response["server_time"]
+                current = int(time.time())
+                if type(stamp) is not int or abs(stamp - current) > 30:
+                    raise ValueError("out-of-sync Fleet clocks")
                 receipt_required = self.signal_ack_required or self.vote_signature_ack_required
                 if receipt_required and signals:
                     if (response.get("signal_ack") == signal_receipt(signals)
@@ -1006,10 +1017,8 @@ class Probe:
                     elif (monotonic := time.monotonic()) >= ack_warning_at:
                         self.audit.emit("fleet_signal_ack_unconfirmed", 4, count=len(signals))
                         ack_warning_at = monotonic + 60
-                stamp = response["server_time"]
-                current = int(time.time())
                 rows = response["leases"]
-                if type(stamp) is not int or abs(stamp - current) > 30 or not isinstance(rows, list) or len(rows) > MAX_LEASES:
+                if not isinstance(rows, list) or len(rows) > MAX_LEASES:
                     raise ValueError("invalid Fleet Guard lease response or out-of-sync clocks")
                 leases = {}
                 proof_rows = {} if self.quorum_proof and self.quorum_proof.keys else None

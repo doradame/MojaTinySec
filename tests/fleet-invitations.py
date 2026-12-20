@@ -114,6 +114,15 @@ class InviteTests(unittest.TestCase):
             self.assertEqual(self.state()["status"], "revoked")
             self.assertNotIn("lea:", self.users.read_text())
 
+    def test_bad_link_never_enters_writer_transaction_and_ipv6_uses_shared_budget(self):
+        with patch.object(self.service, "transaction", side_effect=AssertionError):
+            with self.assertRaises(ValueError):
+                self.service.activate("a"*43, self.password, "en")
+        for i in range(12):
+            self.assertTrue(self.service.admit(f"2001:db8:1:{i}::1"))
+        self.assertFalse(self.service.admit("2001:db8:1:ff::1"))
+        self.assertTrue(self.service.admit("2001:db8:2::1"))
+
     def test_activation_get_origin_one_use_and_replay(self):
         path = self.listen(worker.Activation)
         code = self.send()
@@ -170,6 +179,10 @@ class InviteTests(unittest.TestCase):
         self.assertEqual(self.state()["status"], "queued")
         self.service.send_one()
         self.assertEqual(self.state()["lang"], "it")
+        t.server.access.defaults["lea"] = t.server.access.records["lea"]
+        page = t.request("/?view=access&user=lea&lang=en")[1]
+        self.assertIn("Revoke invitation", page)
+        self.assertNotIn('name="mailbox"', page)
         t.apply(t.form("lea", suspended="1"))
         self.assertEqual(self.state()["status"], "revoked")
         self.assertEqual(t.request("/", actor="lea")[0], 403)

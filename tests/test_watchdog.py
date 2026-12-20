@@ -178,6 +178,17 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(observed, {watch.endpoint("docker", "tcp", 5173, "0.0.0.0", 80)})
         self.assertEqual(health["docker"], "complete")
 
+    def test_zone_wildcard_and_dual_stack_require_per_socket_evidence(self):
+        rows = ["udp UNCONN 0 0 *%ens3:68 *:*", "tcp LISTEN 0 10 [::]:5173 *:* v6only:0\n"
+                "tcp LISTEN 0 10 [::]:9000 *:* v6only:1"]
+        with patch.object(watch, "command_output", side_effect=rows):
+            seen, health = sec.watchdog_inventory(None)
+        self.assertEqual(health["host_ipv4"], "complete")
+        self.assertIn(watch.endpoint("host", "udp", 68, "0.0.0.0%ens3"), seen)
+        self.assertIn(watch.endpoint("host", "tcp", 5173, "0.0.0.0"), seen)
+        self.assertNotIn(watch.endpoint("host", "tcp", 9000, "0.0.0.0"), seen)
+        self.assertEqual(watch.endpoint("host", "tcp", 5173, "::ffff:192.0.2.1").bind, "192.0.2.1")
+
     def test_inventory_pipe_has_a_size_and_deadline_limit(self):
         with patch.object(watch, "MAX_COMMAND_BYTES", 64):
             args = (sys.executable, "-c", "print('x' * 200)")

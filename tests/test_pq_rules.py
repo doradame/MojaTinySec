@@ -334,8 +334,8 @@ class SignedLoopback(unittest.TestCase):
         self.profile.write_text(json.dumps({"private_key": str(root / "pilot"),
                                            "manager_public_key": str(root / "fleet-pq.key.pub")}))
         self.profile.chmod(0o600)
-        pq.pin(self.state, "pilot", root / "pilot.pub")
         _, self.invite = fleet.decode_invite(hub.create_invite(self.state, "pilot", self.now))
+        pq.pin(self.state, "pilot", root / "pilot.pub")
         self.token = secrets.token_urlsafe(32)
         self.client = pq.Credential(self.token, str(self.profile))
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -348,6 +348,34 @@ class SignedLoopback(unittest.TestCase):
         answer = client.exchange(self.url, "/v1/join", {"token": self.token, "invite": self.invite},
                                  4, fleet.MAX_RESPONSE, ca=self.ca)
         self.assertEqual(answer, {"probe": "pilot"})
+
+    def test_signed_optional_rejection_allows_only_a_signed_core_retry(self):
+        self.join()
+        probe = fleet.Probe(self.url, self.client, "observe", False, None, Mock())
+        probe.coordinator = fleet.identity(signed=True)
+        transport = pq.transport
+        replies = []
+        def send(url, headers, body, timeout, limit, ca):
+            raw = transport(url, headers, body, timeout, limit, self.ca)
+            replies.append(raw)
+            return raw
+        with patch.object(pq, "transport", side_effect=send):
+            answer, _, _ = probe.exchange(BASE, [{"invalid": True}])
+        self.assertEqual(answer["leases"], [])
+        self.assertEqual([raw.split()[1] for raw in replies], [b"400", b"200"])
+        self.assertTrue(all(pq.HEADER.lower().encode() in raw.lower() for raw in replies))
+        with patch.object(pq, "transport", return_value=b"HTTP/1.1 400 Bad request\r\n\r\n{}") as attempt:
+            probe.retry_extensions_at = 0
+            with self.assertRaisesRegex(ValueError, "signature"):
+                probe.exchange(BASE, [{"invalid": True}])
+            attempt.assert_called_once()
+
+    def test_bound_response_and_unknown_pin(self):
+        with tempfile.TemporaryFile() as handle:
+            with self.assertRaisesRegex(OSError, "too large"):
+                pq.bounded_output(["/usr/bin/printf", "123456"], handle, handle.fileno(), 5, 1)
+        with self.assertRaisesRegex(ValueError, "invitation"):
+            pq.pin(self.state, "absent", self.state.with_name("pilot.pub"))
 
     def test_hybrid_tls_and_signed_exchange(self):
         self.join()

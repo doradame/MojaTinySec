@@ -5,6 +5,18 @@ services:
       FLEET_INSPECTOR_CREDENTIAL: /inspector-private/service-token
       FLEET_WATCHDOG_VIEW: /views/exposure.json
     volumes:
-      - "${INSPECTOR_ROOT:?Set INSPECTOR_ROOT}/fleet-config:/inspector-private:ro"
-      - "${INSPECTOR_ROOT}/views:/views"
-      - "${INSPECTOR_ROOT}/ipc:/ipc:ro"
+      - type: bind
+        source: "${INSPECTOR_ROOT:?Set INSPECTOR_ROOT}/fleet-config"
+        target: /inspector-private
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${INSPECTOR_ROOT}/views"
+        target: /views
+        read_only: false
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${INSPECTOR_ROOT}/ipc"
+        target: /ipc
+        read_only: true
+        bind: {create_host_path: false}

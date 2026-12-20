@@ -30,6 +30,7 @@ services:
         bind: {create_host_path: false}
 
   invitations:
+    networks: [invite-mail]
     build:
       context: .
       dockerfile: examples/fleet-sso/Invitations.Dockerfile
@@ -41,6 +42,8 @@ services:
     init: true
     pids_limit: 24
     mem_limit: 192m
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,uid=10003,gid=10003,mode=0700,size=8m
     environment:
       FLEET_MAIL_FROM: "${FLEET_MAIL_FROM:?Set FLEET_MAIL_FROM}"
       FLEET_PUBLIC_URL: "https://${FLEET_FQDN:?Set FLEET_FQDN}:${FLEET_HTTPS_PORT:-8443}"
@@ -67,3 +70,6 @@ services:
         source: ${FLEET_INVITE_DIR:?Set FLEET_INVITE_DIR}/control
         target: /control
         bind: {create_host_path: false}
+
+networks:
+  invite-mail: {}

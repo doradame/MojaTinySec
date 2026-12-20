@@ -194,6 +194,15 @@ class ReputationFeedTests(unittest.TestCase):
         self.assertEqual(b64decode(request.get_header("Authorization").split()[1]).decode(), "fixture:test-clé")
         self.assertIsNone(opener_handler.redirect_request(request, None, 302, "", {}, "https://example.org/"))
 
+    def test_crowdsec_caps_compressed_bytes_even_for_empty_output(self):
+        compressed = io.BytesIO(gzip.compress(b"") * 16)
+        compressed.status = 200
+        compressed.headers = {"Content-Encoding": "gzip"}
+        with patch.object(sec, "build_opener") as opener, patch.object(sec, "MAX_FEED_BYTES", 64):
+            opener.return_value.open.return_value = compressed
+            with self.assertRaisesRegex(ValueError, "feed size limit"):
+                sec.download_crowdsec("test01", "fixture", "fixture")
+
     def test_crowdsec_provider_error_omits_response_content(self):
         error = HTTPError("https://example.org/", 403, "Forbidden", {}, io.BytesIO(b"synthetic-private-data"))
         with patch.object(sec, "build_opener") as opener:

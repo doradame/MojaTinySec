@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -112,6 +113,20 @@ class ResponsePolicyTests(unittest.TestCase):
             with patch.object(time, "time", return_value=now), patch.object(time, "monotonic_ns", side_effect=[0, 50_000_000, 55_000_000]):
                 self.assertEqual(hold()["expires_at"], int(now)+6)
             self.assertIn("timeout 4950ms", nft.call_args_list[0].kwargs["script"])
+
+    def test_definitive_kernel_rejection_can_retry_but_timeout_keeps_reservation(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            policy = self.evidence(directory)
+            nft = Mock(side_effect=subprocess.CalledProcessError(1, ["nft"]))
+            gate = response.LocalGate(directory / "receipt.json", nft, lambda _: {sec.address("192.0.2.10")})
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.hold(policy, "dev-app", policy.revision, 60, "1"*32, mode="enforce", trial=False)
+            self.assertIsNone(gate.load())
+            nft.side_effect = subprocess.TimeoutExpired(["nft"], 5)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gate.hold(policy, "dev-app", policy.revision, 60, "1"*32, mode="enforce", trial=False)
+            self.assertEqual(gate.load()["state"], "pending")
 
     def test_local_hold_is_idempotent_and_cancellation_removes_only_its_table(self):
         with tempfile.TemporaryDirectory() as work:

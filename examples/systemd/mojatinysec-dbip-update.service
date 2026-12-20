@@ -5,6 +5,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=420
 UMask=0027
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_CHOWN

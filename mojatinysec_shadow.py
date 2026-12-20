@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
 """Event-driven, read-only Watchdog triage."""
 
+import hashlib
 import json
 import os
 import re
+import secrets
 import socket
 import stat
 import time
+from collections import Counter
 from pathlib import Path
 
 import mojatinysec_engine as engine
@@ -60,7 +63,13 @@ def read_state(path):
         raw = json.loads(data)
     except RecursionError as error:
         raise ValueError("invalid Shadow state") from error
-    if (not isinstance(raw, dict) or raw.keys() != {"seen", "attempt_after", "view"}
+    if (not isinstance(raw, dict) or raw.keys() - {"pending", "cursor"} != {"seen", "attempt_after", "view"}
+            or not isinstance(raw.get("cursor", ""), str)
+            or not isinstance(raw.get("pending", {}), dict) or len(raw.get("pending", {})) > MAX_BATCH
+            or any(not re.fullmatch("[a-f0-9]{64}", key) or not isinstance(value, list) or len(value) != 3
+                   or not isinstance(value[0], str) or not re.fullmatch("[a-f0-9]{32}", value[0])
+                   or type(value[1]) is not int or type(value[2]) is not int or value[2] not in (1, 2)
+                   for key, value in raw.get("pending", {}).items())
             or type(raw["attempt_after"]) is not int or raw["view"] not in ("new", "available", "unavailable")
             or not isinstance(raw["seen"], dict) or len(raw["seen"]) > 128 * watchdog.MAX_SUMMARY_FINDINGS
             or any(not re.fullmatch(r"[a-f0-9]{64}", key) or not isinstance(probe, str) or not mcp.NAME.fullmatch(probe)
@@ -127,7 +136,8 @@ def assess(view_path, state_path, model_socket, now, *, grants=None):
         raise ValueError("the Shadow state and Fleet view require separate paths")
     mode = "shadow" if grants is None else "autonomous"
     try:
-        observations = eligible(mcp.read_view(view_path), now, require_online=grants is not None)
+        view = mcp.read_view(view_path)
+        observations = eligible(view, now, require_online=grants is not None)
     except (OSError, ValueError, RecursionError):
         observations = None
 
@@ -141,12 +151,41 @@ def assess(view_path, state_path, model_socket, now, *, grants=None):
             return {"mode": mode, "view": "unavailable", "changed": changed, "reviews": {}}
 
         candidates, complete_probes = observations
-        state["seen"] = {key: probe for key, probe in state["seen"].items()
-                         if key in candidates or probe not in complete_probes}
-        new = candidates.keys() - state["seen"].keys()
+        counts = Counter()
+        retained = {}
+        for key, probe in state["seen"].items():
+            if key not in candidates and probe in complete_probes:
+                continue
+            if counts[probe] < watchdog.MAX_SUMMARY_FINDINGS:
+                counts[probe] += 1
+                retained[key] = probe
+        state["seen"] = retained
+        new = candidates.keys() - retained.keys()
+        pending = state.get("pending", {})
         if grants is not None:
             new.intersection_update(grants)
-        fresh = {key: candidates[key] for key in sorted(new)[:MAX_BATCH]}
+            for key, (identifier, issued, attempts) in list(pending.items()):
+                if key not in grants or key not in retained:
+                    del pending[key]
+                elif hashlib.sha256(identifier.encode()).hexdigest() in view.get("admissions", ()):
+                    del pending[key]  # Queued, even if subsequently cancelled. Never repeat.
+                elif (attempts == 1 and key in candidates and "admissions" in view
+                      and issued + response.LOCAL_COOLDOWN <= view["exported_at"] < issued + 86400):
+                    new.add(key)
+            state["pending"] = pending
+        cursor = state.get("cursor", "")
+        order = sorted(new, key=lambda key: (key <= cursor, key))
+        fresh = {}
+        reserved = counts.copy()
+        for key in order:
+            probe = candidates[key]["probe"]
+            if key not in retained:
+                if reserved[probe] >= watchdog.MAX_SUMMARY_FINDINGS:
+                    continue
+                reserved[probe] += 1
+            fresh[key] = candidates[key]
+            if len(fresh) == MAX_BATCH:
+                break
         changed = state["view"] != "available"
         state["view"] = "available"
         result = {"mode": mode, "view": "available", "changed": changed, "reviews": {}}
@@ -155,6 +194,7 @@ def assess(view_path, state_path, model_socket, now, *, grants=None):
         elif fresh and now >= state["attempt_after"]:
             # Record the attempt first so a crash cannot reset the inference budget.
             state["attempt_after"] = now + (ATTEMPT_INTERVAL if grants is None else response.LOCAL_COOLDOWN)
+            state["cursor"] = next(iter(fresh))
             watchdog.write_document(state_path, state)
             if model_socket is None:
                 # The exact standing grant is sufficient for deterministic reconciliation.
@@ -170,13 +210,26 @@ def assess(view_path, state_path, model_socket, now, *, grants=None):
                 if selected:
                     fresh = {selected: fresh[selected]}
                     result["approval"] = selected
+                    result["approval_id"] = secrets.token_hex(16)
+                    state["cursor"] = selected
+                    if "admissions" in view:
+                        attempts = 2 if selected in pending else 1
+                        pending[selected] = [result["approval_id"], now, attempts]
                 elif model_socket:
                     fresh = {key: fresh[key] for key in decision["evidence"]}
             result["reviews"] = fresh
-        for key in result["reviews"]:
-            if len(state["seen"]) >= 128 * watchdog.MAX_SUMMARY_FINDINGS:
+        if len(fresh) < min(len(new), MAX_BATCH):
+            result["tracking"] = "partial"
+        for key, review in result["reviews"].items():
+            if result.get("decision", {}).get("recommendation") in ("observe", "need_evidence"):
+                continue
+            probe = review["probe"]
+            if key in retained:
+                continue
+            if counts[probe] >= watchdog.MAX_SUMMARY_FINDINGS or len(retained) >= 128 * watchdog.MAX_SUMMARY_FINDINGS:
                 result["tracking"] = "partial"
-                break
-            state["seen"][key] = result["reviews"][key]["probe"]
+                continue
+            counts[probe] += 1
+            retained[key] = probe
         watchdog.write_document(state_path, state)
         return result

@@ -117,7 +117,9 @@ class Desk:
         if access := getattr(self.server, "access", None):
             return access.scope(actor)
         user = "basic-reader" if self.server.dashboard_auth == "basic" else actor
-        return set(self.readers.get(user, []))
+        with database(self.server.path) as db:
+            retired = {row[0] for row in db.execute("SELECT probe FROM retired_probes")}
+        return set(self.readers.get(user, [])) - retired
 
     def check(self, actor, probe):
         require(self.can_write(actor, probe))

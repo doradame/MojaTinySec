@@ -172,6 +172,7 @@ def subscribe():
     caps[1], caps[2], caps[3], caps[4], caps[5] = caps[0], 0, 0, 0, 0
     if libc.capset(header, caps):
         raise OSError("cannot drop network administration")
+    sock.setblocking(False)
     return sock
 
 
@@ -202,6 +203,8 @@ def receive(sock, owners, pending, quality, now, short=False, incoming=None):
             raise
         if exc.errno == errno.ENOBUFS:
             quality["lost"] += 1
+        return False
+    return True
 
 
 class ShortFlows:
@@ -299,7 +302,9 @@ def run():
         start = tick = refresh = time.monotonic()
         while True:
             if select.select([sock], [], [], max(0, tick + 1 - time.monotonic()))[0]:
-                receive(sock, owners, pending, window.quality, int(time.time()), short.read is not None, incoming)
+                for _ in range(64):
+                    if not receive(sock, owners, pending, window.quality, int(time.time()), short.read is not None, incoming):
+                        break
             current = time.monotonic()
             if current - tick < 1:
                 continue
@@ -312,6 +317,7 @@ def run():
                     raise RuntimeError("lost local address inventory")
             if owners.partial:
                 window.quality["partial"] += 1
+            current = time.monotonic()
             if current - start >= 60:
                 now = int(time.time())
                 if abs((now - window.start) - (current - start)) > 2 or now-window.start > 120:

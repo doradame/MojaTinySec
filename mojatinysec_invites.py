@@ -15,9 +15,13 @@ STATUS = {
 }
 
 
+def valid_user(user):
+    return bool(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}", user))
+
+
 def eligible(manager, user):
-    return bool(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}", user)
-                and user.lower() not in {n.lower() for n in manager.defaults})
+    return (valid_user(user) and user.lower() not in ("system", "basic-reader")
+            and user.lower() not in {n.lower() for n in manager.defaults})
 
 
 def control(path, action, **data):
@@ -48,7 +52,7 @@ def section(manager, actor, user, record, base, names, invitations):
     if not user:
         return "<p>" + t("Save the profile and preferred language first. Then open the profile to email a personal invitation.",
                          "Salva il profilo e la lingua preferita. Poi apri il profilo per inviare un invito personale via email.") + "</p>"
-    if not eligible(manager, user):
+    if not eligible(manager, user) and not (invitations or {}).get(user):
         return "<p>" + t("Use the existing SSO login. Invitations require a new, non-reserved username of up to 64 letters, digits, dots, underscores or dashes.",
                          "Usa il login SSO esistente. Per invitare scegli un nuovo nome non riservato di massimo 64 lettere, cifre, punti, trattini o underscore.") + "</p>"
     if invitations is None:
@@ -80,6 +84,10 @@ def section(manager, actor, user, record, base, names, invitations):
             email = f'<label class="acl-row">Email<input type="email" name="mailbox" maxlength="254" required value="{current}"{" readonly" if current else ""}></label>'
         return f'<form class="invite-form" method="post" action="/admin/access">{hidden(values)}{email}<button>{label} →</button></form>'
 
+    if not eligible(manager, user):
+        if state in ("queued", "pending"):
+            text += form("revoke", t("Revoke invitation", "Revoca invito"))
+        return text + "</div>"
     if record["suspended"]:
         if state in ("queued", "pending"):
             return text + "<p>" + t("Suspended with an outstanding link. Revoke the invitation below.",
@@ -105,7 +113,7 @@ def submit(manager, actor, base, values, signature, names, now):
 
     target, lang = base["subject"], base["lang"]
     record = manager.records.get(target)
-    require(manager.invite_socket and record and eligible(manager, target))
+    require(manager.invite_socket and record and valid_user(target))
     command = values["command"]
     require(command in ("send", "revoke"))
     fields = dict(base, command=command, version=values["version"])
@@ -114,7 +122,7 @@ def submit(manager, actor, base, values, signature, names, now):
     require(signature.isascii() and secrets.compare_digest(signature, manager.token(actor, fields if review else values, names)))
     args = {"user": target, "version": fields["version"]}
     if command == "send":
-        require(not record["suspended"] and record.get("locale"))
+        require(eligible(manager, target) and not record["suspended"] and record.get("locale"))
         email = values["mailbox"]
         if len(email) > 254 or not re.fullmatch(r"[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+\.[A-Za-z0-9-]+", email):
             raise ProfileError(lang, target, False, "Check the mailbox.", "Controlla l’indirizzo email.")

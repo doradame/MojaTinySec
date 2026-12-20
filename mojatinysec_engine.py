@@ -4,7 +4,9 @@
 import json
 import os
 import socket
+import sqlite3
 import struct
+import subprocess
 import time
 from pathlib import Path
 
@@ -113,7 +115,7 @@ class FirewallSocket:
                 return
             request = receive(connection, time.monotonic() + 1)
             response = {"ok": True, **dispatch(request)}
-        except (OSError, ValueError, TypeError, RecursionError) as error:
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error, subprocess.SubprocessError) as error:
             response = {"ok": False, "detail": str(error)[:300]}
         try:
             send(connection, response, time.monotonic() + 1)

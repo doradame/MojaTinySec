@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 # SPDX-License-Identifier: MIT
 """MojaTinySec service and command-line interface."""
 import argparse
@@ -41,10 +41,13 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from tempfile import NamedTemporaryFile, TemporaryFile
 from threading import Event as ThreadEvent
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread, main_thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import mojatinysec_common as common
 import mojatinysec_engine as engine
@@ -52,7 +55,7 @@ import mojatinysec_http as http_guard
 import mojatinysec_pulse as pulse
 import mojatinysec_response as watchdog_response
 import mojatinysec_watchdog as watchdog
-from mojatinysec_files import feed_file, feed_permission_findings, inherit_feed_access, set_owner
+from mojatinysec_files import download_deadline, feed_file, feed_permission_findings, inherit_feed_access, set_owner
 
 TABLE = "inet mojatinysec"
 CHAINS = {"ingress": ("prerouting", -110), "publish_lock": ("forward", -10)}
@@ -102,6 +105,7 @@ BAN_BATCH = 128
 MAX_PENDING_BANS = 4096
 IPV6_BAN_MASK = "ffff:ffff:ffff:ffff::"
 PRIVATE_RANGES = tuple(map(ipaddress.ip_network, (
+    "64:ff9b::/96", "64:ff9b:1::/48",
     "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
 )))
 COUNTRY = re.compile(r"[A-Z]{2}")
@@ -221,15 +225,17 @@ def graylog_settings(raw):
     return log
 
 
-def normalized_path(value):
+def normalized_path(value, *, decoded=False, strip_parameters=False):
     if value.lower().startswith(("http://", "https://")):
         target = urlsplit(value)
         if not target.hostname:
             raise ValueError("absolute request target requires a host")
         value = target.path or "/"
-    path = unquote(value.split("?", 1)[0])
+    path = value if decoded else unquote(value.split("?", 1)[0])
     if not path.startswith("/"):
         return path
+    if strip_parameters:
+        path = re.sub(r";[^/]*", "", path)
     normalized = posixpath.normpath("/" + path.lstrip("/"))
     if normalized != "/" and path.endswith(("/", "/.", "/..")):
         return normalized + "/"
@@ -247,6 +253,7 @@ class Source:
     writer_uid: int | None = None
     writer_gid: int | None = None
     rotation_fallback: bool = False
+    strip_path_parameters: bool = False
 
     @property
     def rotated_path(self):
@@ -369,11 +376,14 @@ class Config:
         )
         self.sources = []
         for item in items(config.get("sources", [])):
-            source = settings(item, "name path format ingress allow_private_clients silent_seconds writer_uid writer_gid rotation_fallback")
+            source = settings(item, "name path format ingress allow_private_clients silent_seconds writer_uid writer_gid rotation_fallback strip_path_parameters")
             name = strings([source["name"]], IDENTIFIER)[0]
             private = source.get("allow_private_clients", False)
             if type(private) is not bool:
                 raise ValueError("allow_private_clients must be a boolean")
+            strip = source.get("strip_path_parameters", False)
+            if type(strip) is not bool:
+                raise ValueError("strip_path_parameters must be a boolean")
             fallback = source.get("rotation_fallback", False)
             if type(fallback) is not bool:
                 raise ValueError("rotation_fallback must be a boolean")
@@ -385,7 +395,7 @@ class Config:
                                        private, integer(source.get("silent_seconds", SOURCE_SILENT_SECONDS), 0, 30 * 86400),
                                        **{field: integer(source[field], 0, 2**32 - 2)
                                           for field in ("writer_uid", "writer_gid") if field in source},
-                                       rotation_fallback=fallback))
+                                       rotation_fallback=fallback, strip_path_parameters=strip))
         names = {source.name for source in self.sources}
         paths = {source.path for source in self.sources}
         if len(names) != len(self.sources) or len(paths) != len(names):
@@ -585,6 +595,11 @@ def dbip_ranges(path, countries):
                             raise ValueError(f"mixed IP address families in DB-IP file {path}, line {rows.line_num}")
                         if last < first:
                             raise ValueError(f"reversed range in DB-IP file {path}, line {rows.line_num}")
+                        if first.version == 6:
+                            if first.ipv4_mapped and last.ipv4_mapped:
+                                first, last = first.ipv4_mapped, last.ipv4_mapped
+                            elif int(first) <= 0xffffffffffff and int(last) >= 0xffff00000000:
+                                raise ValueError("DB-IP range crosses the IPv4-mapped prefix")
                         found.add(country)
                         yield country, first, last
     except EOFError as error:
@@ -1552,6 +1567,8 @@ class Audit:
             if "_source" in payload:
                 # Graylog maps GELF host to source and ignores the additional _source field.
                 payload["_log_source"] = payload["_source"]
+            if "_id" in payload:
+                payload["_request_id"] = payload.pop("_id")
             try:
                 with self.forward_lock:
                     if not self.closing:
@@ -1743,7 +1760,8 @@ def parse_line(source, line):
                                 (("host", ""), ("method", ""), ("path", ""), ("event", "access")))
     if not all(isinstance(value, str) for value in (host, method, path, kind)):
         raise ValueError("invalid event fields")
-    path = normalized_path(path)
+    # Apache %U is the parsed path, unlike the raw request target from other sources.
+    path = normalized_path(path, decoded=source.format == "apache", strip_parameters=source.strip_path_parameters)
     return Event(stamp, client, peer, host[:253], method, path,
                  integer(int(record["status"]), 100, 599), kind)
 
@@ -1753,6 +1771,9 @@ class Policy:
         self.rules = config.rules
         self.allow = config.allow
         self.history = OrderedDict()
+        self.observed_history = OrderedDict()
+        ingress = {source.ingress for source in config.sources}
+        self.observed_limit = MAX_TRACKED if ingress == {"proxied"} else MAX_TRACKED // 4 if "proxied" in ingress else 0
         self.saturated = 0
         self.first_matches = Counter()
 
@@ -1788,16 +1809,19 @@ class Policy:
                 return rule
             key = (rule.name, source.name, ban_target(ip))
             # Keep windows in event time even when reading a backlog.
-            if key not in self.history and len(self.history) >= MAX_TRACKED:
-                self.history.popitem(last=False)
+            observed = source.ingress == "proxied"
+            history = self.observed_history if observed else self.history
+            limit = self.observed_limit if observed else MAX_TRACKED - self.observed_limit
+            if key not in history and len(history) >= max(1, limit):
+                history.popitem(last=False)
                 self.saturated += 1
-            stamps = self.history.setdefault(key, {} if rule.distinct_paths else [])
-            self.history.move_to_end(key)
+            stamps = history.setdefault(key, {} if rule.distinct_paths else [])
+            history.move_to_end(key)
             if rule.distinct_paths:
                 if rule.log_first and (not stamps or max(stamps.values()) <= event.stamp - rule.window):
                     self.first_matches[(source.name, rule.name)] += 1
                 if self.count_distinct_paths(rule, stamps, event):
-                    del self.history[key]
+                    del history[key]
                     return rule
                 continue
             newest = max(stamps[-1], event.stamp) if stamps else event.stamp
@@ -1809,7 +1833,7 @@ class Policy:
                 self.first_matches[(source.name, rule.name)] += 1
             insort(stamps, event.stamp)
             if len(stamps) >= rule.hits:
-                del self.history[key]
+                del history[key]
                 return rule
         return None
 
@@ -2212,7 +2236,10 @@ def atomic_writer(path, mode, *, preserve_access=False, owner=None):
 
 def atomic_json(path, value, mode=0o600):
     with atomic_writer(path, mode) as file:
-        json.dump(value, file, indent=2)
+        if path.name == "trial.json":
+            json.dump(value, file, separators=(",", ":"))
+        else:
+            json.dump(value, file, indent=2)
         file.write("\n")
 
 
@@ -2236,7 +2263,7 @@ class HTTPSFeedRedirect(HTTPRedirectHandler):
 def fetch_feed(url):
     if urlsplit(url).scheme != "https":
         raise ValueError("reputation feeds require HTTPS")
-    with build_opener(HTTPSFeedRedirect()).open(url, timeout=20) as response:
+    with download_deadline(), build_opener(HTTPSFeedRedirect()).open(url, timeout=20) as response:
         content = response.read(MAX_FEED_BYTES + 1)
     if len(content) > MAX_FEED_BYTES:
         raise ValueError(f"reputation download exceeds {MAX_FEED_BYTES} bytes")
@@ -2318,14 +2345,15 @@ def download_crowdsec(identifier, user, password):
     request = Request(CROWDSEC_URL.format(identifier), headers={"Authorization": "Basic " + token,
                                                               "Accept": "text/plain", "Accept-Encoding": "gzip"})
     try:
-        with build_opener(NoRedirect()).open(request, timeout=20) as response:
+        with download_deadline(), build_opener(NoRedirect()).open(request, timeout=20) as response:
             if response.status == 204:
                 return b""
             if response.status != 200:
                 raise ValueError(f"CrowdSec returned unexpected HTTP {response.status}")
             encoding = response.headers.get("Content-Encoding", "identity").lower()
             if encoding == "gzip":
-                with gzip.GzipFile(fileobj=response) as stream:
+                with io.BufferedReader(BoundedFeed(response, MAX_FEED_BYTES)) as compressed, \
+                        gzip.GzipFile(fileobj=compressed) as stream:
                     content = stream.read(MAX_FEED_BYTES + 1)
             elif encoding == "identity":
                 content = response.read(MAX_FEED_BYTES + 1)
@@ -2663,10 +2691,16 @@ def recover_trial(audit):
         except (OSError, ValueError, KeyError):
             config = None
             installed = None
+        confirmation = RUN_DIR / "trial-confirm.json"
+        if state.get("transaction") and confirmation.exists():
+            receipt = json.loads(confirmation.read_text())
+            if receipt.get("transaction") == state["transaction"]:
+                state.update(confirming=True, confirmed=receipt["confirmed"])
         if state.get("confirming") and installed == state["candidate"]:
             recover_saved_bans(audit, lambda store: store.clear(trial_only=True))
             atomic_json(RUN_DIR / "active.json", state["confirmed"])
             marker.unlink()
+            confirmation.unlink(missing_ok=True)
             return
         if state["ruleset"]:
             now = time.time()
@@ -2689,6 +2723,7 @@ def recover_trial(audit):
         recover_saved_bans(audit, lambda store: store.clear(trial_only=True))
         atomic_json(RUN_DIR / "active.json", state["active"])
         marker.unlink()
+        confirmation.unlink(missing_ok=True)
         audit.emit("trial_rolled_back", 4, reason="service_stopped")
 
 
@@ -2789,8 +2824,16 @@ def exchange_control(request, *, timeout=75):
             return json.loads(response.readline(MAX_CONTROL if request.get("log_sources") is True else MAX_LINE))
 
 
+TRIAL_WAIT = "waiting for policy engine trial preflight"
+
+
 def control_request(**request):
+    deadline = time.monotonic() + 8
     result = exchange_control(request)
+    while (request.get("action") == "confirm" and not result["ok"] and result.get("detail") == TRIAL_WAIT
+           and time.monotonic() < deadline):
+        time.sleep(0.2)
+        result = exchange_control(request)
     if not result["ok"]:
         raise ValueError(result["detail"])
     print(json.dumps(result, indent=2))
@@ -2804,6 +2847,8 @@ class Trial:
     expires_at: float
     confirmation_id: str | None = None
     fleet_scope: str | None = None
+    versions: tuple | None = None
+    transaction: str | None = None
 
 
 def checked_credentials(config):
@@ -2860,6 +2905,7 @@ class Runtime:
         self.store = None
         self.local_peers = set()
         self.data, self.versions = load_policy_data(config)
+        self.rejected_versions = None
         self.running = True
         self.trial = None
         self.retry_rollback_at = 0
@@ -3068,6 +3114,8 @@ class Runtime:
             self.audit.emit("fleet_quorum_config_invalid", 3, detail=error_text(error))
             return
         if proof:
+            if proof.keys and self.config.fleet_reportedip:
+                self.audit.emit("fleet_reportedip_outside_quorum", 4)
             self.audit.emit("fleet_quorum_configured", signing=bool(proof.signer), verifying=bool(proof.keys),
                             trusted_keys=len(proof.keys), minimum_votes=proof.minimum_votes)
         self.fleet_probe = probe_module().Probe(url, secret, self.config.fleet_mode, self.config.fleet_reportedip,
@@ -3240,6 +3288,7 @@ class Runtime:
         self.policy = Policy(config)
         self.data = data
         self.versions = versions
+        self.rejected_versions = None
         self.recent.clear()
         self.pending.clear()
         self.pending_count.clear()
@@ -3366,7 +3415,7 @@ class Runtime:
             raise ValueError("candidate failed preflight")
         self.clear_trial_snapshot()
         fleet_scope = self.fleet_scope
-        state = {"active": active_report(baseline, fingerprint=self.rule_fingerprint),
+        state = {"transaction": secrets.token_hex(16), "active": active_report(baseline, fingerprint=self.rule_fingerprint),
                  "candidate": candidate.raw, "confirmed": active_report(candidate),
                  "fleet_scope": fleet_scope,
                  "ruleset": self.data.ruleset(baseline, reset_trial=True, include_reputation=False,
@@ -3377,7 +3426,7 @@ class Runtime:
         atomic_json(marker, state)
         confirmation_id = secrets.token_hex(16) if guarded else None
         trial = Trial(baseline, self.data, time.monotonic() + seconds, time.time() + seconds,
-                      confirmation_id, fleet_scope)
+                      confirmation_id, fleet_scope, self.versions, state["transaction"])
         self.trial = trial
         if self.fleet_probe:
             self.fleet_probe.set_vote_policy(True)
@@ -3410,9 +3459,9 @@ class Runtime:
             self.load_policy(self.config, self.data, restored=self.saved_bans(False), reset_trial=True,
                              **self.fleet_options(self.config))
             self.capture_firewall_rules(self.config)
-            state = json.loads(marker.read_text())
-            state["confirmed"] = active_report(self.config, fingerprint=self.rule_fingerprint)
-            atomic_json(marker, {**state, "confirming": True})
+            # Keep rollback data intact until the installed config has been replaced atomically.
+            atomic_json(RUN_DIR / "trial-confirm.json", {
+                "transaction": trial.transaction, "confirmed": active_report(self.config, fingerprint=self.rule_fingerprint)})
             atomic_json(CONFIG_PATH, self.config.raw, mode=0o640)
             save_fleet_leases(self.fleet_scope, self.fleet_snapshot, self.audit)
         else:
@@ -3426,12 +3475,13 @@ class Runtime:
                                  **options)
             elif firewall_exists():
                 nft("delete", "table", *TABLE.split())
-            self.switch(trial.config, trial.data, None)
+            self.switch(trial.config, trial.data, trial.versions)
             if (snapshot := options.get("fleet_snapshot")) is not None:
                 self.fleet_applied = self.fleet_snapshot = snapshot
             self.capture_firewall_rules(self.config)
         self.clear_trial_snapshot()
         marker.unlink()
+        (RUN_DIR / "trial-confirm.json").unlink(missing_ok=True)
         self.trial = None
         if self.fleet_probe:
             self.fleet_probe.inventory = fleet_inventory(self.config)
@@ -3471,7 +3521,7 @@ class Runtime:
 
     def refresh(self):
         config = self.config
-        self.local_peers = local_addresses()
+        self.local_peers = local_addresses() or self.local_peers
         if self.store:
             try:
                 self.store.expire()
@@ -3479,9 +3529,14 @@ class Runtime:
                 self.audit.emit("ban_snapshot_write_failed", 3, detail=str(error))
         try:
             versions = signature(config)
-            if versions != self.versions:
-                candidate, versions = load_policy_data(config, versions)
-                validate_data_update(config, self.data, candidate, time.time())
+            if versions != self.versions and versions != self.rejected_versions:
+                try:
+                    candidate, versions = load_policy_data(config, versions)
+                    validate_data_update(config, self.data, candidate, time.time())
+                except (ValueError, KeyError, zipfile.BadZipFile, csv.Error):
+                    self.rejected_versions = versions
+                    raise
+                self.rejected_versions = None
                 self.install_refreshed_policy(config, candidate)
                 self.data = candidate
                 self.versions = versions
@@ -3778,9 +3833,18 @@ class FirewallRuntime(Runtime):
         self.engine_report_at = 0
         self.engine_log_sources = None
         self.engine_generation = secrets.token_hex(16)
-        self.last_engine_unban = None
+        self.reset_engine_updates()
         self.engine_fleet_budget = self.load_engine_fleet_budget(config)
         self.engine_fleet_after = 0
+        self.engine_watchdog_after = 0
+        self.ban_budget = 4096.0
+        self.ban_budget_at = time.monotonic()
+
+    def reset_engine_updates(self):
+        self.trial_ready = None
+        self.engine_unbans = []
+        self.unban_seq = 0
+        self.engine_cursor_supported = False
 
     def run(self):
         self.engine_socket = engine.FirewallSocket(RUN_DIR / "engine.sock", self.account.pw_uid, self.account.pw_gid)
@@ -3811,20 +3875,28 @@ class FirewallRuntime(Runtime):
             self.engine_fleet_budget = self.load_engine_fleet_budget(config)
         super().switch(config, data, versions)
         self.engine_generation = secrets.token_hex(16)
-        self.last_engine_unban = None
+        self.reset_engine_updates()
         self.engine_fleet_after = 0
 
     def finish_trial(self, confirm, reason):
+        if confirm and self.trial_ready != self.engine_generation:
+            raise ValueError(TRIAL_WAIT)
         result = super().finish_trial(confirm, reason)
         self.engine_generation = secrets.token_hex(16)
-        self.last_engine_unban = None
+        self.reset_engine_updates()
         return result
 
     def command(self, request):
         result = super().command(request)
         if request["action"] == "unban":
-            self.last_engine_unban = (self.engine_generation, str(ban_target(address(request["ip"]))), request["trial"])
-            self.engine_generation = secrets.token_hex(16)
+            if self.engine_cursor_supported:
+                self.unban_seq += 1
+                self.engine_unbans.append([str(ban_target(address(request["ip"]))), request["trial"]])
+                del self.engine_unbans[:-256]
+            else:
+                # A legacy worker only knows how to invalidate its pending cache by reloading.
+                self.engine_generation = secrets.token_hex(16)
+                self.reset_engine_updates()
         return result
 
     def process(self):
@@ -3879,7 +3951,7 @@ class FirewallRuntime(Runtime):
         action = request.get("action")
         generation = request.get("generation")
         if action == "policy":
-            settings(request, "action generation log_sources")
+            settings(request, "action generation log_sources unban_cursor")
             if time.monotonic() - self.engine_seen > 10:
                 self.audit.emit("policy_engine_connected")
             self.engine_seen = time.monotonic()
@@ -3889,14 +3961,25 @@ class FirewallRuntime(Runtime):
             reply = {"generation": self.engine_generation, "trial": bool(self.trial), "log_sources_supported": True}
             if self.pulse and self.config.pulse.get("report_to_fleet") and self.pulse.report:
                 reply["pulse"] = self.pulse.report
-            if self.last_engine_unban and generation == self.last_engine_unban[0]:
-                _, target, trial = self.last_engine_unban
-                return {**reply, "unban": [target, trial]}
+            reply.update(unban_cursor=self.unban_seq, preflight_required=bool(self.trial and self.trial_ready != self.engine_generation))
+            if generation == self.engine_generation and "unban_cursor" in request:
+                self.engine_cursor_supported = True
+                cursor = integer(request["unban_cursor"], 0, self.unban_seq)
+                count = self.unban_seq - cursor
+                if count:
+                    reply["unbans"] = self.engine_unbans[-count:]
+                    reply["reset_bans"] = count > len(self.engine_unbans)
             if generation != self.engine_generation:
                 reply["config"] = self.config.raw
             return reply
         if generation != self.engine_generation:
             raise ValueError("the policy changed; read the current policy before submitting decisions")
+        if action == "trial-ready":
+            settings(request, "action generation")
+            if not self.trial:
+                raise ValueError("no active trial")
+            self.trial_ready = generation
+            return {}
         if action == "trial-unavailable":
             settings(request, "action generation")
             if self.trial:
@@ -3906,7 +3989,9 @@ class FirewallRuntime(Runtime):
                     raise OSError(error_text(error)) from None
             return {}
         if action == "bans":
-            settings(request, "action generation rows")
+            settings(request, "action generation rows unban_cursor")
+            if request.get("unban_cursor", 0) != self.unban_seq:
+                raise ValueError("refresh pending unbans before submitting decisions")
             if not self.enforce:
                 raise ValueError("local enforcement is disabled")
             return {"applied_bans": self.install_engine_bans(request.get("rows"))}
@@ -3918,12 +4003,26 @@ class FirewallRuntime(Runtime):
             return {}
         if action == "watchdog-response":
             settings(request, "action generation request")
+            if not self.watchdog_grant_enabled():
+                raise ValueError("the local remote watchdog grant is inactive")
+            now = time.monotonic()
+            if now < self.engine_watchdog_after:
+                raise ValueError("watchdog response polling too frequent")
+            self.engine_watchdog_after = now + common.SYNC_INTERVAL
             return self.fleet_watchdog_action(request.get("request"))
         raise ValueError("unknown policy engine operation")
 
     def install_engine_bans(self, raw):
         if not isinstance(raw, list) or not 1 <= len(raw) <= BAN_BATCH:
             raise ValueError("invalid policy engine ban batch")
+        # Charge a minimum per transaction to bound small, expensive nft batches too.
+        clock = time.monotonic()
+        self.ban_budget = min(4096, self.ban_budget + max(0, clock - self.ban_budget_at) * 4096 / 60)
+        self.ban_budget_at = clock
+        cost = max(32, len(raw))
+        if self.ban_budget < cost:
+            raise ValueError("policy engine local ban budget exhausted")
+        self.ban_budget -= cost
         now = time.time()
         sources = {source.name: source for source in self.config.sources if source.ingress == "direct"}
         rules = {rule.name: rule for rule in self.config.rules}
@@ -4000,6 +4099,7 @@ class RemoteRuntime(Runtime):
         super().__init__(config, Audit(config.graylog, component="instance"))
         self.firewall = firewall
         self.generation = message["generation"]
+        self.unban_cursor = message.get("unban_cursor")
         self.trial = message["trial"]
         self.votes = []
         self.warn_at = 0
@@ -4028,7 +4128,8 @@ class RemoteRuntime(Runtime):
         for trial, target, expiry in rows:
             source, event, rule, _ = self.pending[(trial, target)]
             messages.append([str(event.client), source.name, rule.name, expiry])
-        reply = self.firewall.request("bans", generation=self.generation, rows=messages)
+        fields = {} if self.unban_cursor is None else {"unban_cursor": self.unban_cursor}
+        reply = self.firewall.request("bans", generation=self.generation, rows=messages, **fields)
         # Older firewall workers acknowledged the operation without listing the installed targets.
         return set(reply["applied_bans"]) if "applied_bans" in reply else None
 
@@ -4057,9 +4158,23 @@ class RemoteRuntime(Runtime):
         if self.log_sources_supported and monotonic >= self.report_sources_at:
             fields["log_sources"] = self.log_source_status(monotonic)
             self.report_sources_at = monotonic + SOURCE_HEALTH_INTERVAL
+        if self.unban_cursor is not None:
+            fields["unban_cursor"] = self.unban_cursor
         message = self.firewall.request("policy", generation=self.generation, **fields)
         self.log_sources_supported = message.get("log_sources_supported") is True
         if message["generation"] == self.generation:
+            if message.get("preflight_required"):
+                self.check_trial_sources(self.config, message, self.data)
+            if message.get("reset_bans"):
+                self.recent.clear()
+                self.pending.clear()
+                self.pending_count.clear()
+            for target, trial in message.get("unbans", ()):
+                ip = address(target)
+                self.recent.pop(("direct", ip), None)
+                if (trial, ip) in self.pending:
+                    self.pop_pending((trial, ip))
+            self.unban_cursor = message.get("unban_cursor")
             if self.fleet_probe:
                 self.fleet_probe.pulse = message.get("pulse") if self.config.pulse and self.config.pulse.get("report_to_fleet") else None
             return
@@ -4074,8 +4189,8 @@ class RemoteRuntime(Runtime):
             return
         if message["trial"] and self.fleet_probe:
             self.fleet_probe.set_vote_policy(True)
-        candidate = Config(raw=message["config"])
         try:
+            candidate = Config(raw=message["config"])
             data, versions = load_policy_data(candidate)
             self.check_trial_sources(candidate, message, data)
         except (OSError, ValueError, KeyError, zipfile.BadZipFile, csv.Error):
@@ -4085,10 +4200,13 @@ class RemoteRuntime(Runtime):
         self.trial = message["trial"]
         self.switch(candidate, data, versions)
         self.generation = message["generation"]
+        self.unban_cursor = message.get("unban_cursor")
 
     def check_trial_sources(self, config, message, data):
         if message["trial"] and doctor(config, data, self.audit, inspect_kernel=False):
             raise ValueError("the policy engine could not read the trial inputs")
+        if message.get("preflight_required"):
+            self.firewall.request("trial-ready", generation=message["generation"])
 
     def poll_policy(self):
         try:
@@ -4450,7 +4568,9 @@ def doctor(config, data, audit, *, inspect_sources=True, inspect_kernel=True):
         try:
             checked_credentials(config)
             if config.fleet_quorum is not None:
-                probe_module().QuorumProof(config.fleet_quorum)
+                proof = probe_module().QuorumProof(config.fleet_quorum)
+                if proof.keys and config.fleet_reportedip:
+                    audit.emit("fleet_reportedip_outside_quorum", 4)
         except (OSError, ValueError) as error:
             audit.emit("fleet_config_invalid", 3, detail=error_text(error))
             errors += 1
@@ -4551,7 +4671,8 @@ class Listener:
 
     @property
     def loopback(self):
-        return self.bind not in ("", "*") and address(self.bind.split("%", 1)[0]).is_loopback
+        ip = self.bind.partition("%")[0]
+        return ip not in ("", "*") and address(ip).is_loopback
 
     @property
     def management(self):
@@ -4575,7 +4696,8 @@ class Listener:
 
 
 def local_command(*args):
-    return subprocess.run(args, capture_output=True, text=True, timeout=8, check=True).stdout
+    return subprocess.run(args, capture_output=True, text=True, errors="replace" if args[0] == "ss" else "strict",
+                          timeout=8, check=True).stdout
 
 
 def host_listeners(output, *, preserve_zone=False):
@@ -4594,6 +4716,9 @@ def host_listeners(output, *, preserve_zone=False):
         if preserve_zone and separator:
             bind += separator + zone.rstrip("]")
         yield Listener(columns[0], int(port), bind, owner)
+        # The host default is not evidence of this individual socket's IPv4 reachability.
+        if ip.strip("[]") in ("*", "::") and len(columns) == 7 and "v6only:0" in columns[6].split():
+            yield Listener(columns[0], int(port), "0.0.0.0" + bind[len(ip.strip("[]")):], owner)
 
 
 def docker_listeners(containers):
@@ -4611,7 +4736,8 @@ def docker_listeners(containers):
 
 
 def publication_approval(config, item):
-    bind = address(item.bind.split("%", 1)[0]) if item.bind not in ("", "*") else None
+    raw = item.bind.partition("%")[0]
+    bind = address(raw) if raw not in ("", "*") else None
     if item.loopback:
         return "loopback"
     if config.destinations and bind and not any(
@@ -4690,10 +4816,12 @@ def watchdog_inventory(docker_socket):
     for family, wildcard in ((4, "0.0.0.0"), (6, "::")):
         label = f"host_ipv{family}"
         try:
-            data = watchdog.command_output(("ss", f"-{family}", "-H", "-lntup"), time.monotonic() + 2)
+            options = "-lntupe" if family == 6 else "-lntup"
+            data = watchdog.command_output(("ss", f"-{family}", "-H", options), time.monotonic() + 2)
             rows = set()
             for item in host_listeners(data, preserve_zone=True):
-                bind = wildcard if item.bind in ("", "*") else item.bind
+                addr, sep, zone = item.bind.partition("%")
+                bind = wildcard + sep + zone if addr in ("", "*") else item.bind
                 target = watchdog.endpoint("host", item.protocol, item.port, bind)
                 if target:
                     rows.add(target)
@@ -4781,7 +4909,7 @@ def watchdog_auto_sign(args):
     result = shadow.assess(args.view, args.state, args.model_socket, int(time.time()), grants=grants)
     if evidence := result.pop("approval", None):
         grant = grants[evidence]
-        action = watchdog_response.sign_hold(key, secrets.token_hex(16), grant["probe"], grant["target"],
+        action = watchdog_response.sign_hold(key, result.pop("approval_id"), grant["probe"], grant["target"],
                                              grant["revision"], evidence, int(time.time()), grant["seconds"])
         watchdog.write_document(args.output, action, mode=0o640)
         result["approval_id"] = action["id"]
@@ -5197,6 +5325,14 @@ def fleet_join(config_path, args):
 
 
 def refresh_fleet_feed(path, audit):
+    if current_thread() is not main_thread():
+        # Signal deadlines belong to the main thread. Isolate a background refresh from Fleet requests.
+        try:
+            subprocess.run([sys.executable, "-E", "-s", __file__, "fleet", "--state", str(path), "refresh-reportedip"],
+                           check=True, timeout=175, stdin=subprocess.DEVNULL)
+        except subprocess.SubprocessError as error:
+            raise OSError("Fleet feed refresh failed or timed out") from error
+        return
     config = Config(raw={"reputation": {"reportedip_file": str(path.with_name(probe_module().REPORTEDIP_NAME))}})
     if os.geteuid() == 0:
         state = path.parent.stat()
@@ -5303,7 +5439,8 @@ def fleet_command(args, audit):
         return 0
     if args.fleet_action in ("watchdog-action-status", "watchdog-withdraw"):
         withdraw = args.id if args.fleet_action == "watchdog-withdraw" else None
-        outcome = coordinator_module().watchdog_action_status(state, int(time.time()), withdraw=withdraw)
+        outcome = coordinator_module().watchdog_action_status(state, int(time.time()), withdraw=withdraw,
+                                                             probe=getattr(args, "probe", None))
         if withdraw is not None:
             audit.emit("fleet_watchdog_withdrawn", **outcome)
         else:
@@ -5335,7 +5472,7 @@ def fleet_command(args, audit):
             if reportedip and not os.getenv("FLEET_INTEGRATION_ADMINS"):
                 Thread(target=fleet_feed_worker, args=(state, audit), name="fleet-reportedip", daemon=True).start()
             if args.watchdog_view:
-                Thread(target=coordinator_module().exposure_view_worker, args=(state, args.watchdog_view, audit, export_stop),
+                Thread(target=coordinator_module().exposure_view_worker, args=(state, args.watchdog_view, audit, export_stop, bool(args.watchdog_approval)),
                        name="fleet-watchdog-view", daemon=True).start()
             if args.watchdog_approval:
                 Thread(target=watchdog_approval_worker, args=(state, args.watchdog_approval, audit, export_stop),
@@ -5404,7 +5541,8 @@ def fleet_arguments(commands):
     exporter.add_argument("--output", type=absolute, required=True, help="output path in a private operator directory")
     schedule = actions.add_parser("watchdog-schedule", help="queue one signed temporary hold for an enrolled probe")
     schedule.add_argument("--file", type=absolute, required=True, help="private file from watchdog-sign")
-    actions.add_parser("watchdog-action-status", help="show the latest watchdog request and the probe's receipt")
+    status = actions.add_parser("watchdog-action-status", help="show the latest watchdog request and the probe's receipt")
+    status.add_argument("--probe", help="filter by enrolled name")
     actions.add_parser("watchdog-withdraw", help="stop delivery of one queued watchdog request").add_argument("id")
     initialize = actions.add_parser("init", help="initialize a coordinator and generate its dashboard password")
     initialize.add_argument("--url", default=os.environ.get("FLEET_PUBLIC_URL"),
@@ -5481,7 +5619,9 @@ def write_guard_file(path, content):
 @contextmanager
 def http_guard_reload_lock(proxy):
     uid = os.geteuid()
-    directory = Path("/run/mojatinysec-http") if not uid else Path(f"/tmp/.mojatinysec-http-guard-{uid}")
+    runtime = Path(f"/run/user/{uid}")
+    directory = Path("/run/mojatinysec-http") if not uid else (
+        runtime if runtime.is_dir() else Path.home()) / ".mojatinysec-http"
     directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:

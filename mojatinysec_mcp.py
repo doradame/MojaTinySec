@@ -14,7 +14,7 @@ VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 MAX_FRAME = 16384
 MAX_PROBES = 128
-MAX_VIEW = MAX_PROBES * (watchdog.MAX_SNAPSHOT_BYTES + 128) + 512
+MAX_VIEW = MAX_PROBES * (watchdog.MAX_SNAPSHOT_BYTES + 128) + 32768
 TOOL_SCHEMAS = [
     {"name": "fleet_status", "description": "List probe connectivity and the freshness of exposure observations.",
      "inputSchema": {"type": "object", "additionalProperties": False}, "annotations": {"readOnlyHint": True}},
@@ -26,7 +26,9 @@ TOOL_SCHEMAS = [
 
 
 def validate_view(raw):
-    if (not isinstance(raw, dict) or raw.keys() != {"exported_at", "probes"}
+    if (not isinstance(raw, dict) or raw.keys() - {"admissions"} != {"exported_at", "probes"}
+            or not isinstance(raw.get("admissions", []), list) or len(raw.get("admissions", [])) > 400
+            or any(not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key) for key in raw.get("admissions", []))
             or type(raw["exported_at"]) is not int or not 1 <= raw["exported_at"] < 2**53
             or not isinstance(raw["probes"], list) or len(raw["probes"]) > MAX_PROBES):
         raise ValueError("invalid Fleet exposure view")
@@ -41,7 +43,7 @@ def validate_view(raw):
             raise ValueError("invalid probe identity or timestamp in exposure view")
         labels.add(label)
         probes.append({**entry, "summary": watchdog.validate_summary(summary) if summary is not None else None})
-    return {"exported_at": raw["exported_at"], "probes": probes}
+    return {**raw, "probes": probes}
 
 
 def read_view(path):

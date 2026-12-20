@@ -21,3 +21,5 @@ RUN apk add --no-cache --upgrade \
         libcrypto3=3.5.10-r0 libssl3=3.5.10-r0
 COPY --from=build --chmod=0755 /out/caddy /usr/bin/caddy
 COPY --from=build --chmod=0644 /src/caddy/LICENSE /usr/share/licenses/caddy/LICENSE
+
+USER 10001:10001

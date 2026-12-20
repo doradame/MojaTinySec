@@ -26,7 +26,7 @@ class Users(yaml.SafeLoader):
 
 
 def add_user(path, username, email, password, *, validate_only=False):
-    if (not re.fullmatch(r"[A-Za-z0-9_.@+:-]{1,128}", username)
+    if (username.lower() in ("system", "basic-reader") or not re.fullmatch(r"[A-Za-z0-9_.@+:-]{1,128}", username)
             or len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
             or not email.isprintable() or not validate_only and not 15 <= len(password) <= 1024):
         raise ValueError("Check the username, mailbox and password length (15 to 1024 characters)")

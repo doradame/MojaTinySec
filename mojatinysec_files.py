@@ -3,11 +3,27 @@
 
 import errno
 import os
+import signal
 import stat
 from contextlib import contextmanager
 from pathlib import Path
 
 ACCESS_ACL = "system.posix_acl_access"
+
+
+@contextmanager
+def download_deadline(seconds=75):
+    """Bound elapsed transfer time as well as each urllib socket operation."""
+    def expired(*_):
+        raise TimeoutError("feed download exceeded its overall deadline")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 @contextmanager

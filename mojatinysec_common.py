@@ -38,7 +38,7 @@ def build_version():
     build = hashlib.sha256()
     for path in [entry if entry.is_file() else ROOT / "mojatinysec", *(ROOT / f"mojatinysec_{m}.py" for m in modules)]:
         build.update(hashlib.sha256(path.read_bytes()).digest())
-    return "0.3.0-rc.2.dev+" + build.hexdigest()[:12]
+    return "0.3.0-rc.3.dev+" + build.hexdigest()[:12]
 
 
 VERSION = build_version()
@@ -66,6 +66,8 @@ def read_secret(path, limit=8192, *, systemd_credential=False):
         credential = (systemd_credential and stat.S_IMODE(mode) == 0o440
                       and info.st_uid in (0, os.geteuid())
                       and os.fstatvfs(file.fileno()).f_flag & os.ST_RDONLY)
+        if info.st_uid not in (0, os.geteuid()):
+            raise ValueError("Fleet Guard secret must belong to root or the service account")
         if not stat.S_ISREG(mode) or (mode & 0o077 and not credential):
             raise ValueError("Fleet Guard secrets require a regular file with mode 0600 or stricter")
         data = file.read(limit + 1)

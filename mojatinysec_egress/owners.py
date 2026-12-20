@@ -46,7 +46,7 @@ def identity(cgroup, aliases, started, exe, namespace):
 
 
 def process(pid):
-    stat = (pid / "stat").read_text().rsplit(")", 1)[1].split()
+    stat = (pid / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
     cg = next((line[3:] for line in (pid / "cgroup").read_text().splitlines() if line.startswith("0::")), "")
     return stat[19], cg, (pid / "ns/net").stat().st_ino
 
@@ -58,9 +58,10 @@ def local(net):
         for i, line in enumerate(f):
             if i >= 16384:
                 raise ValueError("IPv4 table truncated")
-            if line.endswith("/32 host LOCAL\n"):
+            if line.lstrip().startswith("|-- "):
+                last = line.split()[-1]
+            elif line.endswith("/32 host LOCAL\n"):
                 addresses.add(str(ipaddress.IPv4Address(last)))
-            last = line.split()[-1]
     if (net / "if_inet6").exists():
         with (net / "if_inet6").open() as f:
             for i, line in enumerate(f):
@@ -176,10 +177,10 @@ class Owners:
                 subset = {k for k in keys if k[1] in ips}
                 if not subset:
                     continue
-                before = (pid / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                before = (pid / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[19]
                 found = socket_rows(pid / "net", subset, deadline)
                 match = CONTAINER.search((pid / "cgroup").read_text())
-                after = (pid / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                after = (pid / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[19]
                 if before != after or not match or match[1] != cid:
                     raise ValueError("container changed")
                 for k, inodes in found.items():

@@ -736,9 +736,13 @@ class FeedStatusTests(unittest.TestCase):
         script = script.replace('"/usr/local/sbin"', repr(str(ROOT)))
         environment = {**os.environ, "PATH": str(self.directory) + ":" + os.environ["PATH"],
                        "TEST_ARCHIVE": str(archive), "COUNT_FILE": str(counter)}
+        sentinel = self.directory / "keep"
+        sentinel.write_text("unchanged")
+        (self.directory / ".dbip-update.lock").symlink_to(sentinel)
         for _ in range(2):
             result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=environment, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sentinel.read_text(), "unchanged")
         self.assertEqual(counter.read_text(), "request\n")
         self.assertEqual(current.read_bytes(), archive.read_bytes())
         baseline = self.directory / "previous.csv.gz"

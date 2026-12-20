@@ -12,6 +12,8 @@ services:
     pids_limit: 64
     environment:
       FLEET_PUBLIC_URL: "https://${FLEET_FQDN:?Set FLEET_FQDN}:${FLEET_HTTPS_PORT:-8443}"
+      FLEET_WATCHDOG_SLOTS: "${FLEET_WATCHDOG_SLOTS:-1}"
+      FLEET_VOTER_KEYS: "${FLEET_VOTER_KEYS:-}"
       FLEET_REPORTEDIP: "${FLEET_REPORTEDIP:-0}"
     command: [serve, --bind, 0.0.0.0, --port, "8443", --tls-cert, /tls/fullchain.pem, --tls-key, /tls/privkey.pem]
     ports:

@@ -100,7 +100,7 @@ class FleetTests(unittest.TestCase):
         with hub.Coordinator(0, self.state) as server:
             with patch.object(fleet.time, "time", return_value=self.now):
                 early = self.sync_http(server, node, payload)
-            self.assertEqual(early["signal_ack"], fleet.signal_receipt([event]))
+            self.assertNotIn("signal_ack", early)
             self.assertNotIn("vote_signatures_ack", early)
             with hub.database(self.state) as db:
                 self.assertIsNone(db.execute("SELECT seen FROM signals WHERE probe='alpha'").fetchone())
@@ -283,7 +283,7 @@ class FleetTests(unittest.TestCase):
             occupied = hub.peer_network("2001:db8:61::10")
             try:
                 server.admit_peer(occupied, 1)
-                for peer, expected in (("2001:db8:61::11", 429), ("2001:db8:62::11", 200), (None, 200)):
+                for peer, expected in (("2001:db8:61::11", 429), ("2001:db8:62::11", 200), (None, 403)):
                     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + node}
                     if peer:
                         headers[fleet.EDGE_PEER_HEADER] = peer
@@ -390,6 +390,9 @@ class FleetTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 sec.common.generate_vote_key(key_path)
         settings = {"realm": "test-fleet", "trusted_keys": keys, "max_vote_age": 60}
+        with patch.dict(hub.os.environ, FLEET_VOTER_KEYS=json.dumps({"realm": "test-fleet", "trusted_keys": keys})):
+            with hub.Coordinator(0, self.state) as server:
+                self.assertEqual(set(server.voters.keys), set(keys))
         receiver = fleet.QuorumProof(settings)
         proof_state = self.path / "proof-state.json"
         def persist(content):
@@ -399,10 +402,15 @@ class FleetTests(unittest.TestCase):
         event = {"ip": ip, "rule": "probe", "stamp": self.now}
         default = {"signals": [event], "feed_version": None, "mode": "observe", "applied": 0}
         strict_sync = dict(default, signals=[], quorum_proof=True)
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            hub.sync(self.state, tokens["alpha"], dict(default, vote_signatures=signers["bravo"].sign([event])),
+                     self.now, voters=receiver)
+        with hub.database(self.state) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM signal_attestations").fetchone())
         self.send(tokens["charlie"], event)
         def signed_sync(label):
             payload = dict(default, vote_signatures=signers[label].sign([event]))
-            return hub.sync(self.state, tokens[label], payload, self.now)[1]
+            return hub.sync(self.state, tokens[label], payload, self.now, voters=receiver)[1]
         self.assertEqual(signed_sync("alpha"), [{"ip": ip, "expires": self.now + 120}])
         self.assertEqual(hub.sync(self.state, tokens["charlie"], strict_sync, self.now)[1], [])
         self.assertEqual(signed_sync("bravo"), [{"ip": ip, "expires": self.now + 120}])
@@ -466,6 +474,21 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(requests[4], requests[1])
         self.assertEqual(requests[5]["signals"], [])
         audit.emit.assert_any_call("fleet_signal_ack_unconfirmed", 4, count=1)
+
+    def test_clock_error_keeps_acknowledged_vote_for_retry(self):
+        probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock())
+        probe.signal("8.8.8.8", "probe", self.now)
+        requests = []
+        def reply(_url, _path, payload, _secret):
+            requests.append(payload["signals"])
+            if len(requests) == 2:
+                probe.close()
+            return {"coordinator": fleet.identity(), "signal_ack": fleet.signal_receipt(payload["signals"]),
+                    "server_time": int(time.time()) - (40 if len(requests) == 1 else 0), "leases": []}
+        with patch.object(fleet, "request", side_effect=reply), patch.object(probe.stopping, "wait"):
+            probe.run()
+        self.assertTrue(requests[0])
+        self.assertEqual(requests[0], requests[1])
 
     def test_probe_retries_unacknowledged_signals_and_accepts_separate_receipts(self):
         probe = fleet.Probe(self.url, secrets.token_urlsafe(32), "observe", False, None, Mock())
@@ -1091,6 +1114,30 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(request.call_args.args[2]["watchdog"], snapshot)
             probe.exchange(payload, None)
             self.assertNotIn("watchdog", request.call_args.args[2])
+
+    def test_separate_watchdog_budgets_and_redacted_admissions(self):
+        summary = self.exposure_summary()
+        endpoint, = fleet.watchdog.confirmed_exposures(summary)
+        with patch.dict(hub.os.environ, FLEET_WATCHDOG_SLOTS="2"):
+            for number, label in enumerate(("alpha", "beta", "gamma"), 1):
+                _, node = self.enroll(label)
+                hub.sync(self.state, node, {"mode": "observe", "signals": [], "applied": 0, "feed_version": None,
+                                            "watchdog": summary}, self.now)
+                key, _ = fleet.watchdog.exposure_evidence(label, summary["desired_revision"], endpoint)
+                action = {"action": "hold_port", "id": str(number)*32, "probe": label, "target": "dev-app",
+                          "revision": "b"*64, "evidence": key, "issued_at": self.now,
+                          "expires_at": self.now + 60, "signature": "a"*128}
+                if number == 3:
+                    with self.assertRaisesRegex(ValueError, "fleet watchdog response budget"):
+                        hub.schedule_watchdog_action(self.state, action, self.now)
+                    break
+                self.assertEqual(hub.schedule_watchdog_action(self.state, action, self.now), "queued")
+                with self.assertRaisesRegex(ValueError, "probe watchdog response budget"):
+                    hub.schedule_watchdog_action(self.state, dict(action, id="f"*32), self.now)
+        view = hub.exposure_view(self.state, self.now, admissions=True)
+        self.assertIn(fleet.hash_token("1"*32), hub.mcp.validate_view(view)["admissions"])
+        self.assertEqual(hub.watchdog_action_status(self.state, self.now, withdraw="1"*32)["state"], "withdrawn")
+        self.assertEqual(hub.watchdog_action_status(self.state, self.now, probe="beta")["state"], "queued")
 
     def test_watchdog_action_reaches_only_enrolled_opt_in_probe_with_a_bounded_receipt(self):
         summary = self.exposure_summary()

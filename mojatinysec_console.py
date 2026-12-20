@@ -36,7 +36,7 @@ def language(header):
 
 def query(path, header):
     route, _, raw = path.partition("?")
-    if route != "/" or len(raw) > 512 or "#" in raw:
+    if route != "/" or len(raw) > 2048 or "#" in raw:
         raise ValueError
     fields = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=23, errors="strict") if raw else []
     options = dict(fields)

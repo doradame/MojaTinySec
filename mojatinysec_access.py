@@ -152,13 +152,30 @@ class Access(Actions):
                                        "all": "none", "probes": dict.fromkeys(desk.readers.get(user, []), level) if desk else {}}
         with database(server.path) as db:
             db.executescript(SCHEMA)
-            records = dict(self.defaults)
-            for user, data in db.execute("SELECT username,policy FROM fleet_access"):
-                require(ADMIN_IDENTITY.fullmatch(user))
-                record = json.loads(data)
-                validate(record)
-                records[user] = record
-            self.records = records
+            self.refresh(db)
+
+    def refresh(self, db):
+        retired = {row[0] for row in db.execute("SELECT probe FROM retired_probes")}
+        records = {user: dict(record, probes={p: v for p, v in record["probes"].items() if p not in retired})
+                   for user, record in self.defaults.items()}
+        for user, data in db.execute("SELECT username,policy FROM fleet_access"):
+            require(ADMIN_IDENTITY.fullmatch(user))
+            record = json.loads(data)
+            validate(record)
+            records[user] = record
+        self.records = records
+
+    def current(self, actor):
+        # A separate CLI process can revoke a node without restarting the web service.
+        with database(self.server.path) as db:
+            row = db.execute("SELECT policy FROM fleet_access WHERE username=?", (actor,)).fetchone()
+            if row:
+                return json.loads(row[0])
+            record = self.defaults.get(actor)
+            if record:
+                retired = {row[0] for row in db.execute("SELECT probe FROM retired_probes")}
+                return dict(record, probes={p: v for p, v in record["probes"].items() if p not in retired})
+        return None
 
     def admits(self, actor, peer):
         record = self.records.get(actor)
@@ -186,7 +203,7 @@ class Access(Actions):
         return [r[0] for r in db.execute("SELECT name FROM probes WHERE revoked=0 ORDER BY name")]
 
     def scope(self, actor):
-        record = self.records.get(actor)
+        record = self.current(actor)
         if not record or self.suspended(actor):
             return set()
         if record["all"] == "none":
@@ -205,14 +222,15 @@ class Access(Actions):
         return [r[0] for r in db.execute("SELECT probe FROM rule_readers WHERE username=? ORDER BY probe", (user,))]
 
     def level(self, actor, probe):
-        record = self.records.get(actor)
+        record = self.current(actor)
         if not record or not probe or self.suspended(actor):
             return "none"
         return record["all"] if record["all"] != "none" else record["probes"].get(probe, "none")
 
     @staticmethod
     def revision(db):
-        return str(db.execute("SELECT COALESCE(MAX(revision),0) FROM fleet_access_log").fetchone()[0])
+        return str(db.execute("SELECT COALESCE(MAX(revision),0) + "
+                              "(SELECT COALESCE(SUM(revocations),0) FROM retired_probes) FROM fleet_access_log").fetchone()[0])
 
     def token(self, actor, values, names):
         return self.signature(self.key, actor, [values, names])
@@ -220,6 +238,8 @@ class Access(Actions):
     def render(self, actor, options, now, peer=None):
         require(actor in self.operators)
         with self.lock, database(self.server.path) as db:
+            db.execute("BEGIN")
+            self.refresh(db)
             names = self.names(db)
             revision = self.revision(db)
             log = db.execute("SELECT * FROM fleet_access_log ORDER BY revision DESC LIMIT 20").fetchall()
@@ -243,7 +263,8 @@ class Access(Actions):
         require(lang in ("en", "it") and now <= int(values["expires"]) <= now+900)
         with self.lock, database(server.path) as db:
             require(self.admits(actor, peer))
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN")
+            self.refresh(db)
             names = self.names(db)
             require(len(names) <= MAX_PROBES)
             base = {k: values[k] for k in ("stage", "subject", "revision", "lang", "expires")}
@@ -260,7 +281,8 @@ class Access(Actions):
             if not target:
                 target = values["username"]
                 allowed.add("username")
-                if not ADMIN_IDENTITY.fullmatch(target) or target in self.records:
+                if (not ADMIN_IDENTITY.fullmatch(target) or target.lower() in ("system", "basic-reader")
+                        or target.lower() in {key.lower() for key in self.records}):
                     raise ProfileError(lang, "", True,
                                        "Check the exact SSO username. For an existing profile, select it in Profiles.",
                                        "Controlla il nome utente SSO esatto. Se il profilo esiste già, selezionalo in Profili.")
@@ -297,6 +319,9 @@ class Access(Actions):
                 raise ProfileError(lang, target, not previous,
                                    "Enter up to 32 individual IPs or aligned CIDRs, such as 192.0.2.7 or 192.0.2.0/24.",
                                    "Inserisci fino a 32 IP o reti CIDR allineate, ad esempio 192.0.2.7 o 192.0.2.0/24.") from None
+            if target in self.operators and actor != target and entries != (previous or {}).get("networks", []):
+                raise ProfileError(lang, target, False, "Only this recovery administrator can edit their own networks.",
+                                   "Solo questo amministratore di recupero può modificare le proprie reti.")
             if entries:
                 if peer is None or actor == target and not matches(entries, peer):
                     raise ProfileError(lang, target, not previous,
@@ -312,7 +337,8 @@ class Access(Actions):
                 values.update(stage="apply", expires=str(now+180))
                 values["sig"] = self.token(actor, values, names)
                 return confirmation(lang, target, before, after, values, reduced, bool(previous and self.invite_socket))
-            if previous and self.invite_socket and invites.eligible(self, target):
+            db.commit()
+            if previous and self.invite_socket and invites.valid_user(target):
                 try:
                     invites.control(self.invite_socket, "invalidate", user=target)
                 except (ValueError, OSError):
@@ -320,6 +346,8 @@ class Access(Actions):
                         raise ProfileError(lang, target, False, "Restore the invitation service before changing a profile.",
                                            "Ripristina il servizio inviti prima di modificare il profilo.") from None
                     server.emit("fleet_invitation_invalidation_failed", username=target)
+            db.execute("BEGIN IMMEDIATE")
+            require(base["revision"] == self.revision(db) and names == self.names(db))
             db.execute("INSERT OR REPLACE INTO fleet_access VALUES (?,?)", (target, json.dumps(record)))
             db.execute("DELETE FROM rule_readers WHERE username=?", (target,))
             db.executemany("INSERT INTO rule_readers VALUES (?,?)", [(target, n) for n in definitions])

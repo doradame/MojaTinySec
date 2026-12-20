@@ -107,7 +107,7 @@ Exposure Watchdog summaries and signed responses negotiate separate capabilities
 
 ## Public HTTPS deployments
 
-Fleet Guard supports direct TLS and public TLS termination at a reverse proxy. The coordinator bounds the TLS handshake to five seconds and gives HTTP parsing and response I/O a shared eight-second deadline. It accepts a 32 KiB JSON body within a 64 KiB total input budget. The direct TLS listener has 16 connection slots and permits up to eight connections from one IPv4 address or IPv6 /64. The bundled Caddy gateway supplies the connection's source address, and the coordinator permits up to 12 requests from that source in parallel. Each source shares a rate of 40 admissions per second with a burst of 80, including probes behind the same NAT or IPv6 /64. The coordinator reports the first admission limit immediately. It counts additional limits by reason in `fleet_admission_limited` events and emits pending counts after the 30-second reporting interval, even if traffic has subsided.
+Fleet Guard supports direct TLS and public TLS termination at a reverse proxy. The coordinator bounds the TLS handshake to five seconds and gives HTTP parsing and response I/O a shared eight-second deadline. It accepts a 32 KiB JSON body within a 64 KiB total input budget. There are 16 connection slots. At most 12 can be occupied by dashboard or unauthenticated traffic. A verified join or sync releases its preliminary slot and retains a worker until completion. This leaves capacity for work already authenticated. It cannot guarantee new connections during a distributed flood. Direct TLS allows four concurrent connections per IPv4 address or IPv6 /48. The private Authelia listener requires Caddy to overwrite `X-MojaTinySec-Edge-Peer` with the socket peer on every route and allows six requests per source. Each source shares 40 admissions per second with a burst of 80, including probes behind the same NAT or IPv6 /48. Stagger upgrades and use a buffering gateway on public deployments. Review the [Nginx example](../examples/fleet-nginx.conf) for independent API and dashboard limits. The coordinator reports the first admission limit immediately. It counts additional limits by reason in `fleet_admission_limited` events and emits pending counts after the 30-second reporting interval, even if traffic has subsided.
 
 The probe uses a four-second HTTPS transport timeout. The bundled HTTPS smoke test uses that same value as its end-to-end sync budget. Dashboard reads finish their SQLite transaction before decoding probe reports, so that part of rendering releases the database for syncs. [Fleet availability verification](security-verification.md#fleet-https-availability)
 
@@ -313,7 +313,7 @@ A probe can require locally trusted Ed25519 evidence before accepting quarantine
 
 The local quorum defaults to two and can require up to ten distinct witnesses. `max_vote_age` defaults to 1,800 seconds and limits the quarantine's effective expiry based on the witness timestamps. Probes can shorten a lease. An unchanged proof cannot extend its accepted expiry or reintroduce a withdrawn or expired lease. The bundled systemd unit preserves this replay history under `/var/lib/mojatinysec` across restarts. A foreground probe without a systemd state directory keeps it in memory. Signed responses carry up to 128 quarantines with up to ten witnesses each. Size the feature using observation on the deployed fleet before enforcing.
 
-A probe configured with `trusted_keys` requires signed evidence even when the coordinator is rolled back. Legacy and signing-only probes keep their existing lease behavior. ReportedIP forwarding has its own local limits. A receiver can use a locally sourced reputation feed if its policy requires independent provenance. The verifying probe still depends on the coordinator for evidence availability, and a quorum of compromised trusted signers can issue a valid proof.
+A probe configured with `trusted_keys` requires signed evidence even when the coordinator is rolled back. Legacy and signing-only probes keep their existing lease behavior. ReportedIP forwarding has its own local limits. Its independent opt-in `fleet.reportedip` defaults to `false`. Enabling it trusts the coordinator to supply reputation entries outside the signed quorum. The probe emits `fleet_reportedip_outside_quorum` at startup and during input checks when both features are enabled. A receiver can use a locally sourced reputation feed if its policy requires independent provenance. The verifying probe still depends on the coordinator for evidence availability, and a quorum of compromised trusted signers can issue a valid proof.
 
 ## Select and review probe rules
 
@@ -390,3 +390,25 @@ The service writes `/run/mojatinysec-services/report.json` atomically. A report 
 ### Disable and roll back
 
 Stop the timer and service with `sudo systemctl disable --now mojatinysec-services.timer` and `sudo systemctl stop mojatinysec-services.service`. Remove `fleet.report_services` through the normal policy workflow before reverting to older probe binaries. Confirm that ordinary sync and the original policy remain active. Remove any dedicated drop-in and the runtime snapshot if retiring collection. The previous report ages out on Fleet.
+
+## Verify witnesses before storing signed votes
+
+The receiving probe always enforces its own `trusted_keys` and `minimum_votes` when configured. For an additional check at the coordinator, set `FLEET_VOTER_KEYS` to a single JSON object with `realm` and `trusted_keys`. Use exactly the public names and distinct lowercase public keys from the receivers. Provide at least two keys. To construct the value from a trusted local policy without printing the rest of the file, use
+
+```sh
+sudo jq -ce '.fleet.quorum_proof | {realm, trusted_keys}' /etc/mojatinysec/config.json
+```
+
+Compare the public keys independently before setting the coordinator environment. Keep private signing keys on their respective probes. Restart or recreate the coordinator and send a controlled signed vote. An unknown signer, a bad signature or a missing signature from a registered voter prevents acceptance of that batch. Existing non-signing probes outside the registry can still participate in legacy quarantines. They cannot provide verified witnesses. Refresh all receivers when rotating keys. Changing this registry clears cached attestations, so wait for fresh evidence.
+
+An empty registry preserves the earlier relay mode. The coordinator emits `fleet_witness_verification_receiver_only` on the first signed vote of that run. Only receivers with their own trust policy verify the evidence in this mode. Configure the registry before relying on witness availability in a mixed-trust fleet.
+
+## Revoke and replace a probe
+
+Revocation removes saved access grants for that name, rule readers and previous voting restrictions. The original ML-DSA pin remains in force. Rotate it deliberately when the device key changes. A new invitation sets the next enrollment's voting mode. Choose an observer invitation for a replacement until it has been checked.
+
+After re-enrollment, review each profile under **Access** and explicitly restore any necessary permissions. Environment-based per-name defaults stay disabled for a retired name. Deployments without Access should provision a fresh name and update the static scopes. A deliberate grant for all current and future probes continues to apply. Review that grant and the retained history before reusing a name.
+
+## Back up a running coordinator
+
+Fleet and invitation storage use SQLite write-ahead logging. Keep each database and its directory on local writable storage owned by the service account. Use SQLite's online backup API or stop all writers before copying the complete state directories, including any `-wal` and `-shm` siblings. Copying a live database file alone can miss accepted writes. Preserve separate signing keys, token files and authentication state with their original ownership. Restore into an isolated location first and check permissions, enrollment and a signed heartbeat.

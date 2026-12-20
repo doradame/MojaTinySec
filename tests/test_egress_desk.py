@@ -82,7 +82,7 @@ class EgressDeskTests(unittest.TestCase):
         try:
             c.request("GET" if form is None else "POST", "/admin/egress" if form else (url or self.url),
                       None if form is None else urlencode(form),
-                      {fleet.ADMIN_PROXY_HEADER: actor, "Origin": origin or self.origin,
+                      {fleet.EDGE_PEER_HEADER: "192.0.2.1", fleet.ADMIN_PROXY_HEADER: actor, "Origin": origin or self.origin,
                        "Content-Type": "application/x-www-form-urlencoded"})
             response = c.getresponse()
             self.response_headers = response.headers
@@ -274,7 +274,7 @@ class EgressDeskTests(unittest.TestCase):
             conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
             try:
                 conn.request("POST", "/v1/sync", json.dumps({"peer_blocks": receipt}),
-                             {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                             {fleet.EDGE_PEER_HEADER: "192.0.2.1", "Authorization": "Bearer " + token, "Content-Type": "application/json"})
                 response = conn.getresponse()
                 return response.status, json.loads(response.read())
             finally:
@@ -341,8 +341,8 @@ class EgressDeskTests(unittest.TestCase):
         self.assertEqual(self.fetch(form=old)[0], 403)
         self.assertFalse(poll(new)["rules"])
         self.assertEqual(self.fetch(form=old)[0], 403)
-        self.assertEqual(self.fetch(form=preview("8.8.8.8"))[0], 303)
-        self.assertEqual(len(poll(new)["rules"]), 1)
+        self.assertFalse(self.desk.can_write("alice", "demo", block=True))
+        self.assertNotIn("demo", self.desk.authorized("alice"))
         hub.revoke(self.state, "demo", self.now)
         _, invite = fleet.decode_invite(hub.create_invite(self.state, "demo", self.now))
         replacement = secrets.token_urlsafe(32)
@@ -358,7 +358,7 @@ class EgressDeskTests(unittest.TestCase):
             try:
                 payload = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None, "egress": batch}
                 conn.request("POST", "/v1/sync", json.dumps(payload),
-                             {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                             {fleet.EDGE_PEER_HEADER: "192.0.2.1", "Authorization": "Bearer " + token, "Content-Type": "application/json"})
                 response = conn.getresponse()
                 return response.status, json.loads(response.read())
             finally:

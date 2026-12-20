@@ -83,6 +83,18 @@ class AccessTests(unittest.TestCase):
         approved = self.review(form)
         self.assertEqual(self.request(data=approved)[0], 303)
 
+    def test_revocation_removes_live_and_stored_probe_grants(self):
+        self.apply(self.form("legacy", operator="1", p0="block", p1="manage"))
+        self.assertEqual(self.server.access.level("legacy", "alpha"), "block")
+        hub.set_vote_permission(self.path, "alpha", False)
+        hub.revoke(self.path, "alpha")
+        self.enroll("alpha")
+        self.assertEqual(self.server.access.level("legacy", "alpha"), "none")
+        self.assertEqual(self.server.access.level("owner", "alpha"), "none")
+        self.assertEqual(self.server.access.level("legacy", "beta"), "manage")
+        with hub.database(self.path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM probe_vote_blocks WHERE probe='alpha'").fetchone())
+
     def test_definitions_have_independent_reviewed_grants_and_no_export(self):
         from test_pq_rules import report, synthetic
 
@@ -146,6 +158,14 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.request(data=confirmed)[0], 403)
         self.assertIn("test@example.org", self.request()[1])
         self.assertEqual(self.server.desk.authorized("test@example.org"), {"alpha"})
+
+    def test_internal_names_case_aliases_and_recovery_networks(self):
+        for username in ("Owner", "system", "basic-reader"):
+            self.assertNotEqual(self.request(data=self.form(username=username))[0], 303)
+            self.assertNotIn("Conferma modifiche", self.request(data=self.form(username=username))[1])
+        self.server.access.operators = {"owner", "legacy"}
+        form = self.form("legacy", operator="1", networks="192.0.2.9")
+        self.assertNotIn("Conferma modifiche", self.request(data=form)[1])
 
     def test_roles_per_probe_protected_owner_and_suspension(self):
         desk = self.server.desk

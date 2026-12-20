@@ -277,6 +277,16 @@ class ResilienceTests(unittest.TestCase):
                                         "database": str(dbip), "format": "dbip"}})
         self.assertEqual(sec.Data(config).geo, {4: ("192.0.2.0/24",), 6: ("2001:db8::/112",)})
 
+    def test_path_decoding_depends_on_log_format_and_application(self):
+        self.assertEqual(sec.normalized_path("/api/%2e%2e/login", decoded=True), "/api/%2e%2e/login")
+        self.assertEqual(sec.normalized_path("/api/%2e%2e/login"), "/login")
+        self.assertEqual(sec.normalized_path("/api;x/login;y"), "/api;x/login;y")
+        self.assertEqual(sec.normalized_path("/api;x/login;y", strip_parameters=True), "/api/login")
+
+    def test_deadline_is_independent_of_socket_reads(self):
+        with self.assertRaises(TimeoutError), sec.download_deadline(0.01):
+            time.sleep(0.2)
+
     def test_mixed_family_dbip_reload_keeps_last_good_policy(self):
         feed = self.root / "countries.csv"
         feed.write_text("192.0.2.0,192.0.2.255,IT\n")
@@ -286,6 +296,9 @@ class ResilienceTests(unittest.TestCase):
         feed.write_text("192.0.2.0,2001:db8::ffff,IT\n")
         with patch.object(sec, "nft") as nft, patch.object(sec, "local_addresses", return_value=set()):
             runtime.refresh()
+            with patch.object(sec, "load_policy_data") as load:
+                runtime.refresh()
+                load.assert_not_called()
             nft.assert_not_called()
         self.assertIs(runtime.data, original)
         self.assertEqual(runtime.audit.emit.call_args.args[0], "data_reload_failed")

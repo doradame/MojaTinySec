@@ -78,6 +78,7 @@ class ConsoleTests(unittest.TestCase):
     def request(self, path="/", actor="alice", form=None, **headers):
         if actor:
             headers[fleet.ADMIN_PROXY_HEADER] = actor
+        headers.setdefault(fleet.EDGE_PEER_HEADER, "192.0.2.1")
         method = "POST" if form is not None else "GET"
         if form is not None:
             headers.setdefault("Origin", self.origin)

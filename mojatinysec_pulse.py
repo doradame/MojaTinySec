@@ -82,6 +82,8 @@ def collect(proc, interfaces, previous, elapsed):
             counters["cpu"] = ticks
             if "cpu" in previous:
                 delta = [a - b for a, b in zip(ticks, previous["cpu"], strict=True)]
+                # Linux iowait can decrease independently of counter resets.
+                delta[4] = max(0, delta[4])
                 if min(delta) >= 0:
                     values["cpu_pct"] = used(sum(delta), sum(delta[3:5]))
     except ERRORS:

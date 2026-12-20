@@ -63,3 +63,9 @@ Write one object per line, followed by a newline. Keep query strings, cookies, c
 | `event` | Optional application event name. The default is `access`. |
 
 An application can emit an event such as `login_failed` when its HTTP status does not distinguish authentication failures. Make sure the application producer has a trusted way to preserve the client and peer fields from the actual ingress. Protect the log file and its parent directory from modification by unrelated users or workloads.
+
+## Match paths as routed
+
+Use Apache `%U` for the parsed path and the documented raw request fields for Nginx and Caddy. The Apache reader preserves literal percent escapes left after the server's first decoding pass. If your application discards semicolon parameters on each path segment, set `"strip_path_parameters": true` on that source. This turns `/account;v=1/login` into `/account/login` before path matching. The default preserves semicolons. Replay representative routes before enabling enforcement.
+
+With mixed ingress the detector reserves three quarters of its history for direct sources. A single ingress class can use the full budget. Graylog receives Watchdog request identifiers as `_request_id` in GELF. Update any extractors that expected `_id`.

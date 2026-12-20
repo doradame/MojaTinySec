@@ -35,7 +35,9 @@ class ShortAttribution(unittest.TestCase):
             self.assertEqual(short.lookup_id(record.get, key, self.stamp), 0)
 
     def test_stale_future_ambiguous_and_unknown_are_rejected(self):
-        for item in ((self.stamp-short.MAX_AGE-1, 1, 1), (self.stamp+1, 1, 1), (self.stamp, 0, 1), (self.stamp, 1, 0)):
+        stale = (self.stamp-short.MAX_AGE-1, 1, 1)
+        self.assertIsNone(short.lookup_id(Mock(return_value=stale), self.key, self.stamp))
+        for item in ((self.stamp+1, 1, 1), (self.stamp, 0, 1), (self.stamp, 1, 0)):
             self.assertEqual(short.lookup_id(Mock(return_value=item), self.key, self.stamp), 0)
 
     def match(self, label, active=None, group=44):

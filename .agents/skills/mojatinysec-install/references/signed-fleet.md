@@ -19,3 +19,10 @@ Use the [signed inventory guide](../../../../docs/rule-inventory.md) for the com
 6. If a heartbeat fails, check time, service permissions, the provider, proxy and key fingerprints. If only reports fail, check the last report time and `fleet_snapshot_rejected` locally. Keep all other probes unchanged until the first identity passes.
 
 For [planned rotation](../../../../docs/rule-inventory.md#planned-probe-key-rotation), confirm old and replacement fingerprints and the maintenance window. Keep the old profile until two successful syncs. For suspected compromise revoke and replace the identity. Never roll a pinned deployment back to software unaware of the signature requirement. Keep a matched offline recovery set.
+
+## Verify voters and reputation trust
+
+1. Confirm synchronization to within 30 seconds. Reserve a live invitation or confirm the active enrollment before pinning. An authenticated HTTP 400 can trigger a signed retry without optional reports. An unsigned failure requires checking both builds, the gateway and pins. Never drop signing to restore a dashboard.
+2. Distinguish the ML-DSA channel identity from the Ed25519 voter identity. Inspect the receiver's `realm`, `minimum_votes` and `trusted_keys`. For coordinator checks use [the public registry](../../../../docs/fleet.md#verify-witnesses-before-storing-signed-votes). Compare public keys independently. Populate `FLEET_VOTER_KEYS` only with the approved realm and public keys. Verify all participating signers before enabling it. Check for `fleet_witness_verification_receiver_only` on a legacy relay.
+3. Check `fleet.reportedip` separately. Explain `fleet_reportedip_outside_quorum` and offer local reputation feeds when the coordinator must lack unilateral feed authority. Preserve the existing choice until the operator approves a change.
+4. Confirm two fresh syncs and verify one controlled vote against the intended receiver policy. Check `fleet_signal_ack_unconfirmed` and `fleet_optional_sync_rejected`. Report which data was accepted, which decisions remain local and whether a queue is retrying.

@@ -74,7 +74,9 @@ def lookup_id(read, key, stamp):
         row = read(struct.pack("=I", second) + suffix)
         if row is not None:
             first, cookie, group = row
-            if not group or not cookie or not 0 <= stamp-first <= MAX_AGE:
+            if stamp - first > MAX_AGE:
+                continue  # Stale evidence cannot invalidate a current socket match.
+            if not group or not cookie or stamp < first:
                 return 0
             candidates.add((cookie, group))
     if not candidates:

@@ -69,7 +69,7 @@ class IntegrationTests(unittest.TestCase):
         client = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
         try:
             client.request("GET" if form is None else "POST", path or ("/admin/integrations" if form else self.settings),
-                           None if form is None else urlencode(form), {fleet.ADMIN_PROXY_HEADER: actor,
+                           None if form is None else urlencode(form), {fleet.EDGE_PEER_HEADER: "192.0.2.1", fleet.ADMIN_PROXY_HEADER: actor,
                            "Content-Type": "application/x-www-form-urlencoded", "Origin": origin or self.origin})
             reply = client.getresponse()
             body = reply.read().decode()

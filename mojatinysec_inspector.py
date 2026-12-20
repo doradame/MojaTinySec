@@ -278,6 +278,10 @@ class Client:
         feedback = fields.get("kind") == "feedback"
         if feedback:
             decision, at = fields.pop("decision", ""), fields.pop("at", "")
+            if at:
+                if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}", at):
+                    raise ValueError
+                datetime.strptime(at, "%Y-%m-%dT%H:%M")
         if (not self.trusted or set(fields) != {"case", "probe", "kind", "job", "lang", "key", "expires"}
                 or not sig.isascii() or not hmac.compare_digest(sig, Actions.signature(self.key, actor, fields))
                 or not now <= int(fields["expires"]) <= now + 600):

@@ -263,6 +263,13 @@ if [ "$2" = probe ]; then install -m 0644 transport.py {shlex.quote(str(transpor
         self.assertEqual((backup / executable.relative_to("/")).read_text(), "before installation\n")
         self.assertEqual((backup / record.relative_to("/")).read_text(), "previous receipt\n")
 
+    def test_keys_must_be_protected_regular_files(self):
+        alias = self.root / "linked-signers"
+        alias.symlink_to(self.signers)
+        self.assertNotEqual(self.prepare("v1.2.3", signers=alias).returncode, 0)
+        self.signers.chmod(0o666)
+        self.assertNotEqual(self.prepare("v1.2.3").returncode, 0)
+
     def test_rejects_unsigned_untrusted_and_mismatched_tags(self):
         self.git("tag", "v2-lightweight")
         self.git("tag", "-a", "v2-unsigned", "-m", "unsigned fixture")

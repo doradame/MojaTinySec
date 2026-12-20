@@ -22,9 +22,13 @@ LIMIT = 32
 TABLE = "inet mts_peer_blocks"
 # Both endpoints of a supernet can be public while its middle includes a LAN.
 NON_PUBLIC = tuple(map(ipaddress.ip_network, (
+    "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "192.0.0.0/24", "192.88.99.0/24", "224.0.0.0/3",
+    "::/3", "4000::/2", "8000::/1", "2001::/23", "2002::/16", "3fff::/20",
     "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15",
     "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32",
 )))
+EXCLUDED = {v: sorted((int(n.network_address), int(n.broadcast_address)) for n in NON_PUBLIC if n.version == v)
+            for v in (4, 6)}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS peer_rules(
  id TEXT PRIMARY KEY,probe TEXT,direction TEXT,target TEXT,created INTEGER,expires INTEGER,
@@ -38,6 +42,8 @@ CREATE TABLE IF NOT EXISTS peer_receipts(probe TEXT PRIMARY KEY,seen INTEGER,app
 def target(value):
     if not isinstance(value, str) or "%" in value or len(value) > 64:
         raise ValueError("invalid block target")
+    if value in ("ZZ", "XX"):
+        raise ValueError("unknown location is not a country block target")
     if re.fullmatch("[A-Z]{2}", value):
         return value
     network = ipaddress.ip_network(value)
@@ -102,6 +108,8 @@ def sync(store, probe, receipt, now, identity, joined):
     if not isinstance(receipt, str) or receipt and not re.fullmatch("[a-f0-9]{64}", receipt):
         raise ValueError("invalid firewall receipt")
     with store.db() as db:
+        db.execute("UPDATE peer_rules SET removed=?,removed_by='invalid country' "
+                   "WHERE probe=? AND removed IS NULL AND target IN ('ZZ','XX')", (now, probe))
         previous = epoch(db, probe)
         if previous != identity:
             # Names are reusable. A new enrollment must never inherit an old firewall.
@@ -124,7 +132,19 @@ def country_members(config, wanted, dbip_ranges):
     for count, (name, first, last) in enumerate(dbip_ranges(Path(config["dbip"]), wanted), 1):
         if count > 262144:
             raise ValueError("too many country ranges")
-        regions[name][first.version].append((int(first), int(last)))
+        # A country CSV may span an entire reserved range between two public endpoints.
+        start, end = int(first), int(last)
+        ranges = regions[name][first.version]
+        for low, high in EXCLUDED[first.version]:
+            if low > end:
+                break
+            if start < low:
+                ranges.append((start, low - 1))
+            start = max(start, high + 1)
+        if start <= end:
+            ranges.append((start, end))
+        if len(ranges) > 262144:
+            raise ValueError("too many public country intervals")
     for families in regions.values():
         for family in families:
             families[family] = intervals(families[family], family)
@@ -173,6 +193,8 @@ def ruleset(config, rules, now, dbip_ranges):
         prefix = f"add rule {TABLE} {chain}"
         lines.append(f'{prefix} {interface_key} != "{interface}" return')
         lines.append(f"{prefix} ct direction reply return")
+        lines.append(f"{prefix} ip6 {addr} fe80::/10 return")
+        lines.append(f"{prefix} meta l4proto ipv6-icmp icmpv6 type {{ 133, 134, 135, 136, 137 }} return")
         for net in exemptions:
             family = "ip" if net.version == 4 else "ip6"
             lines.append(f"{prefix} {family} {addr} {net} return")
@@ -285,7 +307,7 @@ def policy(config, rules):
     feed = None
     if any(isinstance(row, list) and len(row) == 4 and isinstance(row[2], str) and len(row[2]) == 2 for row in rules):
         feed = country_file(config)
-    return wire.digest([config, feed])
+    return wire.digest(["public-country-v2", config, feed])
 
 
 def update(core, state, config):

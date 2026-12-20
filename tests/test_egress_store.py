@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -249,7 +250,7 @@ class HistoryTests(unittest.TestCase):
         file.write_text("pending")
         probe = fleet.Probe("https://example.org", "key", "observe", None, None, Mock(), report_egress=True)
         base = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
-        reply = {"leases": [], "coordinator": fleet.identity(egress=True), "server_time": self.now}
+        reply = {"leases": [], "coordinator": fleet.identity(egress=True), "server_time": int(time.time())}
         with patch.object(fleet, "request", return_value=reply) as send, patch.object(wire, "read", return_value=(file, batch)):
             probe.exchange(base, [])
             self.assertNotIn("egress", send.call_args.args[2])
@@ -279,7 +280,7 @@ class HistoryTests(unittest.TestCase):
         batch["rows"][0].append("python3")
         probe = fleet.Probe("https://example.org", "key", "observe", None, None, Mock(), report_egress=True)
         base = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
-        reply = {"leases": [], "coordinator": fleet.identity(egress=True, flow_context=True), "server_time": self.now}
+        reply = {"leases": [], "coordinator": fleet.identity(egress=True, flow_context=True), "server_time": int(time.time())}
         self.assertIn(fleet.FLOW_CONTEXT, reply["coordinator"]["capabilities"])
         self.assertLessEqual(len(reply["coordinator"]["capabilities"]), 16)
         probe.coordinator = fleet.identity(egress=True)
@@ -294,7 +295,7 @@ class HistoryTests(unittest.TestCase):
         batch.update(v=2, incoming={"FR": 4}, sources=[["8.8.8.8", "tcp", 443, "FR", 3]])
         probe = fleet.Probe("https://example.org", "key", "observe", None, None, Mock(), report_egress=True)
         base = {"mode": "observe", "signals": [], "applied": 0, "feed_version": None}
-        reply = {"leases": [], "coordinator": fleet.identity(egress=True, flow_context=True), "server_time": self.now}
+        reply = {"leases": [], "coordinator": fleet.identity(egress=True, flow_context=True), "server_time": int(time.time())}
         probe.coordinator = fleet.identity(egress=True, flow_context=True)
         probe.coordinator["capabilities"].remove(fleet.FLOW_ENDPOINTS)
         with patch.object(fleet, "request", return_value=reply) as send, patch.object(wire, "read", return_value=(None, batch)):

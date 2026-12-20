@@ -442,7 +442,15 @@ class LocalGate:
                 watchdog.write_document(self.path, previous)
             raise ValueError("watchdog action expires before enforcement")
         script = hold_rules(target, seconds, policy.exemptions[name], source_ip, remaining_ms=remaining)
-        self.nft("-f", "-", script=script, timeout=5)
+        try:
+            self.nft("-f", "-", script=script, timeout=5)
+        except (subprocess.CalledProcessError, FileNotFoundError, PermissionError):
+            # A rejected atomic batch can be retried. Keep pending on uncertain completion (timeout).
+            if previous is None:
+                self.path.unlink()
+            else:
+                watchdog.write_document(self.path, previous)
+            raise
         self.kernel_element(source_ip or target.port)
         receipt["state"] = "applied"
         watchdog.write_document(self.path, receipt)

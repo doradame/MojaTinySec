@@ -41,6 +41,10 @@ For a request that spans several roles, prepare a short plan using [the deployme
 
 For a handover, summarize the running roles, enabled options, verified outcomes, missing evidence and how to undo each change. Keep host-specific facts in the operator's private records. Do not copy deployment data back to the skill.
 
+## Guard a mixed-version rollout
+
+Apply the [RC safety checks](references/upgrade.md#rc-safety-checks) before upgrading an isolated worker, a public coordinator or an invitation service. For a replacement device, check the [revocation workflow](../../../docs/fleet.md#revoke-and-replace-a-probe) and explain which permissions require a fresh grant. Offer [signed witness verification](references/signed-fleet.md#verify-voters-and-reputation-trust) when the operator wants independent evidence.
+
 ## Choose the native package
 
 For one independent VPS use the default `standalone` installation. Keep local Watchdog, Pulse, service and TLS checks available. Skip enrollment, Fleet publishing, the coordinator and private agent setup. For an enrolled VPS install `--profile probe` before issuing the invitation. Use `--profile coordinator` for a native coordinator or a native MCP or Shadow reader. Compose includes its own coordinator. Egress and MojaAgent remain separate opt-ins.

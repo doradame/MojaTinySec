@@ -38,8 +38,8 @@ def run(root):
     profile = root / "profile"
     profile.write_text(json.dumps({"private_key": str(root / "probe"), "manager_public_key": str(root / "fleet-pq.key.pub")}))
     profile.chmod(0o600)
-    pq.pin(dbfile, "pilot", root / "probe.pub")
     _, invite = fleet.decode_invite(hub.create_invite(dbfile, "pilot", int(time.time())))
+    pq.pin(dbfile, "pilot", root / "probe.pub")
     fixture = json.loads(Path("examples/config.json").read_text())
     fixture["rules"] += json.loads(Path("examples/fleet-probe-rules.json").read_text())
     fixture["rules"][0]["hits"] = 4

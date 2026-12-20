@@ -157,7 +157,7 @@ def verify(t):
         expect(tab.locator("#traffic-map")).to_contain_text("192.0.2.1")
         tab.wait_for_selector(".flow-row")
         tab.locator("#flow-help summary").click()
-        tab.context.set_extra_http_headers({"X-MojaTinySec-Admin": "other"})
+        tab.context.set_extra_http_headers({"X-MojaTinySec-Admin": "other", fleet.EDGE_PEER_HEADER: "192.0.2.10"})
         with tab.expect_navigation(wait_until="load", timeout=8000):
             tab.locator("#sync-now").click()
         assert tab.locator("#traffic-map").count() == 0

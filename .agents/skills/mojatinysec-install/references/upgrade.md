@@ -2,6 +2,20 @@
 
 Use this workflow when the operator asks to check for and install MojaTinySec updates on a VPS. Upgrade the components deployed on that host. Use their existing policy and deployment settings. Treat optional feature activation as a separate choice the operator can make after seeing the changes.
 
+## RC safety checks
+
+Walk the operator through the applicable rows. Record the observed result for each component. Leave unrelated services and accounts untouched.
+
+| Component | Check before the change | Confirm after the change |
+| --- | --- | --- |
+| Public Fleet Guard | Back up the entire state with writers stopped or use SQLite online backup. Keep a second authenticated recovery session. Compare gateway routes and ensure every protected route overwrites `X-MojaTinySec-Edge-Peer`. | Upgrade the gateway and manager before probes. Confirm the login, a real signed heartbeat and a legacy heartbeat where applicable. A new 403 after the change calls for checking the trusted peer header. A 429 calls for checking NAT, shared IPv6 /48 and rollout concurrency. |
+| Access and invitations | Check for case-only aliases and reserved logins `system` and `basic-reader`. Review pending invitations before changing operator defaults. | Rebuild the worker and check the private socket, outbound mail and the [activation route](../../../../docs/fleet-invitations.md#upgrade-the-invitation-service). Verify revocation without sending mail unless requested. After re-enrollment, explicitly review named grants, observer status, pinned keys, all-probe access and retained history. |
+| Isolated engine | Identify the owner of every private file by metadata. Follow [isolated credentials and service reporting](../../../../docs/privilege-separation.md#check-an-isolated-upgrade). Protect a separate root copy for peer blocks, including the PQ files. | Upgrade both units. Run `engine --check` as the engine and `peer-blocks --check` as root when enabled. Verify the service report, the worker journal and the next firewall receipt. If confirmation waits on preflight, inspect both units and preserve automatic rollback. |
+| Standalone | Keep the installed profile. Check the trusted signer file, system Python and output paths for optional feed timers. | Check `doctor`, a controlled log line, `status --json` and feed ages. Preserve archives unless the operator chooses retention. Use `strip_path_parameters` only with confirmed matching application behavior. |
+| Watchdog | Upgrade view readers before enabling approval receipts. Review standing grants and local recovery. Keep one slot unless wider authority was requested. | Check `fleet watchdog-action-status --probe NAME`. Explain that an admission confirms queuing. Verify actual enforcement on the probe. Never resubmit a pending or ambiguous hold to force a result. |
+
+For a pilot, stop expansion on failed confirmations, unexpected changes to protection scope or stale inputs. Keep per-role rollback artifacts and do not restore an older live SQLite database by copying only the main file. Report exact versions, observed limits and the remaining manual decisions.
+
 ## Find the deployed build and available updates
 
 1. Verify the target host and identify whether it runs the systemd service, a Fleet Guard probe, a coordinator, or a combination. For Compose, recover the actual project name, project directory, Compose files and overrides, and environment file from the deployment records or container labels. Keep env and credential values out of the transcript. For a service, inspect `systemctl status mojatinysec` and any unit overrides. Record the installed `mojatinysec --version` and the coordinator's dashboard version when available. Older builds may require comparing installed file checksums and container build inputs with the checkout.

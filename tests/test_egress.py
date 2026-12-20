@@ -279,12 +279,14 @@ class FlowContextTests(unittest.TestCase):
         reader = Mock(return_value=[("US", ipaddress.ip_address("8.8.8.0"), ipaddress.ip_address("8.8.8.255"))])
         rules = [["a"*24, "out", "US", 0], ["b"*24, "in", "2606:4700::/32", 1000]]
         text = blocks.ruleset(config, rules, 900, reader)
+        self.assertEqual(text.count("fe80::/10 return"), 2)
+        self.assertEqual(text.count("icmpv6 type"), 2)
         self.assertIn("timeout 100s", text)
         self.assertIn("peer_out ip daddr @ra", text)
         self.assertIn("peer_in ip6 saddr @rb", text)
         self.assertLess(text.index("1.1.1.1/32 return"), text.index("counter drop"))
         self.assertNotIn("2606:4700", blocks.ruleset(config, rules, 1000, reader))
-        for value in ("0.0.0.0/0", "172.0.0.0/8", "100.0.0.0/8", "10.0.0.1", "::1", "8.8.8.8; drop", "8.8.8.8/24"):
+        for value in ("ZZ", "XX", "0.0.0.0/0", "172.0.0.0/8", "100.0.0.0/8", "10.0.0.1", "::1", "8.8.8.8; drop", "8.8.8.8/24"):
             with self.assertRaises(ValueError):
                 blocks.target(value)
 
@@ -313,6 +315,18 @@ class FlowContextTests(unittest.TestCase):
                     script = core.nft.call_args.kwargs["script"]
                     self.assertIn("8.8.8.8", script)
                     self.assertNotIn("8.8.4.4", script)
+
+    def test_duplicate_local_fib_and_country_exclusions(self):
+        import mojatinysec as core
+        from mojatinysec_egress.blocks import country_members
+
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "fib_trie").write_text("   |-- 10.1.1.1\n" + "      /32 host LOCAL\n" * 2)
+            self.assertEqual(owners.local(Path(root)), {"10.1.1.1"})
+            data = Path(root) / "country.csv"
+            data.write_text("9.255.255.255,11.0.0.0,US\nfe80::,ffff::,US\n::ffff:8.8.8.8,::ffff:8.8.8.8,US\n")
+            members = country_members({"dbip": str(data)}, {"US"}, core.dbip_ranges)
+            self.assertEqual(members["US"], {4: ["8.8.8.8", "9.255.255.255", "11.0.0.0"], 6: []})
 
     def test_country_intervals_preserve_gaps_and_families(self):
         import mojatinysec as core

@@ -191,3 +191,11 @@ sudo mojatinysec clear
 sudoedit /etc/mojatinysec/config.json
 sudo systemctl start mojatinysec
 ```
+
+## Feed and installation safeguards
+
+Native reputation update units have a three-minute deadline. DB-IP allows seven minutes for its bounded curl retries. Individual Python transfers have a 75-second deadline and CrowdSec gzip responses are limited on both sides of decompression. The last accepted policy remains active after a rejected file. Publish a corrected replacement to trigger a new parse. If all feed paths are under `/etc/mojatinysec`, install the bundled `mojatinysec-feed-sandbox.conf` as a drop-in for each relevant CrowdSec or reputation updater. Review custom paths first. The drop-in restricts writes and hides home and temporary directories.
+
+DB-IP locks the directory itself. It preserves archives by default. To retain only recent managed archives, explicitly set `DBIP_KEEP_ARCHIVES` in the DB-IP update unit environment to a number from 2 through 24. After publication the updater keeps the newest dated entries, the active archive and its previous target. Store independent backups elsewhere.
+
+Use an operator-owned or root-owned regular file for `--signers`. Remove group and other write permissions. A symlink is rejected. The helper snapshots this file before fetching, protects the previous receipt and known installed files during promotion, then flushes the receipt and its directory. For releases predating inventories, a complete previous file list may be unavailable. Keep a host backup and prefer a forward upgrade.

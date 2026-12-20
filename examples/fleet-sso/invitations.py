@@ -2,6 +2,7 @@
 """Optional isolated Fleet account service. Two independent Unix listeners."""
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -9,8 +10,10 @@ import runpy
 import secrets
 import socketserver
 import sqlite3
+import sys
 import threading
 import time
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from html import escape
 from http.server import BaseHTTPRequestHandler
@@ -43,7 +46,9 @@ class Invitations:
         self.sender = fleet_mail.mailbox(sender)
         self.fleet, self.login = origin(fleet), origin(login)
         self.ready = threading.Event()
+        self.attempts = OrderedDict()
         with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("""CREATE TABLE IF NOT EXISTS invites (
                 username TEXT PRIMARY KEY COLLATE NOCASE, mailbox TEXT NOT NULL, lang TEXT NOT NULL,
                 version TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL,
@@ -70,7 +75,7 @@ class Invitations:
             if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}", user):
                 raise ValueError
             row = db.execute("SELECT * FROM invites WHERE username=?", (user,)).fetchone()
-            if row and row["username"] != user:
+            if row and row["username"] != user and action not in ("invalidate", "revoke"):
                 raise ValueError
             if action == "invalidate":
                 if not row or row["status"] not in ("queued", "pending"):
@@ -137,9 +142,26 @@ class Invitations:
             except Exception:
                 audit("queue_error")
 
+    def admit(self, address):
+        ip = ipaddress.ip_address(address)
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        prefix = (ip.version, int(ip) if ip.version == 4 else int(ip) >> 80)
+        now = time.monotonic()
+        # The public Unix listener dispatches one request at a time.
+        credit, stamp = self.attempts.pop(prefix, (12, now))
+        credit = min(12, credit + (now - stamp) / 5)
+        self.attempts[prefix] = (credit - 1 if credit >= 1 else credit, now)
+        if len(self.attempts) > 2048:
+            self.attempts.popitem(last=False)
+        return credit >= 1
+
     def activate(self, code, password, lang):
         if not re.fullmatch("[a-zA-Z0-9_-]{43}", code) or not 15 <= len(password) <= 1024:
             raise ValueError
+        with closing(sqlite3.connect(self.path, timeout=1)) as db:
+            if not db.execute("SELECT 1 FROM invites WHERE digest=? AND lang=? AND status='pending' AND expires>?",
+                              (digest(code), lang, int(time.time()))).fetchone():
+                raise ValueError
         with self.transaction() as db:
             row = db.execute("SELECT * FROM invites WHERE digest=? AND lang=? AND status='pending'",
                              (digest(code), lang)).fetchone()
@@ -213,6 +235,15 @@ class Activation(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def send_error(self, code, message=None, explain=None):
+        self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         self.respond(False)
 
@@ -232,6 +263,10 @@ class Activation(BaseHTTPRequestHandler):
         if submit:
             result = False
             try:
+                peers = self.headers.get_all("X-MojaTinySec-Edge-Peer", ["127.0.0.1"])
+                if len(peers) != 1 or not service.admit(peers[0]):
+                    self.send_error(429)
+                    return
                 lengths = self.headers.get_all("Content-Length", [])
                 if (self.headers.get_all("Origin") != [service.login] or self.headers.get_all("Transfer-Encoding")
                         or self.headers.get_all("Sec-Fetch-Site", ["same-origin"]) != ["same-origin"]
@@ -289,6 +324,11 @@ class Listener(socketserver.UnixStreamServer):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check"]:
+        if os.geteuid() != 10003 or not sys.flags.isolated:
+            raise SystemExit("expected isolated interpreter and invitation service user")
+        print("invitation worker ready")
+        raise SystemExit(0)
     os.umask(0o077)
     service = Invitations("/state/invites.sqlite3", Path("/accounts/users.yml"), os.environ["FLEET_MAIL_FROM"],
                           os.environ["FLEET_PUBLIC_URL"], os.environ["FLEET_LOGIN_URL"])

@@ -39,6 +39,10 @@ def smoke(images, work):
     subprocess.run(["docker", "image", "inspect", *local_images.values()],
                    check=True, stdout=subprocess.DEVNULL, timeout=10)
 
+    subprocess.run(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                    "--security-opt", "no-new-privileges", "--pull", "never",
+                    f"{images}-invitations:latest", "--check"], check=True, timeout=30)
+
     cert = tls / "fullchain.pem"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",

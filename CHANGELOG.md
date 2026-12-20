@@ -5,6 +5,11 @@ Notable changes to MojaTinySec. The format follows [Keep a Changelog](https://ke
 ## Unreleased
 
 ### Fixed
+- Preserve IPv6 neighbor discovery during country filtering, handle interface-bound and dual-stack listeners, and isolate noisy log sources.
+- Require the isolated engine to validate trials before confirmation. Deliver consecutive unbans without resetting detection history.
+- Bound feed and signed HTTP transfers, preserve votes across clock errors and support authenticated optional-report retries.
+- Remove per-probe access on revocation, protect recovery administrators and isolate the invitation service. Review [Fleet upgrade guidance](docs/fleet.md#revoke-and-replace-a-probe) before replacing devices.
+- Add optional coordinator witness verification and bounded Watchdog admission retries. Keep receiver verification and single-slot defaults for existing deployments.
 - Keep the native rule catalog readable by the coordinator while preserving private installation receipts. Show the summary if the catalog is unavailable.
 - Separate permission to read detailed rules from outbound access. Load paths only for the selected probe and rule.
 - Keep signed heartbeats running when optional service or Pulse samples expire. Reuse acknowledged summaries even with detailed reporting disabled.

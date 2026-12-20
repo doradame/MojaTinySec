@@ -53,6 +53,35 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(engine.receive(client, time.monotonic() + 1), {"ok": True, "index": index})
         self.assertFalse(firewall.poll(lambda request: self.fail("unexpected request")))
 
+    def test_unban_cursor_retains_history_and_delivers_consecutive_changes(self):
+        privileged = self.local_dispatch()
+        client = Mock()
+        client.request.side_effect = lambda action, **fields: privileged.engine_command({"action": action, **fields})
+        worker = sec.RemoteRuntime(client.request("policy"), client)
+        worker.policy_update()
+        policy = worker.policy
+        for ip in ("8.8.8.8", "9.9.9.9"):
+            worker.recent["direct", sec.address(ip)] = time.time() + 60
+            with patch.object(sec, "remove_ban", return_value=sec.address(ip)):
+                privileged.command({"action": "unban", "ip": ip, "trial": False})
+        self.assertEqual(privileged.engine_generation, worker.generation)
+        with self.assertRaisesRegex(ValueError, "refresh pending"):
+            client.request("bans", generation=worker.generation, rows=[], unban_cursor=0)
+        worker.policy_update()
+        self.assertIs(policy, worker.policy)
+        self.assertEqual(worker.unban_cursor, 2)
+        self.assertFalse(worker.recent)
+
+    def test_engine_denies_disabled_watchdog_and_exhausted_budget(self):
+        runtime = self.local_dispatch()
+        with patch.object(sec, "nft") as nft:
+            with self.assertRaisesRegex(ValueError, "inactive"):
+                runtime.engine_command({"action": "watchdog-response", "generation": runtime.engine_generation})
+            runtime.ban_budget = 0
+            with self.assertRaisesRegex(ValueError, "budget"):
+                runtime.install_engine_bans([["8.8.8.8", "edge", "probe", time.time() + 30]])
+            nft.assert_not_called()
+
     def test_worker_requests_scoped_ban_and_helper_applies_only_owned_set(self):
         privileged = self.local_dispatch()
         client = Mock()
@@ -145,6 +174,13 @@ class EngineTests(unittest.TestCase):
             result = runtime.engine_command({"action": "policy", "generation": old_generation})
             self.assertTrue(result["trial"])
             self.assertEqual(result["config"], self.config)
+            self.assertTrue(result["preflight_required"])
+            with self.assertRaisesRegex(ValueError, "preflight"):
+                runtime.command({"action": "confirm"})
+            with self.assertRaisesRegex(ValueError, "policy changed"):
+                runtime.engine_command({"action": "trial-ready", "generation": old_generation})
+            runtime.engine_command({"action": "trial-ready", "generation": runtime.engine_generation})
+            self.assertEqual(runtime.engine_generation, runtime.trial_ready)
             runtime.engine_command({"action": "trial-unavailable", "generation": runtime.engine_generation})
             nft.assert_called_with("delete", "table", "inet", "mojatinysec")
         self.assertIsNone(runtime.trial)

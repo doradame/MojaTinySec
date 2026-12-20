@@ -46,3 +46,23 @@ The root service retains its normal trial and rollback commands. Test a trial ag
 ## Return to the single-service profile
 
 Stop `mojatinysec-engine.service`, remove the installed isolation drop-in, reload systemd, and restart `mojatinysec.service` with its existing config. Before returning a signed verifier to the single-service profile, preserve the current replay state in that profile's state directory using root ownership and mode `0600`. Remove the drop-in before reinstalling a build that predates the isolation option. Keep the current policy and enrollment files for both paths.
+
+## Check an isolated upgrade
+
+Update the native firewall and engine together. Run `engine --check` as the engine account. A root-only check cannot establish that the worker can read its inputs. Keep each credential, PQ profile, private key and pinned key file private and owned by root or the account opening it. When returning to single-service mode, transfer the active credentials back to root with mode `0600`.
+
+For `fleet.report_services` the probe package includes a group drop-in independently of Egress. Install it after creating the account and before starting the timer.
+
+```sh
+sudo install -D -m 0644 /usr/local/share/mojatinysec/isolated-services.conf \
+  /etc/systemd/system/mojatinysec-services.service.d/90-isolation.conf
+sudo systemctl daemon-reload
+sudo systemctl restart mojatinysec-services.service
+sudo -u mojatinysec-engine /usr/local/sbin/mojatinysec engine --check
+```
+
+Check the next service report in Fleet. Remove this drop-in when retiring the engine user.
+
+**Optional peer blocks** run in a separate root service with `CAP_NET_ADMIN`. Keep a dedicated root-owned node file under `/etc/mojatinysec` and set `credentials` in `peer-blocks.json` to that absolute path. Use the same enrollment and verified origin. For signed sessions, point this copy at a root-owned profile with its own root-owned copies of the private key and pinned manager key. Use mode `0600` and root-controlled parent directories. Provision these files from trusted enrollment material. Never follow key paths supplied by a less privileged user as root. Synchronize both copies during rotation. Run `sudo mojatinysec peer-blocks --check` and verify timer logs and the Fleet receipt. Keep the engine free of firewall capabilities.
+
+A trial requires a successful worker preflight for the current generation. The confirmation client waits up to eight seconds for readiness. Check both journals if the worker has yet to acknowledge the candidate. A failed preflight triggers rollback. An unavailable worker cannot confirm. The firewall continues to enforce trial expiration. The isolated firewall also charges local ban submissions against a 4,096-unit burst replenished each minute, at least 32 units per submission. A rejected batch follows the retry path. Consecutive unbans use a separate cursor, preserving detection history.

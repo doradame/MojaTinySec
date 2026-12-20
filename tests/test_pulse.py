@@ -39,6 +39,7 @@ class PulseTests(unittest.TestCase):
         with patch.object(os, "statvfs", return_value=fs):
             values, previous = pulse.collect(self.root, ["eth0"], {}, 30)
             self.assertEqual(values, {"ram_pct": 55, "swap_pct": 0, "io_pct": 15, "disk_pct": 80})
+            previous["cpu"][4] = 45  # Linux can report a lower iowait counter next time.
             self.counters(50, 30720)
             fs.f_bfree = 5
             values, current = pulse.collect(self.root, ["eth0"], previous, 10)

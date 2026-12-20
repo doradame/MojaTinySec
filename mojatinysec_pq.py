@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import selectors
 import sqlite3
 import subprocess
 import time
@@ -17,7 +18,7 @@ from pathlib import Path
 from mojatinysec_common import new_secret_output, read_secret
 
 HEADER = "X-MojaTinySec-PQ"
-SKEW = 60
+SKEW = 30
 GROUP = "X25519MLKEM768"
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS pq_status (probe TEXT PRIMARY KEY, verified INTEGER NOT NULL, sharing INTEGER)",
@@ -62,7 +63,10 @@ def key_status(state, probe):
 
     manager = private(state.with_name("fleet-pq.key")).public_key().public_bytes_raw()
     with database(state) as db:
-        row = db.execute("SELECT public_key FROM pq_peers WHERE probe=?", (name(probe),)).fetchone()
+        name(probe)
+        row = None
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pq_peers'").fetchone():
+            row = db.execute("SELECT public_key FROM pq_peers WHERE probe=?", (probe,)).fetchone()
     return {"manager_sha256": fingerprint(manager), "probe_sha256": fingerprint(row[0]) if row else None}
 
 
@@ -79,6 +83,10 @@ def pin(state, probe, path, *, replace=None, expected=None):
     with database(state) as db:
         db.execute("BEGIN IMMEDIATE")
         ensure_history(db)
+        if not db.execute("SELECT 1 FROM probes WHERE name=? AND revoked=0 UNION ALL "
+                          "SELECT 1 FROM invites WHERE name=? AND redeemed IS NULL AND expires>?",
+                          (name(probe), probe, int(time.time()))).fetchone():
+            raise ValueError("enroll the probe or create a live invitation before pinning")
         current = db.execute("SELECT public_key FROM pq_peers WHERE probe=?", (name(probe),)).fetchone()
         if replace is None:
             if current and current[0] == key:
@@ -113,6 +121,11 @@ def binding(origin, path, digest, stamp, nonce):
     return f"POST\n{origin}\n{path}\n{digest}\n{stamp}\n{nonce}".encode("ascii")
 
 
+@lru_cache(maxsize=1)
+def manager_key(path, version):
+    return private(path)
+
+
 def authenticate(db, probe, path, digest, headers, body, now, state):
     """Pinning is per identity and persists across revocation. Never learn a key from the wire."""
     row = db.execute("SELECT public_key FROM pq_peers WHERE probe=?", (probe,)).fetchone()
@@ -128,7 +141,9 @@ def authenticate(db, probe, path, digest, headers, body, now, state):
     origin = db.execute("SELECT url FROM metadata").fetchone()[0]
     context = binding(origin, path, digest, stamp, nonce)
     verify(library().MLDSA65PublicKey.from_public_bytes(row[0]), b"request", context, body, signature)
-    signer = private(state.with_name("fleet-pq.key"))
+    path = state.with_name("fleet-pq.key")
+    info = path.lstat()
+    signer = manager_key(path, (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns))
     db.execute("DELETE FROM pq_receipts WHERE stamp<?", (now - SKEW,))
     if db.execute("INSERT OR IGNORE INTO pq_receipts VALUES (?,?,?)", (probe, nonce, int(stamp))).rowcount != 1:
         raise ValueError("replayed signed request")
@@ -171,13 +186,19 @@ class Credential:
             raise TimeoutError("Fleet signed transport timed out") from None
         head, sep, content = raw.partition(b"\r\n\r\n")
         lines = head.split(b"\r\n")
-        if not sep or not re.match(br"HTTP/1[.][01] 200 ", lines[0]) or len(content) > limit:
+        rejected = re.match(br"HTTP/1[.][01] 400 ", lines[0])
+        if not sep or not (rejected or re.match(br"HTTP/1[.][01] 200 ", lines[0])) or len(content) > limit:
             raise SignedReplyError("Fleet signed exchange failed")
         signatures = [v.strip() for line in lines[1:] for k, _, v in [line.partition(b":")]
                       if k.lower() == HEADER.lower().encode()]
         if len(signatures) != 1:
             raise ValueError("missing or ambiguous Fleet signature")
-        verify(self.manager, b"response", context + b"\n" + hashlib.sha256(body).digest(), content, signatures[0])
+        direction = b"response-400" if rejected else b"response"
+        verify(self.manager, direction, context + b"\n" + hashlib.sha256(body).digest(), content, signatures[0])
+        if rejected:
+            from mojatinysec_fleet import RequestRejected
+
+            raise RequestRejected(400)
         return json.loads(content)
 
 
@@ -196,7 +217,7 @@ def require_backend():
 def transport(url, headers, body, timeout, limit, ca):
     require_backend()
     # libcurl with the OpenSSL backend. Refuse redirects, implicit configuration and proxies.
-    command = ["/usr/bin/curl", "-q", "--silent", "--http1.1", "--proto", "=https", "--noproxy", "*",
+    command = ["/usr/bin/curl", "-q", "--silent", "--globoff", "--http1.1", "--proto", "=https", "--noproxy", "*",
                "--tlsv1.3", "--tls-max", "1.3", "--curves", GROUP, "--max-time", str(timeout),
                "--include", "--max-filesize", str(limit), "--data-binary", "@-"]
     if ca:
@@ -205,11 +226,35 @@ def transport(url, headers, body, timeout, limit, ca):
         file.write(headers)
         file.seek(0)
         command += ["--header", f"@/proc/self/fd/{file.fileno()}", "--url", url]
-        result = subprocess.run(command, input=body, pass_fds=(file.fileno(),), capture_output=True,
-                                env={"LC_ALL": "C"}, timeout=timeout + 1, check=False)
-    if result.returncode:
-        raise OSError(f"Fleet hybrid TLS transport unavailable ({result.returncode})")
-    return result.stdout
+        with os.fdopen(os.memfd_create("fleet-body"), "w+b") as data:
+            data.write(body)
+            data.seek(0)
+            return bounded_output(command, data, file.fileno(), limit + 16384, timeout + 1)
+
+
+def bounded_output(command, data, header_fd, maximum, timeout):
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    with subprocess.Popen(command, stdin=data, pass_fds=(header_fd,), stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env={"LC_ALL": "C"}) as proc, selectors.DefaultSelector() as ready:
+        try:
+            ready.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not ready.select(left):
+                    raise TimeoutError("Fleet signed transport timed out")
+                chunk = os.read(proc.stdout.fileno(), min(65536, maximum + 1 - len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > maximum:
+                    raise OSError("Fleet signed response too large")
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise OSError(f"Fleet hybrid TLS transport unavailable ({proc.returncode})")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return bytes(output)
 
 
 def preflight(profile):

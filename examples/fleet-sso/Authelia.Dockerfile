@@ -79,6 +79,7 @@ COPY --chmod=0644 examples/fleet-sso/su-exec.LICENSE /usr/share/doc/su-exec/copy
 COPY --from=build --chmod=0755 /out/authelia /app/authelia
 COPY --from=upstream /app/LICENSE /app/entrypoint.sh /app/healthcheck.sh /app/.healthcheck.env ./
 
+USER 10003:10003
 EXPOSE 9091
 ENTRYPOINT ["/app/entrypoint.sh"]
 HEALTHCHECK --interval=30s --timeout=3s --start-period=1m CMD /app/healthcheck.sh

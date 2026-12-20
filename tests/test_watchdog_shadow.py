@@ -78,6 +78,20 @@ class ShadowTests(unittest.TestCase):
         self.assertFalse(second["changed"])
         model.assert_not_called()
 
+    def test_lost_approval_gets_one_retry_and_scheduled_approval_stays_consumed(self):
+        for admitted in (False, True):
+            state = self.directory / str(admitted)
+            def assess(now, hashes, state=state):
+                self.snapshot(now)
+                self.view.write_text(json.dumps(dict(json.loads(self.view.read_text()), admissions=hashes)))
+                candidates, _ = shadow.eligible(shadow.mcp.read_view(self.view), now)
+                return shadow.assess(self.view, state, None, now, grants=candidates)
+            first = assess(self.now, [])
+            hashes = [shadow.hashlib.sha256(first["approval_id"].encode()).hexdigest()] if admitted else []
+            retry = assess(self.now + 901, hashes)
+            self.assertEqual("approval" in retry, not admitted)
+            self.assertNotIn("approval", assess(self.now + 1802, []))
+
     def test_model_failure_leaves_evidence_pending_and_backs_off(self):
         self.snapshot(self.now)
         backend = self.directory / "model.sock"

@@ -71,6 +71,8 @@ def endpoint(kind, protocol, port, bind, target_port=0):
     mapped = getattr(ip, "ipv4_mapped", None)
     if ip.is_loopback or (mapped is not None and mapped.is_loopback):
         return None
+    if mapped is not None:
+        ip = mapped
     return Endpoint(kind, protocol, port, str(ip) + separator + interface, target_port)
 
 
@@ -147,8 +149,8 @@ def command_output(args, deadline):
                         raise ValueError("observation command output exceeds the size limit")
             status = child.wait(timeout=max(0, deadline - time.monotonic()))
             if status:
-                raise subprocess.CalledProcessError(status, args, output=output.decode())
-            return output.decode()
+                raise subprocess.CalledProcessError(status, args, output=output.decode(errors="replace"))
+            return output.decode(errors="replace" if args[0] == "ss" else "strict")
         finally:
             if child.poll() is None:
                 child.kill()
